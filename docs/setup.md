@@ -56,8 +56,8 @@ In **Backups → Restore…**, choose **Test restore** to extract and check a di
 ## Operate apps
 
 - **Deployments** shows release history and rollback. Automata retains up to five distinct releases. Choose **Resume automatic deploys** after a rollback when you’re ready to follow Git again.
-- **Jobs** runs commands in one-off containers using a deployed service’s image and volumes. Enter a five-field cron schedule and a JSON argument array such as `["bun", "scripts/refresh.ts"]`. Cancel a running job before deleting it. Run history stays available in **Jobs** and **Activity**.
-- **Activity** shows live task output and recent deploys, backups, restores, and job runs.
+- **Jobs** shows schedules, run history, and logs. Manage schedules through the authenticated `/api/apps/<app>/jobs` API. Jobs run in one-off containers using a deployed service’s image and volumes.
+- **Activity** shows recent deploys, backups, restores, and job runs. Expand **Task output** to follow the live stream.
 - **Host backups** should include `DATA_DIR/operations.sqlite` for job definitions and run history. Use SQLite’s backup command or copy the database while Automata is stopped.
 - **Updates** use signed releases and are enabled by default. Set `self_update: false` to disable them. The weekly cleanup schedule is configurable through `cleanup`.
 

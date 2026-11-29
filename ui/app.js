@@ -1,4 +1,4 @@
-import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, snapshotMessage, status, statusHtml } from "/api/dashboard/view.js";
+import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
 import { dismissToast, toast } from "/api/dashboard/toast.js";
@@ -47,7 +47,17 @@ function orderedApps() {
 
 function render() {
   const { name, tab, container } = route();
-  if (!view) return;
+  if (!view) {
+    $("inventory").hidden = !!name;
+    $("workspace-loading").hidden = !name;
+    $("home-link").hidden = !name;
+    if (name) updateHtml($("workspace-loading"), stale ? '<p class="empty">Could not load the app. Retrying…</p>' : skeleton("Loading app details"));
+    $("inventory-loading").hidden = stale;
+    $("empty").hidden = !stale;
+    $("empty").textContent = stale ? "Could not load apps. Retrying…" : "";
+    return;
+  }
+  $("workspace-loading").hidden = true;
 
   const apps = orderedApps();
   current = apps.find((app) => app.name === name);
@@ -110,8 +120,10 @@ function renderWorkspace(app, container) {
     else link.removeAttribute("aria-current");
   }
   $("overview").hidden = activeView !== "overview";
-  $("output").hidden = !["logs", "activity"].includes(activeView);
-  $("task-output-title").hidden = activeView !== "activity";
+  const output = $("output");
+  if (activeView === "activity" && output.parentElement !== $("task-output")) $("task-output").append(output);
+  if (activeView === "logs" && output.parentElement !== $("workspace")) $("snapshots").before(output);
+  output.hidden = !["logs", "activity"].includes(activeView);
   $("log-container-label").hidden = activeView !== "logs";
   if (activeView === "logs") renderLogContainers(app, container);
   $("snapshots").hidden = activeView !== "backups";
@@ -130,9 +142,25 @@ function renderWorkspace(app, container) {
 function openPanel(app, tab, id, container) {
   if (tab === "jobs") return openOperations(app, tab);
   if (tab === "activity") {
-    const stop = followOutput(`${appApi(app.name)}/task`, "task", refresh);
+    const details = $("task-output");
+    details.open = false;
+    $("log").hidden = true;
+    let stop;
+    const toggleOutput = () => {
+      if (details.open) stop ||= followOutput(`${appApi(app.name)}/task`, "task", refresh);
+      else {
+        stop?.();
+        stop = undefined;
+        $("log").hidden = true;
+      }
+    };
+    details.addEventListener("toggle", toggleOutput);
     const closeActivity = openOperations(app, tab);
-    return () => { stop(); closeActivity(); };
+    return () => {
+      details.removeEventListener("toggle", toggleOutput);
+      stop?.();
+      closeActivity();
+    };
   }
   if (tab === "deployments") {
     const request = new AbortController();
@@ -162,8 +190,7 @@ function updateDeploymentActions() {
 
 async function loadDeployments(app, signal) {
   const list = $("deployment-list");
-  if (list.dataset.app !== app.name) list.textContent = "Loading deployments…";
-  list.dataset.app = app.name;
+  if (list.dataset.app !== app.name) updateHtml(list, skeleton("Loading deployments"));
   try {
     const response = await fetch(`${appApi(app.name)}/deployments`, { cache: "no-store", signal });
     if (response.status === 401) return signIn();
@@ -171,15 +198,18 @@ async function loadDeployments(app, signal) {
     const entries = await response.json();
     if (signal.aborted) return;
     renderDeployments(entries, appApi(app.name));
+    list.dataset.app = app.name;
     updateDeploymentActions();
   } catch (error) {
-    if (!signal.aborted) list.textContent = `Could not load deployments. ${error.message}`;
+    if (!signal.aborted) {
+      delete list.dataset.app;
+      list.textContent = `Could not load deployments. ${error.message}`;
+    }
   }
 }
 
 async function loadSnapshots(app, signal) {
-  if (snapshotApp !== app.name) snapshotMessage("Loading snapshots…", "muted");
-  snapshotApp = app.name;
+  if (snapshotApp !== app.name) updateHtml($("snapshot-list"), skeleton("Loading snapshots"));
   try {
     const response = await fetch(`${appApi(app.name)}/snapshots`, { signal });
     if (response.status === 401) return signIn();
@@ -187,9 +217,13 @@ async function loadSnapshots(app, signal) {
     const snapshots = await response.json();
     if (signal.aborted) return;
     renderSnapshots(snapshots);
+    snapshotApp = app.name;
     for (const button of $("snapshot-list").querySelectorAll("button")) button.disabled = $("backup").disabled;
   } catch (error) {
-    if (!signal.aborted) snapshotMessage(`Could not load snapshots. ${error.message}`, "bad");
+    if (!signal.aborted) {
+      snapshotApp = undefined;
+      snapshotMessage(`Could not load snapshots. ${error.message}`, "bad");
+    }
   }
 }
 
@@ -227,27 +261,41 @@ async function previewSync() {
   if ($("sync-preview").disabled) return;
   actionPending = true;
   render();
+  syncPlan = undefined;
+  const dialog = $("sync-review");
+  const note = $("sync-review-note");
+  const changes = $("sync-review-list");
+  const apply = $("sync-review-apply");
+  apply.hidden = true;
+  note.hidden = true;
+  changes.replaceChildren();
+  $("sync-review-loading").hidden = false;
+  dialog.showModal();
   try {
     const res = await fetch("/api/sync/preview", {cache:"no-store"});
-    if (res.status === 401) return signIn();
+    if (res.status === 401) { dialog.close(); return signIn(); }
     if (!res.ok) throw Error(await res.text() || res.statusText);
     syncPlan = await res.json();
     const labels = {
       deploy:"Deploy", held:"Keep rolled back", error:"Needs attention", remove_app:"Remove app",
       add_route:"Add route", change_route:"Change route", remove_route:"Remove route",
     };
-    $("sync-review-list").replaceChildren(...syncPlan.changes.map(change => {
+    changes.replaceChildren(...syncPlan.changes.map(change => {
       const li = document.createElement("li");
       li.textContent = `${labels[change.operation] || change.operation} · ${change.subject} · ${change.detail}`;
       return li;
     }));
-    $("sync-review-note").textContent = syncPlan.review_required
+    note.textContent = syncPlan.review_required
       ? "Applying this sync will remove the apps or routes listed below."
       : syncPlan.changes.length ? "Changes found in the latest config." : "No pending changes.";
-    $("sync-review").showModal();
+    note.hidden = false;
+    apply.hidden = !syncPlan.changes.length;
+    apply.classList.toggle("danger", syncPlan.review_required);
   } catch (error) {
-    toast(error.message, {tone:"bad"});
+    note.textContent = error.message;
+    note.hidden = false;
   } finally {
+    $("sync-review-loading").hidden = true;
     actionPending = false;
     render();
   }
@@ -284,8 +332,9 @@ $("sync").addEventListener("click", () => sync());
 $("sync-preview").addEventListener("click", previewSync);
 $("sync-review-close").addEventListener("click", () => $("sync-review").close());
 $("sync-review-apply").addEventListener("click", () => {
+  if (!syncPlan?.changes.length) return;
   $("sync-review").close();
-  if (syncPlan) sync(syncPlan.id);
+  sync(syncPlan.id);
 });
 $("restart").addEventListener("click", () => appAction("restart", "Restart requested."));
 $("backup").addEventListener("click", () => appAction("backup", "Backup requested."));
@@ -386,7 +435,10 @@ async function refresh() {
       }
       render();
     } catch {
-      if (!view) $("empty").textContent = "Could not load apps. Retrying…";
+      if (!view) {
+        stale = true;
+        render();
+      }
       else if (!stale) {
         stale = true;
         toast("Could not refresh dashboard data. Retrying…", {tone:"bad", key:"refresh-error"});
@@ -399,5 +451,7 @@ async function refresh() {
 const events = new EventSource("/api/events");
 events.addEventListener("change", refresh);
 events.addEventListener("error", refresh);
+updateHtml($("sync-review-loading"), skeleton("Checking for pending changes", 2));
+render();
 refresh();
 setInterval(refresh, 30000);

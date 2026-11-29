@@ -57,6 +57,7 @@ export function followOutput(url, tab, refresh, options = {}) {
     if (copyResult) parts.push(copyResult);
     const text = parts.join(" ");
     if (status.textContent !== text) status.textContent = text;
+    $("log-loading").hidden = !url || connected || reconnecting || !!ended;
     copy.disabled = log.hidden;
   }
 

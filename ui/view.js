@@ -41,17 +41,21 @@ export function status(app, runtimeError) {
 export const statusHtml = ({ tone, label }) =>
   `<span class="status ${tone}">${icon({ good: "check", bad: "warning", busy: "clock", muted: "minus" }[tone])}${escape(label)}</span>`;
 
+export const skeleton = (label, rows = 3) => `<div role="status"><span class="sr-only">${escape(label)}</span>
+  <div class="skeleton-list" aria-hidden="true">${'<div class="skeleton-row"><i></i><i></i><i></i></div>'.repeat(rows)}</div></div>`;
+
 const markup = new WeakMap();
 export function updateHtml(node, html) {
   if (markup.get(node) === html) return;
   const active = document.activeElement;
-  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback ||
-    item.dataset.cancel || (item.dataset.job && item.dataset.job + item.dataset.action);
+  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback || item.parentElement?.dataset.event;
   const key = active && node.contains(active) && focusKey(active);
+  const expanded = new Set([...node.querySelectorAll("details[data-event][open]")].map((item) => item.dataset.event));
   node.innerHTML = html;
   markup.set(node, html);
+  for (const item of node.querySelectorAll("details[data-event]")) item.open = expanded.has(item.dataset.event);
   if (key) {
-    const target = [...node.querySelectorAll("a, button")].find((item) => focusKey(item) === key);
+    const target = [...node.querySelectorAll("a, button, summary")].find((item) => focusKey(item) === key);
     target?.focus({ preventScroll: true });
   }
 }
@@ -139,7 +143,9 @@ export function renderApps(apps, view) {
   });
   for (const row of existing.values()) row.remove();
   if (list.contains(focus) && document.activeElement !== focus) focus.focus({ preventScroll: true });
-  $("app-summary").textContent = attention ? `${attention} of ${apps.length} need attention` : apps.length ? `${apps.length} managed` : "";
+  $("app-summary").textContent = attention ? `${attention} need attention` : "";
+  $("inventory-loading").hidden = true;
+  $("infra-strip").hidden = false;
   $("app-table").hidden = !apps.length;
   $("empty").hidden = !!apps.length;
   $("empty").textContent = "No apps yet. Add an app under apps/ in the infra repository.";
@@ -168,6 +174,26 @@ function containerRow(app, container) {
     <a class="logs-link" href="${appLink(app.name, "logs", id)}" aria-label="Logs for ${escape(name)}">${icon("terminal")}Logs</a></li>`;
 }
 
+const routeAccess = {
+  protected: ["shield", "Access protected", "good"],
+  public_bypass: ["globe", "Access bypass", "busy"],
+  path_scoped: ["shield", "Path-scoped Access", "busy"],
+  no_application: ["globe", "No Access application", "muted"],
+  unknown: ["minus", "Access unknown", "muted"],
+};
+
+function routeCard(host, access) {
+  const [glyph, label, tone] = routeAccess[access?.status] || routeAccess.unknown;
+  const paths = access?.public_paths || [];
+  return `<li class="route-card">
+    <div class="route-card-heading">
+      <div class="route-host">${icon("globe")}${routeLink(host)}</div>
+      <span class="pill ${tone}">${icon(glyph)}${label}</span>
+    </div>
+    ${paths.length ? `<div class="route-paths"><span>Public paths</span><ul>${paths.map((path) => `<li><code>${escape(path)}</code></li>`).join("")}</ul></div>` : ""}
+  </li>`;
+}
+
 export function renderOverview(app, view) {
   const sourceRepo = app.source?.split(/[#@]/)[0];
   const release = [
@@ -176,24 +202,13 @@ export function renderOverview(app, view) {
     app.rev && !app.infra_commit && !app.commit && `<span>Revision <code>${escape(app.rev)}</code></span>`,
     app.deployed_at && `<span class="release-time">${calendarTime(app.deployed_at, new Date())}</span>`,
   ].filter(Boolean);
-  const source = app.image ? `<code>${escape(app.image)}</code>` : app.source ? github(sourceRepo) : "Infra repository";
-  const accessLabels = {
-    protected: "Access protected", public_bypass: "Access bypass", path_scoped: "Path-scoped Access",
-    no_application: "No Access application", unknown: "Access unknown",
-  };
-  const routes = app.urls.map((host) => {
-    const access = app.route_access?.[host];
-    const label = accessLabels[access?.status] || accessLabels.unknown;
-    const paths = access?.public_paths.map((path) => `<code>${escape(path)}</code>`).join(", ");
-    return `<div class="route-access">${routesList([host])}<small class="muted">${label}</small>
-      ${paths ? `<small class="muted">Public paths ${paths}</small>` : ""}</div>`;
-  }).join("");
-  const imageCheck = app.images && `<dt>Image check</dt><dd class="${app.images.ok ? "" : "bad"}">${escape(app.images.message || (app.images.ok ? "Completed" : "Failed"))}</dd>`;
-  updateHtml($("overview"), `<section aria-labelledby="deployment-title"><h2 id="deployment-title">Deployment</h2><dl class="facts">
-    <dt>Routes</dt><dd>${routes || '<span class="muted">No routes configured</span>'}</dd>
-    <dt>${app.image ? "Configured image" : "Source"}</dt><dd>${source}</dd>
+  const routes = app.urls.map((host) => routeCard(host, app.route_access?.[host])).join("");
+  updateHtml($("overview"), `<section class="overview-routes" aria-labelledby="routes-title"><h2 id="routes-title">Routes</h2>
+    ${routes ? `<ul class="route-cards" role="list">${routes}</ul>` : '<p class="muted">No routes configured.</p>'}
+    </section><section aria-labelledby="deployment-title"><h2 id="deployment-title">Deployment</h2><dl class="facts">
+    ${app.image ? `<dt>Image</dt><dd><code>${escape(app.image)}</code></dd>` : ""}
+    ${app.images?.ok === false ? `<dt>Image update</dt><dd class="bad">${escape(app.images.message || "Failed")}</dd>` : ""}
     <dt>Release</dt><dd class="release">${release.join("") || '<span class="muted">Not deployed</span>'}</dd>
-    ${imageCheck || ""}
   </dl></section><section aria-labelledby="containers-title"><h2 id="containers-title">Containers</h2>
     ${app.containers.length ? `<ul class="container-list" role="list">${app.containers.map((container) => containerRow(app, container)).join("")}</ul>` :
     `<p class="muted">${view.runtime_error ? "Container status is unavailable." : "No containers."}</p>`}</section>`);
@@ -213,10 +228,10 @@ function relativeDay(date, now) {
     (date.getFullYear() === now.getFullYear() ? dayFormat : dateFormat).format(date);
 }
 
-export function calendarTime(at, now) {
+export function calendarTime(at, now, compact = false) {
   const date = new Date(at);
   const day = now ? relativeDay(date, now) : dateFormat.format(date);
-  return `<time datetime="${date.toISOString()}" title="${escape(exactFormat.format(date))}">${escape(day)} <span class="clock">at ${escape(clockFormat.format(date))}</span></time>`;
+  return `<time datetime="${date.toISOString()}" title="${escape(exactFormat.format(date))}">${escape(day)}${compact ? " · " : " "}<span class="clock">${compact ? "" : "at "}${escape(clockFormat.format(date))}</span></time>`;
 }
 
 export function renderBackupSummary({ last, next, schedule }) {

@@ -21,6 +21,8 @@
       <symbol id="i-minus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></symbol>
       <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm-8 4.5 8 4.5 8-4.5m-8 4.5v9"/></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-9 9m7 0v6H5V6h6"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4 3 7.5 7 10 4-2.5 7-6 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></symbol>
       <symbol id="i-left" viewBox="0 0 24 24"><path d="M20 12H4m6-6-6 6 6 6"/></symbol>
       <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
       <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
@@ -45,19 +47,28 @@
             <h1 id="apps-title" tabindex="-1">Apps</h1>
             <p id="app-summary" class="subheading"></p>
           </div>
-          <div class="job-actions">
+          <div class="button-group">
             <button id="sync-preview" type="button" disabled>Preview changes</button>
             <button id="sync" class="primary" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg><span id="sync-label">Sync</span></button>
           </div>
         </header>
-        <div class="infra-strip">
+        <div id="infra-strip" class="infra-strip" hidden>
           <div class="repo-line"><svg class="icon" aria-hidden="true"><use href="#i-git"/></svg><span id="infra"></span></div>
           <div class="sync-meta">
             <span id="sync-state"></span>
             <time id="synced"></time>
           </div>
         </div>
-        <p id="empty" class="empty" role="status">Loading apps…</p>
+        <div id="inventory-loading" role="status">
+          <span class="sr-only">Loading apps</span>
+          <div class="skeleton-list" aria-hidden="true">
+            <div class="skeleton-row"><i></i><i></i><i></i></div>
+            <div class="skeleton-row"><i></i><i></i><i></i></div>
+            <div class="skeleton-row"><i></i><i></i><i></i></div>
+            <div class="skeleton-row"><i></i><i></i><i></i></div>
+          </div>
+        </div>
+        <p id="empty" class="empty" role="status" hidden></p>
         <table id="app-table" class="app-table" aria-label="Apps" role="table" hidden>
           <thead role="rowgroup"><tr role="row">
             <th scope="col">App</th>
@@ -68,6 +79,7 @@
           <tbody id="apps" role="rowgroup"></tbody>
         </table>
       </section>
+      <section id="workspace-loading" role="status" hidden></section>
       <section id="workspace" class="workspace" aria-labelledby="app-name" hidden>
         <header class="page-heading app-heading">
           <div>
@@ -85,7 +97,7 @@
         <section id="app-error" class="incident" aria-labelledby="incident-title" hidden>
           <strong id="incident-title"></strong>
           <p id="incident-detail"></p>
-          <a id="incident-output"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>View deploy output</a>
+          <a id="incident-output"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>View activity</a>
         </section>
         <nav class="tabs" aria-label="App views">
           <a data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
@@ -97,7 +109,6 @@
         </nav>
         <div id="overview" class="overview" hidden></div>
         <section id="output" class="output" aria-label="Live output" hidden>
-          <h2 id="task-output-title" class="operations-heading" hidden>Task output</h2>
           <div class="log-toolbar">
             <label id="log-container-label" class="log-container" hidden>
               <svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>
@@ -112,6 +123,7 @@
           </div>
           <div class="log-console">
             <p id="stream-status" role="status"></p>
+            <div id="log-loading" class="log-loading" aria-hidden="true" hidden><i></i><i></i><i></i></div>
             <div id="log" tabindex="0" aria-label="Output" hidden></div>
           </div>
         </section>
@@ -127,50 +139,36 @@
           <div id="deployment-list"></div>
         </section>
         <section id="jobs" class="snapshots" aria-label="Jobs" hidden>
-          <div class="jobs-toolbar"><button id="job-new" type="button">New job</button><span id="job-timezone" class="muted"></span></div>
-          <p id="job-feedback" role="status" hidden></p>
+          <div class="jobs-heading"><h2 class="operations-heading">Schedules</h2><span id="job-timezone" class="muted"></span></div>
           <div id="job-list"></div>
           <h2 class="operations-heading">Run history</h2>
           <div id="job-runs"></div>
         </section>
         <section id="activity" class="snapshots" aria-label="Activity" hidden>
+          <details id="task-output" class="task-output">
+            <summary><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Task output<svg class="icon disclosure-arrow" aria-hidden="true"><use href="#i-down"/></svg></summary>
+          </details>
           <div id="activity-list"></div>
         </section>
         <dialog id="snapshot-choices" aria-labelledby="snapshot-choice-title">
           <h2 id="snapshot-choice-title">Restore snapshot</h2>
           <p id="snapshot-choice-id"></p>
           <p>Test a disposable copy, or stop the app and restore its volumes.</p>
-          <div class="job-actions">
+          <div class="button-group">
             <button id="snapshot-choice-close" type="button">Close</button>
             <button id="snapshot-test" type="button">Test restore</button>
-            <button id="snapshot-apply" type="button">Restore to app</button>
+            <button id="snapshot-apply" class="danger" type="button">Restore to app</button>
           </div>
-        </dialog>
-        <dialog id="job-editor" aria-labelledby="job-editor-title">
-          <form id="job-form">
-            <h2 id="job-editor-title">New job</h2>
-            <label>Name <input name="name" required maxlength="80"></label>
-            <label>Compose service <select name="service" required></select></label>
-            <label>Cron schedule <input name="schedule" required placeholder="0 * * * *"></label>
-            <label>Command arguments (JSON array)
-              <textarea name="command" required rows="3" placeholder='["bun", "scripts/refresh.ts"]'></textarea>
-            </label>
-            <label>Timeout in seconds <input name="timeout" type="number" min="1" max="3600" value="300" required></label>
-            <p id="job-form-error" class="bad" role="alert" hidden></p>
-            <div class="job-actions">
-              <button id="job-editor-close" type="button">Close</button>
-              <button type="submit">Save job</button>
-            </div>
-          </form>
         </dialog>
       </section>
       <dialog id="sync-review" aria-labelledby="sync-review-title">
         <h2 id="sync-review-title">Preview sync</h2>
+        <div id="sync-review-loading" hidden></div>
         <p id="sync-review-note"></p>
         <ul id="sync-review-list"></ul>
-        <div class="job-actions">
+        <div class="button-group">
           <button id="sync-review-close" type="button">Close</button>
-          <button id="sync-review-apply" class="primary" type="button">Apply sync</button>
+          <button id="sync-review-apply" class="primary" type="button" hidden>Apply sync</button>
         </div>
       </dialog>
       <p id="unavailable" class="unavailable" tabindex="-1" hidden></p>
