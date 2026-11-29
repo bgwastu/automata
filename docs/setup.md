@@ -1,51 +1,92 @@
 # Set up Automata
 
+Start with a password-protected dashboard and one sample app on your Linux server. You can add a GitHub repo, public domains, and backups afterward.
+
+If Automata is already installed, check the existing service and configuration before running the installer. The installer restarts an existing service.
+
 ## 1. Install
 
-Use a Linux server with Docker, the Compose plugin, and systemd.
+Use a Linux server with systemd and a sudo-capable account. Check that Docker is running and the Compose plugin is installed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/bgwastu/automata/main/install.sh | sudo sh
-sudoedit /etc/automata/env
+sudo docker info
+sudo docker compose version
 ```
 
-Set `INFRA_REPO=owner/repo`. Append `#branch` to follow a branch other than `main`. Set `GITHUB_TOKEN` for private repos and `AUTOMATA_PASSWORD` to unlock encrypted secrets. Keep `/etc/automata/env` readable only by root.
+Download and run the installer:
 
-## 2. Configure the dashboard
+```sh
+curl -fsSLo automata-install.sh https://raw.githubusercontent.com/bgwastu/automata/main/install.sh &&
+sudo sh automata-install.sh
+```
 
-In the root of the infra repo, create `automata.yml`:
+## 2. Configure your first app
+
+On the server, make a fresh config directory:
+
+```sh
+mkdir -p "$HOME/automata-infra/apps/whoami"
+cd "$HOME/automata-infra"
+pwd
+```
+
+Create `automata.yml` in that directory:
 
 ```yaml
 dashboard:
-  domain: deploy.example.com
-  auth: access
+  auth: password
 ```
-
-Put `CLOUDFLARE_API_TOKEN` under `encrypted_env` in this root YAML. The token needs **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups. Automata also accepts the token from its service environment.
-
-Create a Cloudflare Access application for the dashboard hostname. For password login, set `auth: password` in YAML and `DASHBOARD_PASSWORD` in `/etc/automata/env`. Restart the service after changing its environment. Use `auth: open` only for an isolated dashboard.
-
-## 3. Add your first app
 
 Create `apps/whoami/automata.yml`:
 
 ```yaml
 image: traefik/whoami:latest
 port: 80
-domains: [whoami.example.com]
 ```
 
-For apps you build yourself, put a Compose file or Dockerfile in the app folder. Routes use the main service by default. Specify another with `{ host: api.example.com, service: api, port: 8080 }`.
+Run `sudoedit /etc/automata/env`. Set `INFRA_REPO` to the absolute path printed by `pwd` and set `DASHBOARD_PASSWORD` to a strong password. Keep the file readable only by root.
 
-Run `automata check` in the infra checkout, push to GitHub, then start the service:
+## 3. Start and verify
+
+From the config directory, validate it with the same environment systemd gives Automata:
 
 ```sh
-sudo systemctl start automata
+sudo systemd-run --wait --pipe --collect \
+  --property=EnvironmentFile=/etc/automata/env \
+  /usr/local/bin/automata check "$PWD" --require-secrets &&
+sudo systemctl start automata &&
+sudo systemctl is-active automata
 ```
 
-Open the dashboard to see the first sync. **Preview changes** shows pending deployments, route changes, and Access policy changes. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
+From your workstation, open an SSH tunnel. Replace `user@server` with your SSH login:
 
-### Encrypt secrets
+```sh
+ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@server
+```
+
+Open [the dashboard](http://127.0.0.1:8080), sign in, and wait for **whoami** to show **Running** after the first sync. If the service fails to start, check `sudo journalctl -u automata -n 50 --no-pager`. For a failed app deploy, open its **Activity** tab.
+
+### Setting up with an AI agent
+
+Confirm the target server and config location before making changes. On an existing installation, inspect the current config and service before running the installer or altering settings. Have the user enter credentials through a private input method or directly on the server. Ask before creating public routes or changing Cloudflare settings. Verify the config, service, and first app before reporting success. If the agent cannot access the host or dashboard, report which check still needs verification.
+
+## Deploy from GitHub
+
+Add the two YAML files to your GitHub repo. Set `INFRA_REPO=owner/repo` in `/etc/automata/env`, or use `owner/repo#branch` for a different branch. For a private repo, set `GITHUB_TOKEN` to a token with read access to that repo and any private app source repos. Restart Automata after changing the service environment. Automata picks up future pushes automatically.
+
+For apps you build yourself, put a Compose file or Dockerfile in the app folder.
+
+## Publish with Cloudflare
+
+Create a Cloudflare token with **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups. Set `CLOUDFLARE_API_TOKEN` in the service environment or [encrypt it in the root config](#encrypt-secrets).
+
+To publish the dashboard, add `dashboard.domain` to the root YAML. Keep `auth: password` for password login, or create a Cloudflare Access application for that hostname before switching to `auth: access`. Use `auth: open` only for an isolated dashboard.
+
+To publish the sample app, add `domains: [whoami.example.com]` to its YAML. Routes use the main service by default. Specify another with `{ host: api.example.com, service: api, port: 8080 }`.
+
+Use **Preview changes** to check the deployment and route changes. Restart the service if you changed `/etc/automata/env` so it reads the new settings.
+
+## Encrypt secrets
 
 Set `AUTOMATA_PASSWORD` in the environment where you run `automata encrypt`. Use the same strong passphrase on the server and keep it separate from `DASHBOARD_PASSWORD`.
 

@@ -14,6 +14,16 @@ Automata watches a GitHub repo and deploys Docker apps to your Linux server. The
 
 ![Automata dashboard showing a fictional Studio API deployment, its Cloudflare Access status, and its running containers](ui/dashboard-demo.png)
 
+## Get started
+
+Follow the [setup guide](docs/setup.md) to deploy your first app on a Linux server with Docker and Compose. Builds are available for x86-64 and ARM64.
+
+**Using an AI agent?** Paste this into an agent with terminal access:
+
+```text
+Set up Automata on my Linux server using https://raw.githubusercontent.com/bgwastu/automata/main/docs/setup.md. Confirm the server and repo with me, keep credentials out of chat, and verify the first app is running.
+```
+
 ## Features
 
 - **Deploy from Git** with Docker Compose, a Dockerfile, or a prebuilt image. Automata checks container health and can track `:latest` images.
@@ -23,4 +33,4 @@ Automata watches a GitHub repo and deploys Docker apps to your Linux server. The
 - **Run scheduled jobs** using a deployed service’s image. Manage them through the API and view schedules, run history, and logs in the dashboard.
 - **Keep encrypted secrets in Git.** One server-side passphrase unlocks the repo. Validate the config with `automata check`.
 
-**[Set up Automata](docs/setup.md)** on a Linux server with Docker and Compose. Builds are available for x86-64 and ARM64. [Download a release](https://github.com/bgwastu/automata/releases) · [MIT License](LICENSE)
+[Download a release](https://github.com/bgwastu/automata/releases) or read the [MIT license](LICENSE).

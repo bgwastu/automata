@@ -1,16 +1,22 @@
 #!/bin/sh
 # Install or upgrade Automata on a Linux host with Docker.
-#   curl -fsSL https://raw.githubusercontent.com/bgwastu/automata/main/install.sh | sudo sh
+# See docs/setup.md for the first-deploy guide.
 set -eu
 
 repo=${RELEASE_REPO:-bgwastu/automata}
+[ "$(uname -s)" = Linux ] || { echo "Automata requires a Linux server" >&2; exit 1; }
 case $(uname -m) in
   x86_64 | amd64) arch=x86_64 ;;
   aarch64 | arm64) arch=aarch64 ;;
   *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+command -v systemctl >/dev/null || { echo "Automata requires systemd" >&2; exit 1; }
 command -v docker >/dev/null || { echo "install Docker first: https://docs.docker.com/engine/install/" >&2; exit 1; }
+docker compose version >/dev/null 2>&1 || {
+  echo "install the Docker Compose plugin: https://docs.docker.com/compose/install/linux/" >&2
+  exit 1
+}
 
 name=automata-$arch-linux
 url=https://github.com/$repo/releases/latest/download/$name
