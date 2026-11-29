@@ -48,10 +48,14 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
+        .route(
+            "/favicon.png",
+            get(|| async { asset("image/png", include_bytes!("../ui/automata-icon.png").as_slice()) }),
+        )
         .with_state(ctx)
 }
 
-fn asset(kind: &'static str, body: &'static str) -> Response {
+fn asset(kind: &'static str, body: impl IntoResponse) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
