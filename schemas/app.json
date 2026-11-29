@@ -19,13 +19,6 @@
         "$ref": "#/$defs/RawDomain"
       }
     },
-    "encrypted_env": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "string"
-      },
-      "default": {}
-    },
     "env": {
       "type": "object",
       "additionalProperties": {
@@ -46,6 +39,14 @@
       "format": "uint16",
       "maximum": 65535,
       "minimum": 0
+    },
+    "secret_env": {
+      "description": "Names read from the server's private file for this app.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
     },
     "service": {
       "type": [

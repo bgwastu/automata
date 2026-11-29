@@ -22,16 +22,18 @@ curl -fsSL -o "$tmp/$name.sha256" "$url.sha256"
 install -m 755 "$tmp/$name" /usr/local/bin/automata
 
 mkdir -p /etc/automata
+mkdir -m 700 -p /etc/automata/secrets
 if [ ! -f /etc/automata/env ]; then
   umask 077
   cat > /etc/automata/env <<'ENV'
-# Only what is needed to read the infra repo. Every other setting lives in the repo.
 # Infra repo with automata.yml and apps/<name>/. Append #branch for a branch other than main.
 INFRA_REPO=owner/infra
 # Fine-grained token with read access to the infra repo and app repos.
 GITHUB_TOKEN=
-# Decrypts every encrypted_env in the infra repo.
-AUTOMATA_PASSWORD=
+# Required for Cloudflare Tunnel, DNS, Access, and R2.
+CLOUDFLARE_API_TOKEN=
+# Only required if dashboard.auth is password.
+DASHBOARD_PASSWORD=
 ENV
   fresh=1
 fi

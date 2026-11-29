@@ -54,7 +54,7 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// The Cloudflare API with the token from the root .env.
+/// The Cloudflare API with the token supplied by the service environment.
 pub struct Api<'a> {
     http: &'a reqwest::Client,
     token: &'a str,
@@ -63,7 +63,11 @@ pub struct Api<'a> {
 
 impl<'a> Api<'a> {
     pub fn new(ctx: &'a Ctx, config: &'a Config) -> Result<Api<'a>> {
-        let token = config.secrets.cloudflare_token.as_deref().context("set CLOUDFLARE_API_TOKEN in the root .env")?;
+        let token = config
+            .secrets
+            .cloudflare_token
+            .as_deref()
+            .context("set CLOUDFLARE_API_TOKEN in the service environment")?;
         Ok(Self::with_token(ctx, token))
     }
 

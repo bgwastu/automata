@@ -1,6 +1,6 @@
 //! The infra repo: a root `automata.yml` and one folder per app under `apps/`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::sched;
 
-/// What the host needs to read the infra repo, set in `/etc/automata/env`. Everything else lives in the repo.
+/// Host settings supplied by the service environment.
 pub struct Env {
     pub data: PathBuf,
     pub infra: String,
@@ -72,14 +72,14 @@ pub enum Auth {
     Open,
 }
 
-/// `encrypted_env` in the root automata.yml.
+/// Service credentials supplied by the host.
 #[derive(Clone, Default, PartialEq)]
 pub struct Secrets {
     pub cloudflare_token: Option<String>,
     pub password: Option<String>,
 }
 
-/// An app's environment, with `encrypted_env` decrypted. Never printed.
+/// An app's environment, including the selected host-local secrets. Values are never printed.
 #[derive(Clone, Default, PartialEq)]
 pub struct Vars(pub BTreeMap<String, String>);
 
@@ -138,7 +138,7 @@ pub struct App {
     /// Environment for the main service.
     pub env: Vars,
     pub backup: Option<AppBackup>,
-    /// Hash of every file in the app's infra folder. A change redeploys the app.
+    /// Revision of the app's infra folder and selected secrets.
     pub hash: String,
 }
 
@@ -211,34 +211,6 @@ struct RawRoot {
     cleanup: Option<RawSchedule>,
     self_update: Option<bool>,
     cloudflare_account: Option<String>,
-    secrets: Option<RawSecretRecipients>,
-    #[serde(default)]
-    encrypted_env: RawRootEncryptedEnv,
-}
-
-#[derive(JsonSchema, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct RawRootEncryptedEnv {
-    #[serde(rename = "CLOUDFLARE_API_TOKEN")]
-    cloudflare_token: Option<String>,
-    #[serde(rename = "DASHBOARD_PASSWORD")]
-    password: Option<String>,
-}
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSecretRecipients {
-    recipients: Vec<String>,
-}
-
-pub fn recipients(dir: &Path) -> Result<Vec<age::x25519::Recipient>> {
-    let root: RawRoot = yaml(&dir.join("automata.yml"))?.unwrap_or_default();
-    secret_recipients(root.secrets)
-}
-
-fn secret_recipients(raw: Option<RawSecretRecipients>) -> Result<Vec<age::x25519::Recipient>> {
-    let Some(raw) = raw else { return Ok(Vec::new()) };
-    crate::secret::recipients(&raw.recipients)
 }
 
 pub fn schema(kind: &str) -> Result<schemars::Schema> {
@@ -287,7 +259,8 @@ struct RawApp {
     #[serde(default)]
     env: BTreeMap<String, RawEnv>,
     #[serde(default)]
-    encrypted_env: BTreeMap<String, String>,
+    /// Names read from the server's private file for this app.
+    secret_env: Vec<String>,
     backup: Option<RawAppBackup>,
 }
 
@@ -345,6 +318,32 @@ const DEFAULT_BACKUP: &str = "0 3 * * *";
 const DEFAULT_CLEANUP: &str = "0 4 * * 0";
 
 pub fn load(root: &Path) -> Result<Config> {
+    load_with(root, Some(&secret_dir()), service_secrets())
+}
+
+pub fn load_checked(root: &Path, require_secrets: bool) -> Result<Config> {
+    let dir = secret_dir();
+    let config = load_with(root, require_secrets.then_some(dir.as_path()), service_secrets())?;
+    if require_secrets
+        && config.secrets.cloudflare_token.is_none()
+        && (config.dashboard.domain.is_some()
+            || config.backup.is_some()
+            || config.apps.iter().any(|app| !app.domains.is_empty()))
+    {
+        bail!("set CLOUDFLARE_API_TOKEN in the service environment to use Cloudflare routing or backups");
+    }
+    Ok(config)
+}
+
+fn secret_dir() -> PathBuf {
+    var("AUTOMATA_SECRETS_DIR").unwrap_or_else(|| "/etc/automata/secrets".into()).into()
+}
+
+fn service_secrets() -> Secrets {
+    Secrets { cloudflare_token: var("CLOUDFLARE_API_TOKEN"), password: var("DASHBOARD_PASSWORD") }
+}
+
+fn load_with(root: &Path, secret_dir: Option<&Path>, secrets: Secrets) -> Result<Config> {
     let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
     let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
     sched::parse(&image_check).context("image_check")?;
@@ -356,14 +355,6 @@ pub fn load(root: &Path) -> Result<Config> {
     if let Some(c) = &cleanup {
         sched::parse(c).context("cleanup")?;
     }
-    secret_recipients(raw.secrets)?;
-    let decrypt = |key, value: Option<String>| {
-        value.map(|v| crate::secret::decrypt(&v).with_context(|| format!("encrypted_env.{key}"))).transpose()
-    };
-    let secrets = Secrets {
-        cloudflare_token: decrypt("CLOUDFLARE_API_TOKEN", raw.encrypted_env.cloudflare_token)?,
-        password: decrypt("DASHBOARD_PASSWORD", raw.encrypted_env.password)?,
-    };
     let backup = raw
         .backup
         .map(|b| -> Result<_> {
@@ -388,8 +379,8 @@ pub fn load(root: &Path) -> Result<Config> {
         check_host(d, false).context("dashboard.domain")?;
     }
     let auth = dash.auth.unwrap_or(if secrets.password.is_some() { Auth::Password } else { Auth::Access });
-    if auth == Auth::Password && secrets.password.is_none() {
-        bail!("dashboard.auth is password, so set DASHBOARD_PASSWORD in encrypted_env");
+    if auth == Auth::Password && secret_dir.is_some() && secrets.password.is_none() {
+        bail!("dashboard.auth is password, so set DASHBOARD_PASSWORD in the service environment");
     }
 
     let mut config = Config {
@@ -420,7 +411,7 @@ pub fn load(root: &Path) -> Result<Config> {
         owners.insert(d.clone(), "the dashboard".into());
     }
     for name in names {
-        let app = load_app(&root.join("apps").join(&name), &name, &config).and_then(|app| {
+        let app = load_app(&root.join("apps").join(&name), &name, &config, secret_dir).and_then(|app| {
             for d in &app.domains {
                 if let Some(owner) = owners.get(&d.host) {
                     bail!("{} is also used by {owner}", d.host);
@@ -457,7 +448,7 @@ fn prefix(p: Option<&str>) -> Result<String> {
     Ok(format!("{p}/"))
 }
 
-fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
+fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) -> Result<App> {
     let valid = !name.is_empty()
         && name.len() <= 63
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -550,16 +541,38 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
         }
         domains.push(Domain { host, port: dport.unwrap_or(port), service });
     }
-    let mut env = decrypt_all(&raw.encrypted_env)?;
-    for (k, v) in raw.env {
-        let v = match v {
-            RawEnv::String(s) => s,
-            RawEnv::Bool(b) => b.to_string(),
-            RawEnv::Number(n) => n.to_string(),
-        };
-        if env.insert(k.clone(), v).is_some() {
-            bail!("{k} is in both env and encrypted_env");
+    let mut declared = BTreeSet::new();
+    for key in &raw.secret_env {
+        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in secret_env: {key:?}");
+        anyhow::ensure!(declared.insert(key.clone()), "duplicate variable in secret_env: {key}");
+        anyhow::ensure!(!raw.env.contains_key(key), "{key} is in both env and secret_env");
+    }
+    let mut env: BTreeMap<_, _> = raw
+        .env
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match value {
+                RawEnv::String(s) => s,
+                RawEnv::Bool(b) => b.to_string(),
+                RawEnv::Number(n) => n.to_string(),
+            };
+            (key, value)
+        })
+        .collect();
+    let mut hash = hash_dir(dir)?;
+    if let Some(secret_dir) = secret_dir.filter(|_| !declared.is_empty()) {
+        let mut file = crate::secrets::read(secret_dir, name)?;
+        let secrets: BTreeMap<_, _> = declared
+            .into_iter()
+            .map(|key| {
+                let value = file.remove(&key).with_context(|| format!("missing {key} in {name}.env"))?;
+                Ok((key, value))
+            })
+            .collect::<Result<_>>()?;
+        if let Some(fingerprint) = crate::session::secret_revision(name, &serde_json::to_vec(&secrets)?) {
+            hash.update(fingerprint);
         }
+        env.extend(secrets);
     }
     Ok(App {
         name: name.into(),
@@ -572,7 +585,7 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
         service: raw.service,
         env: Vars(env),
         backup,
-        hash: hash_dir(dir)?,
+        hash: hex::encode(hash.finalize()),
     })
 }
 
@@ -652,13 +665,7 @@ fn check_host(host: &str, wildcard: bool) -> Result<()> {
     Ok(())
 }
 
-fn decrypt_all(vars: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
-    vars.iter()
-        .map(|(k, v)| Ok((k.clone(), crate::secret::decrypt(v).with_context(|| format!("encrypted_env.{k}"))?)))
-        .collect()
-}
-
-fn hash_dir(dir: &Path) -> Result<String> {
+fn hash_dir(dir: &Path) -> Result<Sha256> {
     let mut h = Sha256::new();
     for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
         let entry = entry?;
@@ -668,7 +675,7 @@ fn hash_dir(dir: &Path) -> Result<String> {
             h.update(std::fs::read(entry.path())?);
         }
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(h)
 }
 
 fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -811,6 +818,49 @@ mod tests {
             std::fs::write(dir.0.join("automata.yml"), bad).unwrap();
             assert!(load(&dir.0).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn host_secrets_validate_without_files_and_track_only_declared_values() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (repo, _) = infra(&[]);
+        let app = repo.0.join("apps/web");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("automata.yml"), "secret_env: [API_KEY]\n").unwrap();
+        let host = tempdir::Dir::new();
+        let read = |dir| super::load_with(&repo.0, dir, super::Secrets::default()).unwrap();
+        assert!(read(None).invalid.is_empty());
+        assert!(read(Some(&host.0)).invalid.contains_key("web"));
+
+        std::fs::set_permissions(&host.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::session::init(&host.0).unwrap();
+        let file = host.0.join("web.env");
+        let write = |value| std::fs::write(&file, value).unwrap();
+        write("API_KEY=$literal#hash\nUNUSED=old\n");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read(Some(&host.0)).invalid["web"].contains("private regular file"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = read(Some(&host.0));
+        assert_eq!(config.apps[0].env.0["API_KEY"], "$literal#hash");
+        assert!(!config.apps[0].env.0.contains_key("UNUSED"));
+        let revision = &config.apps[0].hash;
+        write("API_KEY=$literal#hash\nUNUSED=changed\n");
+        assert_eq!(&read(Some(&host.0)).apps[0].hash, revision);
+        write("API_KEY=\"first\\nsecond\"\n");
+        let rotated = read(Some(&host.0));
+        assert_eq!(rotated.apps[0].env.0["API_KEY"], "first\nsecond");
+        assert_ne!(&rotated.apps[0].hash, revision);
+
+        write("UNUSED=x\n");
+        assert!(read(Some(&host.0)).invalid["web"].contains("missing API_KEY"));
+        write("API_KEY=\"invalid\\q\"\n");
+        let config = read(Some(&host.0));
+        assert!(config.invalid["web"].contains("invalid quoted value for API_KEY"));
+        assert!(!config.invalid["web"].contains("invalid\\q"));
+        std::fs::write(app.join("automata.yml"), "env: {API_KEY: example}\nsecret_env: [API_KEY]\n").unwrap();
+        assert!(read(None).invalid["web"].contains("both env and secret_env"));
     }
 
     #[test]

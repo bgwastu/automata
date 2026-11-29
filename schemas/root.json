@@ -39,23 +39,10 @@
         }
       ]
     },
-    "encrypted_env": {
-      "$ref": "#/$defs/RawRootEncryptedEnv"
-    },
     "image_check": {
       "type": [
         "string",
         "null"
-      ]
-    },
-    "secrets": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/RawSecretRecipients"
-        },
-        {
-          "type": "null"
-        }
       ]
     },
     "self_update": {
@@ -166,24 +153,6 @@
         "bucket"
       ]
     },
-    "RawRootEncryptedEnv": {
-      "type": "object",
-      "properties": {
-        "CLOUDFLARE_API_TOKEN": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "DASHBOARD_PASSWORD": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
     "RawSchedule": {
       "anyOf": [
         {
@@ -192,21 +161,6 @@
         {
           "type": "string"
         }
-      ]
-    },
-    "RawSecretRecipients": {
-      "type": "object",
-      "properties": {
-        "recipients": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "recipients"
       ]
     }
   }

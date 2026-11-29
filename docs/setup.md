@@ -1,5 +1,7 @@
 # Set up Automata
 
+Starting with v0.7, secrets live on the host. Update the infra YAML and prepare the host secret files before upgrading from an earlier version.
+
 ## 1. Install
 
 Use a Linux server with Docker, the Compose plugin, and systemd.
@@ -9,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/bgwastu/automata/main/install.sh | 
 sudoedit /etc/automata/env
 ```
 
-Set `INFRA_REPO=owner/repo`. Append `#branch` to follow a branch other than `main`. Set `GITHUB_TOKEN` for private repos and `AUTOMATA_PASSWORD` if you use passphrase-encrypted secrets.
+Set `INFRA_REPO=owner/repo`. Append `#branch` to follow a branch other than `main`. Set `GITHUB_TOKEN` for private repos. Keep `/etc/automata/env` readable only by root.
 
 ## 2. Configure the dashboard
 
@@ -19,13 +21,11 @@ In the root of the infra repo, create `automata.yml`:
 dashboard:
   domain: deploy.example.com
   auth: access
-encrypted_env:
-  CLOUDFLARE_API_TOKEN: <encrypted token>
 ```
 
-Run `sudo automata encrypt` on the server, passing the token on stdin. Paste the output into the YAML. The token needs **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups.
+Set `CLOUDFLARE_API_TOKEN` in `/etc/automata/env`. The token needs **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups.
 
-Create a Cloudflare Access application for the dashboard hostname. For password login instead, set `auth: password` and encrypt `DASHBOARD_PASSWORD` in the same root file. Use `auth: open` only for an isolated dashboard.
+Create a Cloudflare Access application for the dashboard hostname. For password login, set `auth: password` in YAML and `DASHBOARD_PASSWORD` in `/etc/automata/env`. Restart the service after changing its environment. Use `auth: open` only for an isolated dashboard.
 
 ## 3. Add your first app
 
@@ -47,6 +47,18 @@ sudo systemctl start automata
 
 Open the dashboard to see the first sync. **Preview changes** shows pending deployments, route changes, and Access policy changes. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
 
+### Add app secrets
+
+List the required names in the app's `automata.yml`:
+
+```yaml
+secret_env: [JWT_SECRET, CSRF_SECRET]
+```
+
+On the server, create `/etc/automata/secrets/<app>.env` with permissions `0600` inside the private `0700` directory. Write one `NAME=value` per line. Values are literal, including dollar signs and hashes. Use a JSON double-quoted string for values with line breaks or a leading double quote, for example `PRIVATE_KEY="first line\nsecond line"`. Set `AUTOMATA_SECRETS_DIR` in the service environment to use a different directory.
+
+Only the names in `secret_env` reach the main service and Compose interpolation. To rotate an app secret, update its file and sync. Back up these files and `/etc/automata/env` separately from the infra repo and application volume backups.
+
 ### Manage Cloudflare Access policies
 
 For hostnames Automata should manage, add Access settings to the app config:
@@ -62,7 +74,7 @@ domains:
 
 `protect: ["/"]` covers the entire hostname. List sections such as `/admin` to scope protection. Specify both `/api` and `/api/*` for the endpoint and its subpaths. Routes without `access` can still use policies managed in Cloudflare.
 
-Grant the account-scoped **Access Apps and Policies Write** permission to the existing encrypted `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. **Preview changes** shows what Git proposes, and **Apply sync** confirms policy creation, adoption, edits, and retirement. Automata verifies the policy before publishing a newly protected route.
+Grant the account-scoped **Access Apps and Policies Write** permission to the existing `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. **Preview changes** shows what Git proposes, and **Apply sync** confirms policy creation, adoption, edits, and retirement. Automata verifies the policy before publishing a newly protected route.
 
 To adopt an existing application, set `application_id` to its Cloudflare ID. It must cover only this hostname and already match the proposed paths and inline email allowlist. Resolve overlapping applications in Cloudflare before adopting. Automata keeps its own dashboard’s Access application outside this feature.
 
@@ -84,12 +96,6 @@ In **Backups → Restore…**, choose **Test restore** to extract and check a di
 - **Host backups** should include `DATA_DIR/operations.sqlite` for job definitions and run history. Use SQLite’s backup command or copy the database while Automata is stopped.
 - **Updates** use signed releases and are enabled by default. Set `self_update: false` to disable them. The weekly cleanup schedule is configurable through `cleanup`.
 
-## Encrypt from your laptop
-
-Run `sudo automata age-keygen` on the server and put the printed public key in the root YAML under `secrets.recipients`. Keep the private key at `/etc/automata/age.key` or set `AUTOMATA_AGE_IDENTITY` to a custom path in the service environment. Back up the key separately.
-
-On your laptop, pass the secret to `automata encrypt --config /path/to/infra` on stdin. Add the result under `encrypted_env`. Existing passphrase-encrypted values work alongside age recipient keys.
-
 ## Configuration reference
 
-Generate editor schemas with `automata schema root` and `automata schema app`, or use the checked-in [root](../schemas/root.json) and [app](../schemas/app.json) schemas. `automata check` also validates rules across files, such as duplicate hostnames.
+Generate editor schemas with `automata schema root` and `automata schema app`, or use the checked-in [root](../schemas/root.json) and [app](../schemas/app.json) schemas. `automata check` also validates rules across files, such as duplicate hostnames. Run `automata check /path/to/infra --require-secrets` in the service environment to verify the credentials and app secret files.

@@ -384,15 +384,24 @@ fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
         .iter()
         .map(|d| Route { hostname: d.clone(), service: automata.clone(), dns: true })
         .collect();
-    // An app whose automata.yml stopped parsing keeps the routes it had.
-    let kept = previous.into_iter().flat_map(|p| &p.apps).filter(|a| config.invalid.contains_key(&a.name));
-    for app in config.apps.iter().chain(kept) {
-        let domains = history::domains(ctx, app);
-        for d in &domains {
-            let alias = config::alias(&app.name, d.service.as_deref());
-            out.push(Route { hostname: d.host.clone(), service: format!("http://{alias}:{}", d.port), dns: true });
+    let mut append = |name: &str, domains: Vec<config::Domain>| {
+        for d in domains {
+            let alias = config::alias(name, d.service.as_deref());
+            out.push(Route { hostname: d.host, service: format!("http://{alias}:{}", d.port), dns: true });
         }
+    };
+    // Invalid apps keep their running routes even if the previous config also fails to load.
+    for name in config.invalid.keys() {
+        let domains = ctx
+            .app(name, |s| s.current.as_ref().and_then(|r| r.domains.clone()))
+            .or_else(|| previous?.apps.iter().find(|app| &app.name == name).map(|app| history::domains(ctx, app)));
+        append(name, domains.unwrap_or_default());
     }
+    for app in &config.apps {
+        append(&app.name, history::domains(ctx, app));
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|route| seen.insert(route.hostname.clone()));
     // Cloudflare matches ingress rules in order, so wildcards go after exact names.
     out.sort_by_key(|r| r.hostname.starts_with("*."));
     out
@@ -461,6 +470,43 @@ pub async fn job(ctx: &Ctx, job: Job) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_app_keeps_the_running_route_after_restart() {
+        let path = std::env::temp_dir().join(format!("automata-invalid-route-test-{}", std::process::id()));
+        let ctx = Ctx::new(config::Env {
+            data: path.clone(),
+            infra: ".".into(),
+            github_token: None,
+            port: 8080,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let mut config = config::load_checked(&path, false).unwrap();
+        assert!(routes(&ctx, &config, None).is_empty());
+        config.invalid.insert("web".into(), "missing API_KEY".into());
+        ctx.app("web", |app| {
+            app.current = Some(crate::ctx::Release {
+                rev: "deployed".into(),
+                commit: None,
+                infra: None,
+                dir: path.clone(),
+                compose: path.join("compose.yaml"),
+                at: 0,
+                domains: Some(vec![config::Domain {
+                    host: "app.example.org".into(),
+                    port: 3000,
+                    service: Some("web".into()),
+                }]),
+            });
+        });
+        assert_eq!(
+            routes(&ctx, &config, None),
+            [Route { hostname: "app.example.org".into(), service: "http://web.web:3000".into(), dns: true }]
+        );
+        drop(ctx);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn only_removed_hostnames_require_review() {

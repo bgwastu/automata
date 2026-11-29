@@ -163,7 +163,7 @@ pub fn now_ms() -> i64 {
 impl Ctx {
     pub fn new(env: Env) -> Result<Arc<Ctx>> {
         std::fs::create_dir_all(&env.data)?;
-        // state.json holds the tunnel token, and builds/ every app's decrypted environment.
+        // state.json holds the tunnel token, and builds/ holds each app's private environment.
         std::fs::set_permissions(&env.data, std::fs::Permissions::from_mode(0o700))?;
         let state_path = env.data.join("state.json");
         let state = match std::fs::read(&state_path) {

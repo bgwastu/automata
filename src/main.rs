@@ -12,7 +12,7 @@ mod jobs_api;
 mod operations;
 mod reconcile;
 mod sched;
-mod secret;
+mod secrets;
 mod selfupdate;
 mod server;
 mod session;
@@ -32,44 +32,26 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("update") => update().await,
-        Some("check") => check(std::env::args().nth(2).as_deref().unwrap_or(".")),
+        Some("check") => {
+            let mut dir = None;
+            let mut require_secrets = false;
+            for arg in std::env::args().skip(2) {
+                if arg == "--require-secrets" {
+                    require_secrets = true;
+                } else if arg.starts_with('-') || dir.replace(arg).is_some() {
+                    bail!("usage: automata check [infra-dir] [--require-secrets]");
+                }
+            }
+            check(dir.as_deref().unwrap_or("."), require_secrets)
+        }
         Some("schema") => {
             let kind = std::env::args().nth(2).context("usage: automata schema root|app")?;
             println!("{}", serde_json::to_string_pretty(&config::schema(&kind)?)?);
             Ok(())
         }
-        Some("age-keygen") => {
-            let path = std::env::args_os().nth(2);
-            println!("{}", secret::generate(path.as_deref().map(std::path::Path::new))?);
-            Ok(())
-        }
-        Some("encrypt") => {
-            let args: Vec<_> = std::env::args().skip(2).collect();
-            let keys = match args.as_slice() {
-                [] => Vec::new(),
-                [flag, dir] if flag == "--config" => {
-                    let keys = config::recipients(std::path::Path::new(dir))?;
-                    if keys.is_empty() {
-                        bail!("root automata.yml has no secrets.recipients");
-                    }
-                    keys
-                }
-                words
-                    if words.chunks_exact(2).remainder().is_empty()
-                        && words.chunks_exact(2).all(|p| p[0] == "--recipient") =>
-                {
-                    secret::recipients(&words.chunks_exact(2).map(|p| p[1].clone()).collect::<Vec<_>>())?
-                }
-                _ => bail!("usage: automata encrypt [--config infra-dir | --recipient age1…] < value"),
-            };
-            let mut value = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
-            println!("{}", secret::encrypt(value.strip_suffix('\n').unwrap_or(&value), &keys)?);
-            Ok(())
-        }
         Some(other) => {
             bail!(
-                "unknown command {other}\nusage: automata [update | check [infra-dir] | schema root|app | age-keygen [path] | encrypt < value | --version]"
+                "unknown command {other}\nusage: automata [update | check [infra-dir] [--require-secrets] | schema root|app | --version]"
             )
         }
     }
@@ -130,13 +112,10 @@ async fn serve() -> Result<()> {
 }
 
 /// Read an infra checkout the way the service would and report what it found.
-fn check(dir: &str) -> Result<()> {
-    secret::enable_check();
-    let config = config::load(std::path::Path::new(dir))?;
-    if secret::skipped_in_check() {
-        println!(
-            "note: some encrypted values could only be checked for age file structure; decryption credentials are unavailable"
-        );
+fn check(dir: &str, require_secrets: bool) -> Result<()> {
+    let config = config::load_checked(std::path::Path::new(dir), require_secrets)?;
+    if !require_secrets {
+        println!("Checking configuration only. Use --require-secrets in the service environment to verify secrets.");
     }
     println!(
         "dashboard: {} (auth: {:?})",

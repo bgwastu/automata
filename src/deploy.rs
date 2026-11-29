@@ -178,7 +178,7 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
         routed.insert(svc.to_string());
     }
     let o = override_for(&app.name, services, &main, &secrets, &routed);
-    // Holds the decrypted environment too.
+    // The override holds the app's private environment too.
     write_private(&dir.join("override.json"), &serde_json::to_vec_pretty(&o)?).await?;
     Ok(release)
 }

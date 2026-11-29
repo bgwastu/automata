@@ -63,6 +63,16 @@ fn mac(password: &str, expires: u64) -> Hmac<Sha256> {
     m
 }
 
+/// A host-local fingerprint for deploy revisions, using a separate HMAC domain from cookies.
+pub fn secret_revision(app: &str, values: &[u8]) -> Option<hmac::digest::Output<Hmac<Sha256>>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY.get()?).unwrap();
+    mac.update(b"app-secrets-v1\0");
+    mac.update(app.as_bytes());
+    mac.update(b"\0");
+    mac.update(values);
+    Some(mac.finalize().into_bytes())
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }

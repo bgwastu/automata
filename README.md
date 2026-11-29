@@ -21,6 +21,6 @@ Automata watches a GitHub repo and deploys Docker apps to your Linux server. The
 - **Publish apps through Cloudflare Tunnel** with automatic DNS and per-host Cloudflare Access status.
 - **Back up and restore Docker volumes** with scheduled Cloudflare R2 snapshots and application-aware backup modes.
 - **Run scheduled jobs** using a deployed service’s image. Manage them through the API and view schedules, run history, and logs in the dashboard.
-- **Keep secrets encrypted in Git** with age. Validate `automata.yml` with editor schemas and `automata check`.
+- **Keep secrets on the server.** Declare the variables each app needs in Git and validate the config with `automata check`.
 
 **[Set up Automata](docs/setup.md)** on a Linux server with Docker and Compose. Builds are available for x86-64 and ARM64. [Download a release](https://github.com/bgwastu/automata/releases) · [MIT License](LICENSE)
