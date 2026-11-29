@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::config::App;
-use crate::ctx::{Ctx, Release, now_ms};
+use crate::ctx::{Ctx, Release, now_ms, write_private};
 use crate::docker::{self, docker};
 use crate::git;
 
@@ -99,6 +99,9 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
 async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Release> {
     let src = dir.join("src");
     tokio::fs::create_dir_all(dir).await?;
+    for d in [ctx.data().join("builds"), ctx.builds(&app.name), dir.to_path_buf()] {
+        tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).await?;
+    }
     let context = match (&app.source, &target.commit) {
         (Some(source), Some(commit)) => {
             ctx.log(&app.name, format!("downloading {}@{}", source.github, &commit[..7]));
@@ -129,8 +132,7 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
     };
 
     // Let Compose resolve includes, extends and interpolation, then add our settings on top.
-    tokio::fs::write(dir.join("secrets.json"), serde_json::to_vec(&secrets)?).await?;
-    tokio::fs::set_permissions(dir.join("secrets.json"), std::fs::Permissions::from_mode(0o600)).await?;
+    write_private(&dir.join("secrets.json"), &serde_json::to_vec(&secrets)?).await?;
     let _ = tokio::fs::remove_file(dir.join("override.json")).await;
     let resolved: Value =
         serde_json::from_str(&docker::output(compose(&app.name, &release, &["config", "--format", "json"])).await?)?;
@@ -143,8 +145,17 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
     if !services.contains_key(&main) {
         bail!("service \"{main}\" is not in the compose file");
     }
-    let o = override_for(&app.name, services, &main, &secrets);
-    tokio::fs::write(dir.join("override.json"), serde_json::to_vec_pretty(&o)?).await?;
+    let mut routed = std::collections::BTreeSet::new();
+    for d in &app.domains {
+        let svc = d.service.as_deref().unwrap_or(&main);
+        if !services.contains_key(svc) {
+            bail!("domain service \"{svc}\" is not in the compose file");
+        }
+        routed.insert(svc.to_string());
+    }
+    let o = override_for(&app.name, services, &main, &secrets, &routed);
+    // Holds the decrypted environment too.
+    write_private(&dir.join("override.json"), &serde_json::to_vec_pretty(&o)?).await?;
     Ok(release)
 }
 
@@ -259,8 +270,15 @@ fn service_order(file: &Path) -> Result<Vec<String>> {
         .unwrap_or_default())
 }
 
-/// What Automata adds to every app's compose file.
-fn override_for(name: &str, services: &Map<String, Value>, main: &str, secrets: &BTreeMap<String, String>) -> Value {
+/// What Automata adds to every app's compose file. The main service and every service a route
+/// points at join the shared network, where cloudflared and Automata reach them by alias.
+fn override_for(
+    name: &str,
+    services: &Map<String, Value>,
+    main: &str,
+    secrets: &BTreeMap<String, String>,
+    routed: &std::collections::BTreeSet<String>,
+) -> Value {
     let mut out = Map::new();
     for (svc, def) in services {
         let mut o = json!({ "labels": { "automata.app": name } });
@@ -275,15 +293,19 @@ fn override_for(name: &str, services: &Map<String, Value>, main: &str, secrets: 
             let env: Map<String, Value> =
                 secrets.iter().map(|(k, v)| (k.clone(), json!(v.replace('$', "$$")))).collect();
             o["environment"] = Value::Object(env);
-            if def.get("network_mode").is_none() {
-                let mut nets: Map<String, Value> = def
-                    .get("networks")
-                    .and_then(|n| n.as_object())
-                    .map(|n| n.keys().map(|k| (k.clone(), json!({}))).collect())
-                    .unwrap_or_else(|| Map::from_iter([("default".into(), json!({}))]));
-                nets.insert("automata".into(), json!({ "aliases": [name] }));
-                o["networks"] = Value::Object(nets);
+        }
+        if (svc == main || routed.contains(svc)) && def.get("network_mode").is_none() {
+            let mut nets: Map<String, Value> = def
+                .get("networks")
+                .and_then(|n| n.as_object())
+                .map(|n| n.keys().map(|k| (k.clone(), json!({}))).collect())
+                .unwrap_or_else(|| Map::from_iter([("default".into(), json!({}))]));
+            let mut aliases = vec![crate::config::alias(name, Some(svc))];
+            if svc == main {
+                aliases.insert(0, name.to_string());
             }
+            nets.insert("automata".into(), json!({ "aliases": aliases }));
+            o["networks"] = Value::Object(nets);
         }
         out.insert(svc.clone(), o);
     }
@@ -336,7 +358,24 @@ async fn prune(ctx: &Ctx, name: &str) {
 
 #[cfg(test)]
 mod image_tests {
-    use super::image_compose;
+    use super::{image_compose, override_for};
+
+    #[test]
+    fn routed_services_join_the_network() {
+        let services =
+            json!({ "web": {}, "api": { "networks": { "back": null } }, "db": {}, "host": { "network_mode": "host" } });
+        let routed = ["api".to_string(), "host".to_string()].into();
+        let secrets = [("K".to_string(), "a$b".to_string())].into();
+        let o = override_for("shop", services.as_object().unwrap(), "web", &secrets, &routed);
+        let s = &o["services"];
+        assert_eq!(s["web"]["networks"]["automata"]["aliases"], json!(["shop", "web.shop"]));
+        assert_eq!(s["web"]["environment"], json!({ "K": "a$$b" }));
+        assert_eq!(s["api"]["networks"], json!({ "back": {}, "automata": { "aliases": ["api.shop"] } }));
+        assert!(s["api"].get("environment").is_none());
+        assert!(s["db"].get("networks").is_none());
+        assert!(s["host"].get("networks").is_none());
+        assert_eq!(s["db"]["labels"]["automata.app"], "shop");
+    }
     use serde_json::json;
 
     #[test]

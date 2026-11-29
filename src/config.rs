@@ -36,12 +36,13 @@ impl Env {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Automata's own hostname: the dashboard at `/`, and apps that set `path`.
-    pub domain: Option<String>,
+    pub dashboard: Dashboard,
     pub tunnel: String,
     pub backup: Option<BackupRepo>,
     /// When to look for new `:latest` images.
     pub image_check: String,
+    /// When to delete unused images and build cache. `None` turns it off.
+    pub cleanup: Option<String>,
     pub self_update: bool,
     /// Defaults to the only account the token can see.
     pub cloudflare_account: Option<String>,
@@ -49,6 +50,25 @@ pub struct Config {
     pub apps: Vec<App>,
     /// Apps that could not be loaded, with the reason.
     pub invalid: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dashboard {
+    /// Automata's own hostname, routed through the tunnel. Without it the dashboard is local only.
+    pub domain: Option<String>,
+    pub auth: Auth,
+}
+
+/// What a dashboard request must carry. There is no implicit open mode: a missing lock fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// A token from the Cloudflare Access application that covers the dashboard domain.
+    Access,
+    /// A session from DASHBOARD_PASSWORD.
+    Password,
+    /// Anyone who can reach the dashboard.
+    Open,
 }
 
 /// `encrypted_env` in the root automata.yml.
@@ -81,6 +101,8 @@ impl std::fmt::Debug for Secrets {
 pub struct BackupRepo {
     /// R2 bucket in the Cloudflare account, created on the first backup.
     pub bucket: String,
+    /// Folder inside the bucket, empty or ending in `/`, so several hosts can share one bucket.
+    pub prefix: String,
     pub schedule: String,
     pub keep: Keep,
 }
@@ -109,17 +131,32 @@ pub struct App {
     pub image: Option<String>,
     /// Volumes for `image`, like `data:/app/data`.
     pub volumes: Vec<String>,
-    /// A path under Automata's domain, like `/blog`.
-    pub path: Option<String>,
-    /// Hostnames routed through the tunnel. Their DNS records are up to the user.
-    pub domains: Vec<String>,
+    /// Hostnames routed through the tunnel to the app. Automata keeps their DNS records.
+    pub domains: Vec<Domain>,
+    /// The main service: gets `env`, and is the default for routes and backup hooks.
     pub service: Option<String>,
-    pub port: u16,
     /// Environment for the main service.
     pub env: Vars,
     pub backup: Option<AppBackup>,
     /// Hash of every file in the app's infra folder. A change redeploys the app.
     pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Domain {
+    pub host: String,
+    pub port: u16,
+    /// Defaults to the main service.
+    pub service: Option<String>,
+}
+
+/// The name a routed service answers to on the shared network: the app's name for the main
+/// service, `<service>.<app>` for any service. The main service has both.
+pub fn alias(app: &str, service: Option<&str>) -> String {
+    match service {
+        Some(s) => format!("{s}.{app}"),
+        None => app.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,27 +171,57 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppBackup {
     pub schedule: String,
+    pub mode: BackupMode,
     pub before: Option<String>,
     pub service: Option<String>,
+}
+
+/// How to get a consistent copy of the volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupMode {
+    /// Freeze the app's containers while the volumes are copied. Safe for SQLite and most
+    /// databases; requests wait for a few seconds instead of failing.
+    Pause,
+    /// Run `before` in `service` (like a database dump into the volume), then copy while running.
+    Hook,
+    /// Copy while the app runs. Only for files that are never written mid-change.
+    Live,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawRoot {
-    domain: Option<String>,
+    dashboard: Option<RawDashboard>,
     tunnel: Option<String>,
     backup: Option<RawRepo>,
     image_check: Option<String>,
+    cleanup: Option<RawSchedule>,
     self_update: Option<bool>,
     cloudflare_account: Option<String>,
     #[serde(default)]
     encrypted_env: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawDashboard {
+    domain: Option<String>,
+    auth: Option<Auth>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSchedule {
+    On(bool),
+    Cron(String),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRepo {
     bucket: String,
+    prefix: Option<String>,
     schedule: Option<String>,
     #[serde(default)]
     keep: Keep,
@@ -166,8 +233,8 @@ struct RawApp {
     source: Option<RawSource>,
     image: Option<String>,
     volumes: Option<Vec<String>>,
-    path: Option<String>,
-    domains: Option<Vec<String>>,
+    #[serde(default)]
+    domains: Vec<RawDomain>,
     service: Option<String>,
     port: Option<u16>,
     #[serde(default)]
@@ -175,6 +242,22 @@ struct RawApp {
     #[serde(default)]
     encrypted_env: BTreeMap<String, String>,
     backup: Option<RawAppBackup>,
+}
+
+/// `app.example.com`, or the long form with a port or service.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDomain {
+    Short(String),
+    Full(RawDomainFull),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDomainFull {
+    host: String,
+    port: Option<u16>,
+    service: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -197,16 +280,26 @@ enum RawAppBackup {
 #[serde(deny_unknown_fields)]
 struct RawBackupOptions {
     schedule: Option<String>,
+    mode: Option<BackupMode>,
     before: Option<String>,
     service: Option<String>,
 }
 
 const DEFAULT_BACKUP: &str = "0 3 * * *";
+const DEFAULT_CLEANUP: &str = "0 4 * * 0";
 
 pub fn load(root: &Path) -> Result<Config> {
     let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
     let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
     sched::parse(&image_check).context("image_check")?;
+    let cleanup = match raw.cleanup {
+        None | Some(RawSchedule::On(true)) => Some(DEFAULT_CLEANUP.to_string()),
+        Some(RawSchedule::On(false)) => None,
+        Some(RawSchedule::Cron(c)) => Some(c),
+    };
+    if let Some(c) = &cleanup {
+        sched::parse(c).context("cleanup")?;
+    }
     let secrets: Secrets = serde_json::from_value(serde_json::to_value(decrypt_all(&raw.encrypted_env)?)?)
         .context("encrypted_env takes CLOUDFLARE_API_TOKEN and DASHBOARD_PASSWORD")?;
     let backup = raw
@@ -224,15 +317,25 @@ pub fn load(root: &Path) -> Result<Config> {
             if b.keep.daily == 0 {
                 bail!("backup.keep.daily must be at least 1");
             }
-            Ok(BackupRepo { bucket: b.bucket, schedule, keep: b.keep })
+            Ok(BackupRepo { bucket: b.bucket, prefix: prefix(b.prefix.as_deref())?, schedule, keep: b.keep })
         })
         .transpose()?;
 
+    let dash = raw.dashboard.unwrap_or_default();
+    if let Some(d) = &dash.domain {
+        check_host(d, false).context("dashboard.domain")?;
+    }
+    let auth = dash.auth.unwrap_or(if secrets.password.is_some() { Auth::Password } else { Auth::Access });
+    if auth == Auth::Password && secrets.password.is_none() {
+        bail!("dashboard.auth is password, so set DASHBOARD_PASSWORD in encrypted_env");
+    }
+
     let mut config = Config {
-        domain: raw.domain,
+        dashboard: Dashboard { domain: dash.domain, auth },
         tunnel: raw.tunnel.unwrap_or_else(|| "automata".into()),
         backup,
         image_check,
+        cleanup,
         self_update: raw.self_update.unwrap_or(true),
         cloudflare_account: raw.cloudflare_account,
         secrets,
@@ -251,22 +354,22 @@ pub fn load(root: &Path) -> Result<Config> {
     names.sort();
 
     let mut owners: HashMap<String, String> = HashMap::new();
-    if let Some(d) = &config.domain {
+    for d in config.dashboard.domain.iter() {
         owners.insert(d.clone(), "the dashboard".into());
     }
     for name in names {
         let app = load_app(&root.join("apps").join(&name), &name, &config).and_then(|app| {
-            for d in app.domains.iter().chain(&app.path) {
-                if let Some(owner) = owners.get(d) {
-                    bail!("{d} is also used by {owner}");
+            for d in &app.domains {
+                if let Some(owner) = owners.get(&d.host) {
+                    bail!("{} is also used by {owner}", d.host);
                 }
             }
             Ok(app)
         });
         match app {
             Ok(app) => {
-                for d in app.domains.iter().chain(&app.path) {
-                    owners.insert(d.clone(), app.name.clone());
+                for d in &app.domains {
+                    owners.insert(d.host.clone(), app.name.clone());
                 }
                 config.apps.push(app);
             }
@@ -276,6 +379,20 @@ pub fn load(root: &Path) -> Result<Config> {
         }
     }
     Ok(config)
+}
+
+fn prefix(p: Option<&str>) -> Result<String> {
+    let p = p.unwrap_or("").trim_matches('/');
+    if p.is_empty() {
+        return Ok(String::new());
+    }
+    let ok = p.split('/').all(|s| {
+        !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    });
+    if !ok {
+        bail!("backup.prefix must look like apollo or hosts/apollo");
+    }
+    Ok(format!("{p}/"))
 }
 
 fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
@@ -293,9 +410,12 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
     let fallback = config.backup.as_ref().map_or(DEFAULT_BACKUP, |b| &b.schedule).to_string();
     let backup = match raw.backup {
         None | Some(RawAppBackup::On(false)) => None,
-        Some(RawAppBackup::On(true)) => Some(AppBackup { schedule: fallback, before: None, service: None }),
+        Some(RawAppBackup::On(true)) => {
+            Some(AppBackup { schedule: fallback, mode: BackupMode::Pause, before: None, service: None })
+        }
         Some(RawAppBackup::Options(o)) => {
-            Some(AppBackup { schedule: o.schedule.unwrap_or(fallback), before: o.before, service: o.service })
+            let mode = o.mode.unwrap_or(if o.before.is_some() { BackupMode::Hook } else { BackupMode::Pause });
+            Some(AppBackup { schedule: o.schedule.unwrap_or(fallback), mode, before: o.before, service: o.service })
         }
     };
     if let Some(b) = &backup {
@@ -303,6 +423,11 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
             bail!("backup is on but the root automata.yml has no backup.bucket");
         }
         sched::parse(&b.schedule).context("backup.schedule")?;
+        match (b.mode, &b.before) {
+            (BackupMode::Hook, None) => bail!("backup.mode hook needs backup.before"),
+            (BackupMode::Pause | BackupMode::Live, Some(_)) => bail!("backup.before only runs with backup.mode hook"),
+            _ => {}
+        }
     }
     let backup = backup.map(|b| AppBackup { service: b.service.or_else(|| raw.service.clone()), ..b });
     if backup.as_ref().is_some_and(|b| b.before.is_some() && b.service.is_none()) {
@@ -344,11 +469,15 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
             bail!("volume {v:?} must look like name:/path/in/container");
         }
     }
-    if let Some(p) = &raw.path {
-        check_path(p)?;
-        if config.domain.is_none() {
-            bail!("path needs domain in the root automata.yml");
-        }
+    let port = raw.port.unwrap_or(3000);
+    let mut domains = vec![];
+    for d in raw.domains {
+        let (host, dport, service) = match d {
+            RawDomain::Short(h) => (h, None, None),
+            RawDomain::Full(f) => (f.host, f.port, f.service),
+        };
+        check_host(&host, true).context("domains")?;
+        domains.push(Domain { host, port: dport.unwrap_or(port), service });
     }
     let mut env = decrypt_all(&raw.encrypted_env)?;
     for (k, v) in raw.env {
@@ -368,39 +497,37 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
         source,
         image: raw.image,
         volumes,
-        path: raw.path,
-        domains: raw.domains.unwrap_or_default(),
+        domains,
         service: raw.service,
-        port: raw.port.unwrap_or(3000),
         env: Vars(env),
         backup,
         hash: hash_dir(dir)?,
     })
 }
 
+/// A lowercase hostname with at least two labels, or `*.` and one when `wildcard` is allowed.
+fn check_host(host: &str, wildcard: bool) -> Result<()> {
+    let bare = if wildcard { host.strip_prefix("*.").unwrap_or(host) } else { host };
+    let labels: Vec<&str> = bare.split('.').collect();
+    let ok = labels.len() >= 2
+        && bare.len() <= 253
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if !ok {
+        bail!("{host:?} must be a lowercase hostname like app.example.com");
+    }
+    Ok(())
+}
+
 fn decrypt_all(vars: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     vars.iter()
         .map(|(k, v)| Ok((k.clone(), crate::secret::decrypt(v).with_context(|| format!("encrypted_env.{k}"))?)))
         .collect()
-}
-
-/// Paths are `/` and one or more segments, and must not shadow the dashboard's own routes.
-fn check_path(path: &str) -> Result<()> {
-    let segments: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
-    let ok = path.starts_with('/')
-        && segments.iter().all(|s| {
-            !s.is_empty()
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
-                && *s != "."
-                && *s != ".."
-        });
-    if !ok {
-        bail!("path must look like /blog: letters, digits, - _ . ~ and no trailing slash");
-    }
-    if ["api", "app.js", "style.css"].contains(&segments[0]) {
-        bail!("path {path} is used by the dashboard");
-    }
-    Ok(())
 }
 
 fn hash_dir(dir: &Path) -> Result<String> {
@@ -432,7 +559,7 @@ fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_path, load};
+    use super::{Auth, BackupMode, check_host, load};
 
     fn infra(files: &[(&str, &str)]) -> (tempdir::Dir, super::Config) {
         let dir = tempdir::Dir::new();
@@ -490,12 +617,77 @@ mod tests {
     }
 
     #[test]
-    fn paths() {
-        for ok in ["/blog", "/a/b-c", "/v1.2", "/x_y~z"] {
-            assert!(check_path(ok).is_ok(), "{ok}");
+    fn domains() {
+        let r = "dashboard: {domain: automata.example.com, auth: open}\n";
+        let app = "domains:\n  - blog.example.com\n  - {host: api.example.com, port: 8080, service: api}\nport: 80\n";
+        let (_d, c) = infra(&[("automata.yml", r), ("apps/web/automata.yml", app)]);
+        let d = &c.apps[0].domains;
+        assert_eq!((d[0].host.as_str(), d[0].port, d[0].service.as_deref()), ("blog.example.com", 80, None));
+        assert_eq!((d[1].host.as_str(), d[1].port, d[1].service.as_deref()), ("api.example.com", 8080, Some("api")));
+
+        // The same hostname twice, the dashboard's, a path, or not a hostname.
+        let (_d, c) = infra(&[
+            ("automata.yml", r),
+            ("apps/a/automata.yml", "domains: [a.example.com]\n"),
+            ("apps/c/automata.yml", "domains: [a.example.com]\n"),
+            ("apps/d/automata.yml", "domains: [automata.example.com]\n"),
+            ("apps/e/automata.yml", "domains: [/e]\n"),
+            ("apps/f/automata.yml", "path: /f\n"),
+            ("apps/g/automata.yml", "domains: [Upper.example.com]\n"),
+        ]);
+        assert_eq!(c.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(c.invalid.len(), 5, "{:?}", c.invalid);
+    }
+
+    #[test]
+    fn root_settings() {
+        let (_d, c) = infra(&[]);
+        assert_eq!(c.dashboard.auth, Auth::Access, "fails closed by default");
+        assert!(c.self_update);
+        assert_eq!(c.cleanup.as_deref(), Some("0 4 * * 0"));
+        let (_d, c) = infra(&[("automata.yml", "cleanup: false\nbackup: {bucket: bkp, prefix: /hosts/apollo}\n")]);
+        assert_eq!(c.cleanup, None);
+        assert_eq!(c.backup.unwrap().prefix, "hosts/apollo/");
+
+        for bad in [
+            "dashboard: {auth: password}\n",
+            "dashboard: {auth: maybe}\n",
+            "backup: {bucket: bkp, prefix: ../x}\n",
+            "domain: a.example.com\n",
+        ] {
+            let dir = tempdir::Dir::new();
+            std::fs::write(dir.0.join("automata.yml"), bad).unwrap();
+            assert!(load(&dir.0).is_err(), "{bad}");
         }
-        for bad in ["", "/", "blog", "/blog/", "/a//b", "/..", "/a b", "/api", "/api/x", "/app.js", "/style.css"] {
-            assert!(check_path(bad).is_err(), "{bad}");
+    }
+
+    #[test]
+    fn backup_modes() {
+        let r = "backup: {bucket: bkp}\n";
+        let (_d, c) = infra(&[
+            ("automata.yml", r),
+            ("apps/a/automata.yml", "backup: true\n"),
+            ("apps/b/automata.yml", "service: db\nbackup: {before: pg_dump}\n"),
+            ("apps/c/automata.yml", "backup: {mode: live, schedule: '0 1 * * *'}\n"),
+            ("apps/d/automata.yml", "backup: {mode: hook}\n"),
+            ("apps/e/automata.yml", "backup: {mode: pause, before: x, service: db}\n"),
+            ("apps/f/automata.yml", "backup: {before: x}\n"),
+        ]);
+        let mode = |n: &str| c.apps.iter().find(|a| a.name == n).unwrap().backup.as_ref().unwrap().mode;
+        assert_eq!(mode("a"), BackupMode::Pause);
+        assert_eq!(mode("b"), BackupMode::Hook);
+        assert_eq!(mode("c"), BackupMode::Live);
+        assert_eq!(c.invalid.keys().collect::<Vec<_>>(), ["d", "e", "f"]);
+    }
+
+    #[test]
+    fn hosts() {
+        for ok in ["a.example.com", "x-1.b.co"] {
+            assert!(check_host(ok, false).is_ok(), "{ok}");
+        }
+        assert!(check_host("*.example.com", true).is_ok());
+        for bad in ["*.example.com", "localhost", "A.example.com", "-a.example.com", "a..b", "a.example.com/x"] {
+            assert!(check_host(bad, false).is_err(), "{bad}");
         }
     }
 }

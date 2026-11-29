@@ -1,4 +1,8 @@
 //! Replacing the running binary with the newest GitHub release.
+//!
+//! A release is only installed when its binary carries an Ed25519 signature from the key below,
+//! made by the release workflow. A checksum alone would not help: whoever can replace the binary
+//! on GitHub can replace its checksum too.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::ctx::Ctx;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release signing key, raw and base64. Its private half is the RELEASE_SIGNING_KEY secret.
+const PUBLIC_KEY: &str = "saRr21Cxnmgmn8fd9RFmjMGZA9nuCiGN71v3XJVswjw=";
 
 #[derive(Deserialize)]
 struct Release {
@@ -28,6 +34,7 @@ pub struct Update {
     pub version: semver::Version,
     binary: String,
     checksum: String,
+    signature: String,
 }
 
 /// The newest release, if it is newer than this binary and has a build for this machine.
@@ -53,7 +60,8 @@ pub async fn check(http: &reqwest::Client, repo: &str, token: Option<&str>) -> R
     let (Some(binary), Some(checksum)) = (url(&name), url(&format!("{name}.sha256"))) else {
         bail!("release {version} has no {name}");
     };
-    Ok(Some(Update { version, binary, checksum }))
+    let signature = url(&format!("{name}.sig")).with_context(|| format!("release {version} is not signed"))?;
+    Ok(Some(Update { version, binary, checksum, signature }))
 }
 
 /// Download, verify and swap in the new binary. Returns its path.
@@ -68,6 +76,9 @@ pub async fn install(http: &reqwest::Client, update: &Update) -> Result<PathBuf>
     if hex::encode(Sha256::digest(&bytes)) != want {
         bail!("checksum mismatch for {}", update.binary);
     }
+    let sig = get(update.signature.clone()).await?;
+    let key = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PUBLIC_KEY)?;
+    verify(&key, &bytes, &sig).with_context(|| format!("release {}", update.version))?;
 
     let exe = std::env::current_exe()?.canonicalize()?;
     let tmp = exe.with_file_name(".automata.new");
@@ -119,10 +130,34 @@ pub async fn run(ctx: &Ctx) {
     .await;
 }
 
+fn verify(key: &[u8], bytes: &[u8], sig: &[u8]) -> Result<()> {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(bytes, sig)
+        .map_err(|_| anyhow::anyhow!("the signature does not match the release signing key"))
+}
+
 /// Replace this process with the new binary. Same pid, so systemd keeps tracking it.
 fn restart(exe: &Path) {
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
     tracing::error!("restarting after update: {err}");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn signatures() {
+        let rng = ring::rand::SystemRandom::new();
+        let pair = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let sig = pair.sign(b"binary");
+        let key = pair.public_key().as_ref();
+        assert!(super::verify(key, b"binary", sig.as_ref()).is_ok());
+        assert!(super::verify(key, b"other", sig.as_ref()).is_err());
+        let embedded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, super::PUBLIC_KEY).unwrap();
+        assert_eq!(embedded.len(), 32);
+        assert!(super::verify(&embedded, b"binary", sig.as_ref()).is_err());
+    }
 }

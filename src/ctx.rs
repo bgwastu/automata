@@ -1,6 +1,7 @@
 //! Shared state: what is saved to disk, plus live status for the dashboard.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -138,6 +139,8 @@ pub fn now_ms() -> i64 {
 impl Ctx {
     pub fn new(env: Env) -> Result<Arc<Ctx>> {
         std::fs::create_dir_all(&env.data)?;
+        // state.json holds the tunnel token, and builds/ every app's decrypted environment.
+        std::fs::set_permissions(&env.data, std::fs::Permissions::from_mode(0o700))?;
         let state_path = env.data.join("state.json");
         let state = match std::fs::read(&state_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -188,7 +191,7 @@ impl Ctx {
         let json = self.state(|s| serde_json::to_vec_pretty(s)).expect("state serializes");
         let tmp = self.state_path.with_extension("json.tmp");
         let res = async {
-            tokio::fs::write(&tmp, json).await?;
+            write_private(&tmp, &json).await?;
             tokio::fs::rename(&tmp, &self.state_path).await
         };
         if let Err(e) = res.await {
@@ -262,6 +265,16 @@ impl Ctx {
     pub fn data(&self) -> &Path {
         &self.env.data
     }
+}
+
+/// Write a file only root can read, whatever the umask.
+pub async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut f = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).await?;
+    // `mode` only applies to new files.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600)).await?;
+    f.write_all(bytes).await?;
+    f.flush().await
 }
 
 fn new_log() -> Log {

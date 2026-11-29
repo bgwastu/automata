@@ -161,3 +161,45 @@ pub async fn volumes(project: &str) -> Result<Vec<String>> {
     let out = output(docker(["volume", "ls", "-q", "--filter", &filter])).await?;
     Ok(out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
+
+/// Images and build cache unused for this long are deleted by the cleanup job.
+const UNUSED_FOR: &str = "until=72h";
+
+/// Keep the disk from filling with old images and build cache. Images any container uses, running
+/// or stopped, are kept. Also pulls a new cloudflared, which the next sync starts.
+pub async fn cleanup(ctx: &crate::ctx::Ctx) {
+    let log = |l: &str| {
+        tracing::info!("cleanup: {l}");
+        ctx.log("automata", l);
+    };
+    ctx.log_clear("automata");
+    let steps: [(&str, Vec<&str>); 3] = [
+        ("pulling cloudflared", vec!["pull", "--quiet", crate::tunnel::IMAGE]),
+        ("removing unused images", vec!["image", "prune", "-af", "--filter", UNUSED_FOR]),
+        ("removing old build cache", vec!["builder", "prune", "-af", "--filter", UNUSED_FOR]),
+    ];
+    for (what, args) in steps {
+        log(what);
+        match output(docker(args)).await {
+            Ok(out) => {
+                if let Some(l) = out.lines().rev().find(|l| l.contains("reclaimed")) {
+                    log(l.trim());
+                }
+            }
+            Err(e) => log(&format!("{what} failed: {e:#}")),
+        }
+    }
+    ctx.reconcile();
+}
+
+pub async fn unpause_all() {
+    let Ok(ids) = output(docker(["ps", "-q", "--filter", "label=automata.app", "--filter", "status=paused"])).await
+    else {
+        return;
+    };
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if !ids.is_empty() {
+        tracing::warn!("unpausing {} container(s) left paused", ids.len());
+        let _ = output(docker(["unpause"].into_iter().chain(ids))).await;
+    }
+}

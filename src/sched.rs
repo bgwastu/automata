@@ -1,4 +1,4 @@
-//! One scheduler loop for every periodic job: backups, image checks and self-update.
+//! One scheduler loop for every periodic job: backups, image checks, cleanup and self-update.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +22,7 @@ pub enum Job {
     Backup(String),
     Images,
     SelfUpdate,
+    Cleanup,
 }
 
 struct Entry {

@@ -80,8 +80,8 @@ export function renderHeader(view) {
     view.runtime_error && `Runtime status unavailable: ${view.runtime_error}`,
     view.tunnel_error && `Tunnel: ${view.tunnel_error}`,
     view.self_error && `Self-update: ${view.self_error}`,
-    auth.access === "failed" && `Cloudflare Access: ${auth.access_error}`,
-    auth.access === "off" && !auth.password && "The dashboard is open to anyone who can reach it. Set DASHBOARD_PASSWORD or configure Cloudflare Access.",
+    auth.mode === "access" && auth.access === "failed" && `Cloudflare Access: ${auth.access_error}`,
+    auth.mode === "open" && "The dashboard is open to anyone who can reach it (dashboard.auth: open).",
     ...view.invalid.map((item) => `apps/${item.name}: ${item.error}`),
   ].filter(Boolean);
   $("alerts").hidden = !alerts.length;

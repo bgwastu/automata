@@ -45,6 +45,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      # Automata only installs updates signed with this key. The public half is in src/selfupdate.rs.
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$SIGNING_KEY" || { echo "the RELEASE_SIGNING_KEY secret is not set"; exit 1; }
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > key.pem
+          for f in automata-*-linux; do openssl pkeyutl -sign -inkey key.pem -rawin -in "$f" -out "$f.sig"; done
+          rm key.pem
       - run: gh release create "$GITHUB_REF_NAME" automata-* --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

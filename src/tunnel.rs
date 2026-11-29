@@ -15,6 +15,7 @@ use crate::ctx::{Ctx, DnsRecord, Tunnel};
 use crate::docker::{self, docker};
 
 const CONTAINER: &str = "automata-cloudflared";
+pub const IMAGE: &str = "cloudflare/cloudflared:latest";
 const OWNER: &str = "managed by automata";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -120,9 +121,11 @@ pub async fn ensure(ctx: &Ctx, api: &Api<'_>, config: &Config, gateway: &str) ->
 
     // The label records what the container was started with, so a change recreates it.
     let want = format!("{}@{gateway}", tunnel.id);
-    let format = r#"{{.State.Running}} {{index .Config.Labels "automata.tunnel"}}"#;
+    // The cleanup job pulls new cloudflared images; a container on an older one is recreated.
+    let image = docker::output(docker(["image", "inspect", "-f", "{{.Id}}", IMAGE])).await.unwrap_or_default();
+    let format = r#"{{.State.Running}} {{index .Config.Labels "automata.tunnel"}} {{.Image}}"#;
     let have = docker::output(docker(["inspect", "-f", format, CONTAINER])).await.unwrap_or_default();
-    if have.trim() == format!("true {want}") {
+    if have.trim() == format!("true {want} {}", image.trim()) {
         return Ok(());
     }
     let _ = docker::output(docker(["rm", "-f", CONTAINER])).await;
@@ -145,7 +148,7 @@ pub async fn ensure(ctx: &Ctx, api: &Api<'_>, config: &Config, gateway: &str) ->
         "max-file=3",
         "-e",
         "TUNNEL_TOKEN",
-        "cloudflare/cloudflared:latest",
+        IMAGE,
         "tunnel",
         "--no-autoupdate",
         "run",
@@ -263,7 +266,8 @@ pub struct R2 {
 /// Creates the bucket the first time and keeps its expiry rules in line with `keep`.
 pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo) -> Result<R2> {
     let api = Api::new(ctx, config)?;
-    let cache_key = hex::encode(Sha256::digest(format!("{}\0{}\0{:?}", api.token, repo.bucket, repo.keep)));
+    let cache_key =
+        hex::encode(Sha256::digest(format!("{}\0{}\0{}\0{:?}", api.token, repo.bucket, repo.prefix, repo.keep)));
     let mut cached = ctx.r2.lock().await;
     if let Some((k, r2)) = cached.as_ref()
         && *k == cache_key
@@ -286,7 +290,7 @@ pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo) -> Result<R2> {
             .await
             .context("creating the R2 bucket; the token needs Account > Workers R2 Storage > Edit")?;
     }
-    api.call::<Value>(reqwest::Method::PUT, &format!("{path}/lifecycle"), Some(lifecycle(&repo.keep)))
+    api.call::<Value>(reqwest::Method::PUT, &format!("{path}/lifecycle"), Some(lifecycle(&repo.prefix, &repo.keep)))
         .await
         .context("setting the bucket's expiry rules")?;
     let endpoint = format!("https://{account}.r2.cloudflarestorage.com").parse()?;
@@ -299,12 +303,13 @@ pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo) -> Result<R2> {
 }
 
 /// Each tier is a prefix that R2 empties by age, so nothing in Automata ever deletes a backup.
-fn lifecycle(keep: &Keep) -> Value {
+/// The rules cover the whole bucket's configuration, so hosts sharing a bucket must agree on `keep`.
+fn lifecycle(prefix: &str, keep: &Keep) -> Value {
     const DAY: u64 = 86400;
     let mut rules = vec![json!({
         "id": "automata: abort stale uploads",
         "enabled": true,
-        "conditions": { "prefix": "" },
+        "conditions": { "prefix": prefix },
         "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": DAY } },
     })];
     for (tier, n, days) in [("daily", keep.daily, 1), ("weekly", keep.weekly, 7), ("monthly", keep.monthly, 31)] {

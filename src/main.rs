@@ -6,7 +6,6 @@ mod deploy;
 mod docker;
 mod git;
 mod images;
-mod proxy;
 mod reconcile;
 mod sched;
 mod secret;
@@ -29,13 +28,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("update") => update().await,
+        Some("check") => check(std::env::args().nth(2).as_deref().unwrap_or(".")),
         Some("encrypt") => {
             let mut value = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
             println!("{}", secret::encrypt(value.strip_suffix('\n').unwrap_or(&value))?);
             Ok(())
         }
-        Some(other) => bail!("unknown command {other}\nusage: automata [update | encrypt < value | --version]"),
+        Some(other) => {
+            bail!("unknown command {other}\nusage: automata [update | check [infra-dir] | encrypt < value | --version]")
+        }
     }
 }
 
@@ -75,6 +77,8 @@ async fn serve() -> Result<()> {
         tokio::spawn(async move { axum::serve(listener, app).await });
     }
 
+    // A backup that was cut off mid-copy may have left containers paused.
+    docker::unpause_all().await;
     tokio::spawn(sched::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
     let check = ctx.clone();
@@ -84,6 +88,33 @@ async fn serve() -> Result<()> {
     });
     tracing::info!("automata {} watching {}", selfupdate::VERSION, ctx.env.infra);
     reconcile::run(ctx).await;
+    Ok(())
+}
+
+/// Read an infra checkout the way the service would and report what it found.
+fn check(dir: &str) -> Result<()> {
+    let readable = secret::readable_or_skip();
+    let config = config::load(std::path::Path::new(dir))?;
+    if !readable {
+        println!("note: {} is not set, so encrypted values were not decrypted", secret::VAR);
+    }
+    println!(
+        "dashboard: {} (auth: {:?})",
+        config.dashboard.domain.as_deref().unwrap_or("local only"),
+        config.dashboard.auth
+    );
+    for app in &config.apps {
+        let urls: Vec<_> = app.domains.iter().map(|d| d.host.as_str()).collect();
+        let backup =
+            app.backup.as_ref().map(|b| format!(", backup {:?} at {}", b.mode, b.schedule)).unwrap_or_default();
+        println!("ok   {}: {}{backup}", app.name, if urls.is_empty() { "no domains".into() } else { urls.join(", ") });
+    }
+    for (name, e) in &config.invalid {
+        println!("FAIL {name}: {e}");
+    }
+    if !config.invalid.is_empty() {
+        bail!("{} app(s) have errors", config.invalid.len());
+    }
     Ok(())
 }
 

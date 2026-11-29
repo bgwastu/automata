@@ -1,8 +1,9 @@
 //! Cloudflare Access in front of the dashboard.
 //!
-//! When an Access application covers Automata's domain, every dashboard request must carry a token
-//! Access signed for that application. Access only guards `/` (the rest of the domain is bypassed
-//! so path apps stay public), so the token is checked here on every request, not just at the edge.
+//! With `dashboard.auth: access`, every dashboard request must carry a token signed for the Access
+//! application that covers the dashboard domain. The token is checked here on every request, not
+//! just at the edge, so a request that reaches Automata some other way (the docker network, a
+//! misconfigured bypass rule) is still refused.
 //! The browser sends it as the `CF_Authorization` cookie, and Access adds the
 //! `Cf-Access-Jwt-Assertion` header on requests it handled itself.
 //!
@@ -74,7 +75,7 @@ impl Access {
 
 /// Look for the Access application, at most every ten minutes unless the domain or token changed.
 pub async fn refresh(ctx: &Ctx, config: &Config) {
-    let (Some(domain), Some(token)) = (&config.domain, &config.secrets.cloudflare_token) else {
+    let (Some(domain), Some(token)) = (&config.dashboard.domain, &config.secrets.cloudflare_token) else {
         *ctx.access.mode.lock().unwrap() = Mode::Off;
         return;
     };

@@ -187,17 +187,20 @@ async fn target(ctx: &Ctx, app: &App) -> Result<Target> {
 }
 
 fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
-    // Automata's own domain goes to Automata, which serves the dashboard and proxies app paths.
+    // The dashboard domain goes to Automata itself.
+    let automata = format!("http://automata-host:{}", ctx.env.port);
     let mut out: Vec<Route> = config
+        .dashboard
         .domain
         .iter()
-        .map(|d| Route { hostname: d.clone(), service: format!("http://automata-host:{}", ctx.env.port), dns: true })
+        .map(|d| Route { hostname: d.clone(), service: automata.clone(), dns: true })
         .collect();
     // An app whose automata.yml stopped parsing keeps the routes it had.
     let kept = previous.into_iter().flat_map(|p| &p.apps).filter(|a| config.invalid.contains_key(&a.name));
     for app in config.apps.iter().chain(kept) {
         for d in &app.domains {
-            out.push(Route { hostname: d.clone(), service: format!("http://{}:{}", app.name, app.port), dns: false });
+            let alias = config::alias(&app.name, d.service.as_deref());
+            out.push(Route { hostname: d.host.clone(), service: format!("http://{alias}:{}", d.port), dns: true });
         }
     }
     // Cloudflare matches ingress rules in order, so wildcards go after exact names.
@@ -207,6 +210,9 @@ fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
 
 fn jobs(config: &Config) -> Vec<(Job, String)> {
     let mut jobs = vec![(Job::Images, config.image_check.clone()), (Job::SelfUpdate, "17 */6 * * *".into())];
+    if let Some(c) = &config.cleanup {
+        jobs.push((Job::Cleanup, c.clone()));
+    }
     for app in &config.apps {
         if let Some(b) = &app.backup {
             jobs.push((Job::Backup(app.name.clone()), b.schedule.clone()));
@@ -256,5 +262,8 @@ pub async fn job(ctx: &Ctx, job: Job) {
             }
         }
         Job::SelfUpdate => selfupdate::run(ctx).await,
+        Job::Cleanup => {
+            ctx.queue("automata", "cleanup", crate::docker::cleanup(ctx)).await;
+        }
     }
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::config::Auth;
 use crate::ctx::{Ctx, LogEvent, Outcome};
 use crate::deploy::{self, compose};
 use crate::docker::{self, Container};
@@ -40,8 +41,6 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
-        // Outside auth: app paths are public, like the apps' own domains.
-        .layer(middleware::from_fn_with_state(ctx.clone(), crate::proxy::layer))
         .with_state(ctx)
 }
 
@@ -49,20 +48,18 @@ fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-/// Pages that open without signing in: the login form needs its stylesheet.
 /// Who is signed in, from the Cloudflare Access token. `None` without Access.
 #[derive(Clone)]
 struct User(Option<String>);
 
-/// Two independent locks, either or both of which may be on:
+/// `dashboard.auth` picks exactly one lock, and a lock that cannot be checked keeps the door shut:
 ///
-/// - Cloudflare Access, when an Access application covers the domain. Every request needs a token
-///   Access signed for it, checked here because Access itself only guards `/`.
-/// - DASHBOARD_PASSWORD in the root `encrypted_env`. Everything but the login page needs a
-///   session cookie.
+/// - `access`: every request needs a token from the Cloudflare Access application covering the
+///   dashboard domain. Without such an application nothing opens.
+/// - `password`: everything but the login page needs a session from DASHBOARD_PASSWORD.
+/// - `open`: anyone who can reach the dashboard. Only on purpose.
 ///
-/// With neither, the dashboard is open, and it says so. Writes also need a header a cross-site
-/// form cannot send.
+/// Writes also need a header a cross-site form cannot send.
 async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
     // Until the infra repo is read there is no way to know what is required.
     let Some(config) = ctx.config() else {
@@ -73,54 +70,69 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let api = path.starts_with("/api/") || req.method() != Method::GET;
-    let password = config.secrets.password.as_deref();
-    let user = match ctx.access.mode() {
-        access::Mode::On { team, aud } => {
-            let Some(token) = access::token(req.headers()) else {
-                return denied(
-                    api,
-                    "This request did not come through Cloudflare Access. Open the dashboard at its domain to sign in.",
-                );
-            };
-            match access::verify(&ctx, &team, &aud, token).await {
-                Ok(user) => Some(user),
-                Err(e) => {
-                    tracing::warn!("cloudflare access token from {} rejected: {e:#}", session::client(req.headers()));
+    let user = match config.dashboard.auth {
+        Auth::Open => None,
+        Auth::Password => {
+            let password = config.secrets.password.as_deref().unwrap_or_default();
+            if path != "/login" && !session::signed_in(req.headers(), password) {
+                if api {
+                    return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
+                }
+                return Redirect::to("/login").into_response();
+            }
+            None
+        }
+        Auth::Access => match ctx.access.mode() {
+            access::Mode::On { team, aud } => {
+                let Some(token) = access::token(req.headers()) else {
                     return denied(
                         api,
-                        &format!(
-                            "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
-                        ),
+                        "This request did not come through Cloudflare Access. Open the dashboard at its domain to sign in.",
                     );
+                };
+                match access::verify(&ctx, &team, &aud, token).await {
+                    Ok(user) => Some(user),
+                    Err(e) => {
+                        tracing::warn!(
+                            "cloudflare access token from {} rejected: {e:#}",
+                            session::client(req.headers())
+                        );
+                        return denied(
+                            api,
+                            &format!(
+                                "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
+                            ),
+                        );
+                    }
                 }
             }
-        }
-        // Without a password, Access is the only lock, so a failed lookup must not open the door.
-        access::Mode::Unknown | access::Mode::Failed(_) if password.is_none() => {
-            let why = match ctx.access.mode() {
-                access::Mode::Failed(e) => {
-                    format!("Could not check whether Cloudflare Access protects the dashboard: {e}")
-                }
-                _ => "Checking whether Cloudflare Access protects the dashboard. Try again in a few seconds.".into(),
-            };
-            return page(StatusCode::SERVICE_UNAVAILABLE, api, "Not available", &why);
-        }
-        _ => None,
+            mode => {
+                let why = match (mode, &config.dashboard.domain) {
+                    (access::Mode::Failed(e), _) => {
+                        format!("Could not check whether Cloudflare Access protects the dashboard: {e}")
+                    }
+                    (access::Mode::Unknown, _) => {
+                        "Checking whether Cloudflare Access protects the dashboard. Try again in a few seconds.".into()
+                    }
+                    (_, None) => "dashboard.auth is access, which needs dashboard.domain in automata.yml.".into(),
+                    (_, Some(d)) => format!(
+                        "dashboard.auth is access, but no Cloudflare Access application covers {d}. Add one, or set dashboard.auth to password."
+                    ),
+                };
+                return page(StatusCode::SERVICE_UNAVAILABLE, api, "Not available", &why);
+            }
+        },
     };
-    if let Some(password) = password
-        && path != "/login"
-        && !session::signed_in(req.headers(), password)
-    {
-        if api {
-            return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
-        }
-        return Redirect::to("/login").into_response();
-    }
     if req.method() == Method::POST && path != "/login" && !req.headers().contains_key("x-automata") {
         return StatusCode::FORBIDDEN.into_response();
     }
     req.extensions_mut().insert(User(user));
     next.run(req).await
+}
+
+/// DASHBOARD_PASSWORD, when it is the dashboard's lock.
+fn password(ctx: &Ctx) -> Option<String> {
+    ctx.config().filter(|c| c.dashboard.auth == Auth::Password).and_then(|c| c.secrets.password.clone())
 }
 
 fn denied(api: bool, why: &str) -> Response {
@@ -150,7 +162,7 @@ fn login_html(status: StatusCode, message: &str) -> Response {
 }
 
 async fn login_page(State(ctx): Ctxt, headers: HeaderMap) -> Response {
-    match ctx.config().and_then(|c| c.secrets.password.clone()) {
+    match password(&ctx) {
         Some(p) if !session::signed_in(&headers, &p) => login_html(StatusCode::OK, ""),
         _ => Redirect::to("/").into_response(),
     }
@@ -162,7 +174,7 @@ struct LoginForm {
 }
 
 async fn login(State(ctx): Ctxt, headers: HeaderMap, Form(form): Form<LoginForm>) -> Response {
-    let Some(password) = ctx.config().and_then(|c| c.secrets.password.clone()) else {
+    let Some(password) = password(&ctx) else {
         return Redirect::to("/").into_response();
     };
     let client = session::client(&headers);
@@ -252,14 +264,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         apps.push(AppView {
             name: app.name.clone(),
             source,
-            urls: config
-                .as_ref()
-                .and_then(|c| c.domain.as_ref())
-                .zip(app.path.as_ref())
-                .map(|(d, p)| format!("{d}{p}"))
-                .into_iter()
-                .chain(app.domains.iter().cloned())
-                .collect(),
+            urls: app.domains.iter().map(|d| d.host.clone()).collect(),
             rev: s.current.as_ref().map(|c| c.rev.clone()),
             commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
@@ -292,9 +297,10 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             "result": infra.result, "applied": applied,
         },
         "runtime_error": runtime_error,
-        "domain": config.as_ref().and_then(|c| c.domain.clone()),
+        "domain": config.as_ref().and_then(|c| c.dashboard.domain.clone()),
         "auth": {
-            "password": config.as_ref().is_some_and(|c| c.secrets.password.is_some()),
+            "mode": config.as_ref().map(|c| c.dashboard.auth),
+            "password": config.as_ref().is_some_and(|c| c.dashboard.auth == Auth::Password),
             "access": match ctx.access.mode() {
                 access::Mode::On { .. } => "on",
                 access::Mode::Off => "off",

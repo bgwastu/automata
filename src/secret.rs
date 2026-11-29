@@ -27,8 +27,22 @@ fn password() -> Result<SecretString> {
     Ok(p.clone().with_context(|| format!("set {VAR} in /etc/automata/env to read encrypted_env"))?.into())
 }
 
+/// For `automata check` on a machine without the password: values are only checked to be base64.
+static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether encrypted values can be read here. If not, they are taken as is, for `automata check`.
+pub fn readable_or_skip() -> bool {
+    let ok = password().is_ok();
+    UNCHECKED.store(!ok, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
 pub fn decrypt(value: &str) -> Result<String> {
     let value: String = value.split_whitespace().collect();
+    if UNCHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+        base64::engine::general_purpose::STANDARD.decode(&value).context("not base64")?;
+        return Ok(String::new());
+    }
     if let Some(v) = CACHE.lock().unwrap().get_or_insert_default().get(&value) {
         return Ok(v.clone());
     }
