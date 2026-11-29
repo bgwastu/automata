@@ -1,7 +1,5 @@
 # Set up Automata
 
-Starting with v0.7, secrets live on the host. Update the infra YAML and prepare the host secret files before upgrading from an earlier version.
-
 ## 1. Install
 
 Use a Linux server with Docker, the Compose plugin, and systemd.
@@ -11,7 +9,7 @@ curl -fsSL https://raw.githubusercontent.com/bgwastu/automata/main/install.sh | 
 sudoedit /etc/automata/env
 ```
 
-Set `INFRA_REPO=owner/repo`. Append `#branch` to follow a branch other than `main`. Set `GITHUB_TOKEN` for private repos. Keep `/etc/automata/env` readable only by root.
+Set `INFRA_REPO=owner/repo`. Append `#branch` to follow a branch other than `main`. Set `GITHUB_TOKEN` for private repos and `AUTOMATA_PASSWORD` to unlock encrypted secrets. Keep `/etc/automata/env` readable only by root.
 
 ## 2. Configure the dashboard
 
@@ -23,7 +21,7 @@ dashboard:
   auth: access
 ```
 
-Set `CLOUDFLARE_API_TOKEN` in `/etc/automata/env`. The token needs **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups.
+Put `CLOUDFLARE_API_TOKEN` under `encrypted_env` in this root YAML. The token needs **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups. Automata also accepts the token from its service environment.
 
 Create a Cloudflare Access application for the dashboard hostname. For password login, set `auth: password` in YAML and `DASHBOARD_PASSWORD` in `/etc/automata/env`. Restart the service after changing its environment. Use `auth: open` only for an isolated dashboard.
 
@@ -47,17 +45,24 @@ sudo systemctl start automata
 
 Open the dashboard to see the first sync. **Preview changes** shows pending deployments, route changes, and Access policy changes. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
 
-### Add app secrets
+### Encrypt secrets
 
-List the required names in the app's `automata.yml`:
+Set `AUTOMATA_PASSWORD` in the environment where you run `automata encrypt`. Use the same strong passphrase on the server and keep it separate from `DASHBOARD_PASSWORD`.
 
-```yaml
-secret_env: [JWT_SECRET, CSRF_SECRET]
+```sh
+automata encrypt < /path/to/private-secret-file
 ```
 
-On the server, create `/etc/automata/secrets/<app>.env` with permissions `0600` inside the private `0700` directory. Write one `NAME=value` per line. Values are literal, including dollar signs and hashes. Use a JSON double-quoted string for values with line breaks or a leading double quote, for example `PRIVATE_KEY="first line\nsecond line"`. Set `AUTOMATA_SECRETS_DIR` in the service environment to use a different directory.
+The command reads the value exactly as supplied, including any trailing newline, and prints ciphertext. Put the result under `encrypted_env`. In the root file this field accepts `CLOUDFLARE_API_TOKEN`. In an app file it accepts the app's secret variables:
 
-Only the names in `secret_env` reach the main service and Compose interpolation. To rotate an app secret, update its file and sync. Back up these files and `/etc/automata/env` separately from the infra repo and application volume backups.
+```yaml
+encrypted_env:
+  JWT_SECRET: "<ciphertext from automata encrypt>"
+```
+
+Commit the ciphertext and sync. Automata uses age passphrase encryption internally. The server can deploy unattended once configured. Keep a private backup of the passphrase so a replacement server can decrypt the repo.
+
+For apps using host-local files, `secret_env` still selects variables from `/etc/automata/secrets/<app>.env`. Keep the directory at `0700` and files at `0600`. Each line is a literal `NAME=value`, with JSON double quotes available for multiline values.
 
 ### Manage Cloudflare Access policies
 

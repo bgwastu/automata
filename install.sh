@@ -30,7 +30,9 @@ if [ ! -f /etc/automata/env ]; then
 INFRA_REPO=owner/infra
 # Fine-grained token with read access to the infra repo and app repos.
 GITHUB_TOKEN=
-# Required for Cloudflare Tunnel, DNS, Access, and R2.
+# Unlocks encrypted_env in the infra repo.
+AUTOMATA_PASSWORD=
+# For Cloudflare credentials supplied directly by the service environment.
 CLOUDFLARE_API_TOKEN=
 # Only required if dashboard.auth is password.
 DASHBOARD_PASSWORD=

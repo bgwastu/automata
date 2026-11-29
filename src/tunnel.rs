@@ -67,7 +67,7 @@ impl<'a> Api<'a> {
             .secrets
             .cloudflare_token
             .as_deref()
-            .context("set CLOUDFLARE_API_TOKEN in the service environment")?;
+            .context("set CLOUDFLARE_API_TOKEN in the root encrypted_env or service environment")?;
         Ok(Self::with_token(ctx, token))
     }
 

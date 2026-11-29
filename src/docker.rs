@@ -17,7 +17,7 @@ where
     let mut cmd = Command::new("docker");
     // Compose files can interpolate the environment, so keep Automata's own secrets out of it.
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    for key in ["GITHUB_TOKEN", "CLOUDFLARE_API_TOKEN", "DASHBOARD_PASSWORD"] {
+    for key in ["GITHUB_TOKEN", "CLOUDFLARE_API_TOKEN", "DASHBOARD_PASSWORD", crate::secrets::PASSPHRASE_ENV] {
         cmd.env_remove(key);
     }
     cmd

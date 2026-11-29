@@ -39,6 +39,9 @@
         }
       ]
     },
+    "encrypted_env": {
+      "$ref": "#/$defs/RawRootEncryptedEnv"
+    },
     "image_check": {
       "type": [
         "string",
@@ -152,6 +155,18 @@
       "required": [
         "bucket"
       ]
+    },
+    "RawRootEncryptedEnv": {
+      "type": "object",
+      "properties": {
+        "CLOUDFLARE_API_TOKEN": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "RawSchedule": {
       "anyOf": [

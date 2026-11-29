@@ -32,6 +32,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("update") => update().await,
+        Some("encrypt") => {
+            if std::env::args_os().nth(2).is_some() {
+                bail!("usage: automata encrypt < secret-file");
+            }
+            let mut value = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
+            println!("{}", secrets::encrypt(&value)?);
+            Ok(())
+        }
         Some("check") => {
             let mut dir = None;
             let mut require_secrets = false;
@@ -51,7 +60,7 @@ async fn main() -> Result<()> {
         }
         Some(other) => {
             bail!(
-                "unknown command {other}\nusage: automata [update | check [infra-dir] [--require-secrets] | schema root|app | --version]"
+                "unknown command {other}\nusage: automata [update | check [infra-dir] [--require-secrets] | encrypt | schema root|app | --version]"
             )
         }
     }

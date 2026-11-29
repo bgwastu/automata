@@ -93,8 +93,9 @@ struct Plan {
 async fn restore_last_config(ctx: &Ctx) {
     let applied = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
     if let Some(commit) = applied.filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
-        && let Ok(config) = config::load(&ctx.data().join("infra").join(&commit))
-        && ctx.data().join("infra").join(&commit).join(".automata-ok").is_file()
+        && let dir = ctx.data().join("infra").join(&commit)
+        && dir.join(".automata-ok").is_file()
+        && let Ok(Ok(config)) = tokio::task::spawn_blocking(move || config::load(&dir)).await
     {
         let config = Arc::new(config);
         *ctx.config.write().unwrap() = Some(config.clone());
@@ -110,7 +111,7 @@ pub async fn preview(ctx: &Ctx) -> Result<Preview> {
 async fn plan(ctx: &Ctx) -> Result<Plan> {
     let previous = ctx.config();
     let (dir, commit) = sync_infra(ctx).await?;
-    let config = Arc::new(config::load(&dir)?);
+    let config = Arc::new(tokio::task::spawn_blocking(move || config::load(&dir)).await??);
     let routes = routes(ctx, &config, previous.as_deref());
     let mut targets = BTreeMap::new();
     let mut changes = Vec::new();

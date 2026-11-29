@@ -211,6 +211,15 @@ struct RawRoot {
     cleanup: Option<RawSchedule>,
     self_update: Option<bool>,
     cloudflare_account: Option<String>,
+    #[serde(default)]
+    encrypted_env: RawRootEncryptedEnv,
+}
+
+#[derive(JsonSchema, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawRootEncryptedEnv {
+    #[serde(rename = "CLOUDFLARE_API_TOKEN")]
+    cloudflare_token: Option<String>,
 }
 
 pub fn schema(kind: &str) -> Result<schemars::Schema> {
@@ -261,6 +270,9 @@ struct RawApp {
     #[serde(default)]
     /// Names read from the server's private file for this app.
     secret_env: Vec<String>,
+    /// Passphrase-encrypted values stored in Git.
+    #[serde(default)]
+    encrypted_env: BTreeMap<String, String>,
     backup: Option<RawAppBackup>,
 }
 
@@ -330,7 +342,9 @@ pub fn load_checked(root: &Path, require_secrets: bool) -> Result<Config> {
             || config.backup.is_some()
             || config.apps.iter().any(|app| !app.domains.is_empty()))
     {
-        bail!("set CLOUDFLARE_API_TOKEN in the service environment to use Cloudflare routing or backups");
+        bail!(
+            "set CLOUDFLARE_API_TOKEN in the root encrypted_env or service environment to use Cloudflare routing or backups"
+        );
     }
     Ok(config)
 }
@@ -343,8 +357,16 @@ fn service_secrets() -> Secrets {
     Secrets { cloudflare_token: var("CLOUDFLARE_API_TOKEN"), password: var("DASHBOARD_PASSWORD") }
 }
 
-fn load_with(root: &Path, secret_dir: Option<&Path>, secrets: Secrets) -> Result<Config> {
+fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Result<Config> {
     let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
+    if let Some(value) = raw.encrypted_env.cloudflare_token {
+        secrets.cloudflare_token = crate::secrets::read_encrypted(&value, secret_dir.is_some())
+            .context("encrypted_env.CLOUDFLARE_API_TOKEN")?;
+        anyhow::ensure!(
+            secrets.cloudflare_token.as_deref() != Some(""),
+            "encrypted_env.CLOUDFLARE_API_TOKEN must not be empty"
+        );
+    }
     let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
     sched::parse(&image_check).context("image_check")?;
     let cleanup = match raw.cleanup {
@@ -547,6 +569,10 @@ fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) 
         anyhow::ensure!(declared.insert(key.clone()), "duplicate variable in secret_env: {key}");
         anyhow::ensure!(!raw.env.contains_key(key), "{key} is in both env and secret_env");
     }
+    for key in raw.encrypted_env.keys() {
+        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in encrypted_env: {key:?}");
+        anyhow::ensure!(!declared.contains(key) && !raw.env.contains_key(key), "{key} is declared more than once");
+    }
     let mut env: BTreeMap<_, _> = raw
         .env
         .into_iter()
@@ -559,6 +585,13 @@ fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) 
             (key, value)
         })
         .collect();
+    for (key, ciphertext) in raw.encrypted_env {
+        if let Some(value) = crate::secrets::read_encrypted(&ciphertext, secret_dir.is_some())
+            .with_context(|| format!("encrypted_env.{key}"))?
+        {
+            env.insert(key, value);
+        }
+    }
     let mut hash = hash_dir(dir)?;
     if let Some(secret_dir) = secret_dir.filter(|_| !declared.is_empty()) {
         let mut file = crate::secrets::read(secret_dir, name)?;

@@ -19,6 +19,14 @@
         "$ref": "#/$defs/RawDomain"
       }
     },
+    "encrypted_env": {
+      "description": "Passphrase-encrypted values stored in Git.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
     "env": {
       "type": "object",
       "additionalProperties": {
