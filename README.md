@@ -34,3 +34,5 @@ Set up Automata on my Linux server using https://raw.githubusercontent.com/bgwas
 - **Keep encrypted secrets in Git.** One server-side passphrase unlocks the repo. Validate the config with `automata check`.
 
 [Download a release](https://github.com/bgwastu/automata/releases) or read the [MIT license](LICENSE).
+
+AI-assisted and human-validated.
