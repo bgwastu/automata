@@ -31,11 +31,13 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/style.css", get(|| async { asset("text/css", include_str!("../ui/style.css")) }))
         .route("/app.js", get(|| async { asset("text/javascript", include_str!("../ui/app.js")) }))
         .route("/api/dashboard/view.js", get(|| async { asset("text/javascript", include_str!("../ui/view.js")) }))
+        .route("/api/dashboard/toast.js", get(|| async { asset("text/javascript", include_str!("../ui/toast.js")) }))
         .route("/api/dashboard/jobs.js", get(|| async { asset("text/javascript", include_str!("../ui/jobs.js")) }))
         .route("/api/dashboard/logs.js", get(|| async { asset("text/javascript", include_str!("../ui/logs.js")) }))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/sync", post(sync))
+        .route("/api/sync/preview", get(sync_preview))
         .route("/api/apps/{name}/task", get(task))
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/snapshots", get(snapshots))
@@ -273,6 +275,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             Some(c) => format!("{}@{}", s.github, &c[..7]),
             None => format!("{}#{}", s.github, s.branch),
         });
+        let busy = ctx.busy(&app.name);
         apps.push(ctx.app(&app.name, |s| AppView {
             name: app.name.clone(),
             source,
@@ -285,7 +288,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             deployed_at: s.current.as_ref().map(|c| c.at),
             failed: s.failed.clone(),
             error: problems.get(&app.name).cloned().or_else(|| s.error.clone()),
-            busy: ctx.busy(&app.name),
+            busy,
             containers: containers.iter().filter(|c| c.app == app.name).map(view).collect(),
             backup: app.backup.as_ref().map(|b| BackupView {
                 schedule: b.schedule.clone(),
@@ -309,7 +312,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         "infra": {
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
-            "result": infra.result, "applied": applied,
+            "result": infra.result, "applied": applied, "review_required": infra.review_required,
         },
         "runtime_error": runtime_error,
         "domain": config.as_ref().and_then(|c| c.dashboard.domain.clone()),
@@ -346,11 +349,24 @@ async fn events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infall
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+async fn sync_preview(State(ctx): Ctxt) -> Response {
+    match crate::reconcile::preview(&ctx).await {
+        Ok(plan) => Json(plan).into_response(),
+        Err(error) => (StatusCode::CONFLICT, format!("{error:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    approved: Option<String>,
+}
+
 /// Pull now, and retry deploys that failed.
-async fn sync(State(ctx): Ctxt) -> (StatusCode, Json<Value>) {
+async fn sync(State(ctx): Ctxt, Query(q): Query<SyncQuery>) -> (StatusCode, Json<Value>) {
     let request = {
         let mut infra = ctx.infra.lock().unwrap();
         infra.requested += 1;
+        infra.approval = q.approved;
         infra.requested
     };
     ctx.reconcile();
@@ -484,7 +500,7 @@ async fn action(
     enum Task {
         Restart,
         Backup(crate::config::BackupRepo),
-        Restore(crate::config::BackupRepo, String),
+        Restore(crate::config::BackupRepo, String, bool),
         Rollback(String),
         Resume,
     }
@@ -492,9 +508,10 @@ async fn action(
     let (label, task) = match (action.as_str(), repo) {
         ("restart", _) => ("restart", Task::Restart),
         ("backup", Some(repo)) if app.backup.is_some() => ("backup", Task::Backup(repo)),
-        ("restore", Some(repo)) => {
+        ("restore" | "test-restore", Some(repo)) => {
             let Some(id) = q.snapshot else { return (StatusCode::BAD_REQUEST, "snapshot is required").into_response() };
-            ("restore", Task::Restore(repo, id))
+            let test = action == "test-restore";
+            (if test { "test restore" } else { "restore" }, Task::Restore(repo, id, test))
         }
         ("rollback", _) => {
             let Some(id) = q.deployment else {
@@ -521,12 +538,12 @@ async fn action(
                 backup::backup(&ctx, &repo, &app).await;
                 Ok(())
             }
-            Task::Restore(repo, id) => {
-                let result = backup::restore(&ctx, &repo, &name, &id).await;
+            Task::Restore(repo, id, test) => {
+                let result = backup::restore(&ctx, &repo, &name, &id, test).await;
                 backup::record_activity(
                     &ctx,
                     &name,
-                    "restore",
+                    if test { "restore_test" } else { "restore" },
                     &Outcome {
                         at: crate::ctx::now_ms(),
                         ok: result.is_ok(),

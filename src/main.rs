@@ -114,6 +114,7 @@ async fn serve() -> Result<()> {
     // A backup that was cut off mid-copy may have left containers paused.
     docker::unpause_all().await;
     jobs::recover(&ctx).await?;
+    backup::recover(&ctx).await;
     history::recover(&ctx).await;
     tokio::spawn(jobs::run(ctx.clone()));
     tokio::spawn(sched::run(ctx.clone()));

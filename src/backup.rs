@@ -9,12 +9,12 @@ use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Local, Utc};
 use rusty_s3::S3Action;
 use rusty_s3::actions::ListObjectsV2;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::config::{App, BackupMode, BackupRepo, Keep};
-use crate::ctx::{Ctx, Outcome, now_ms};
+use crate::ctx::{Ctx, Outcome, Release, now_ms};
 use crate::deploy::compose;
 use crate::docker::{self, docker};
 use crate::tunnel::R2;
@@ -28,7 +28,15 @@ const TIME: &str = "%Y%m%dT%H%M%SZ";
 
 /// A throwaway container with the volumes mounted, running `script` at the lowest CPU priority.
 fn helper(mounts: &[String], script: &str) -> Command {
-    let mut a: Vec<String> = ["run", "--rm", "-i", "--cpu-shares", "128"].map(String::from).to_vec();
+    helper_named(mounts, script, None)
+}
+
+fn helper_named(mounts: &[String], script: &str, name: Option<&str>) -> Command {
+    let mut a: Vec<String> =
+        ["run", "--rm", "-i", "--network", "none", "--cpu-shares", "128"].map(String::from).to_vec();
+    if let Some(name) = name {
+        a.extend(["--name".into(), name.into()]);
+    }
     for m in mounts {
         a.extend(["-v".into(), m.clone()]);
     }
@@ -80,7 +88,7 @@ async fn archive(ctx: &Ctx, name: &str, vols: &[String], file: &Path, pause: boo
     let copied = async {
         let out = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file).await?;
         let mounts: Vec<String> = vols.iter().map(|v| format!("{v}:/volumes/{v}:ro")).collect();
-        let mut child = helper(&mounts, "cd /volumes && tar -c . | gzip -6")
+        let mut child = helper(&mounts, "set -o pipefail; cd /volumes && tar -c . | gzip -6")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -117,6 +125,9 @@ async fn archive(ctx: &Ctx, name: &str, vols: &[String], file: &Path, pause: boo
 
 pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
     let name = &app.name;
+    if ctx.restore_pending(name) {
+        return;
+    }
     ctx.log_clear(name);
     let file = staging(ctx, &format!("{name}.tar.gz"));
     let result = async {
@@ -126,7 +137,7 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
             bail!("app has no volumes to back up");
         }
         let config = ctx.config().context("the infra repo is not loaded")?;
-        let r2 = crate::tunnel::r2(ctx, &config, repo).await?;
+        let r2 = crate::tunnel::r2(ctx, &config, repo, true).await?;
         let mode = app.backup.as_ref().map_or(BackupMode::Pause, |b| b.mode);
         if let Some(b) = &app.backup
             && let (BackupMode::Hook, Some(before), Some(service)) = (b.mode, &b.before, &b.service)
@@ -278,7 +289,7 @@ pub struct Snapshot {
 
 pub async fn snapshots(ctx: &Ctx, repo: &BackupRepo, name: &str) -> Result<Vec<Snapshot>> {
     let config = ctx.config().context("the infra repo is not loaded")?;
-    let r2 = crate::tunnel::r2(ctx, &config, repo).await?;
+    let r2 = crate::tunnel::r2(ctx, &config, repo, false).await?;
     let mut out = vec![];
     for tier in TIERS {
         let prefix = format!("{}{tier}/{name}/", repo.prefix);
@@ -315,70 +326,259 @@ pub async fn snapshots(ctx: &Ctx, repo: &BackupRepo, name: &str) -> Result<Vec<S
     Ok(out)
 }
 
-/// Replace the app's volumes with a snapshot, without ever leaving them half restored:
-///
-/// 1. Download the snapshot and check it reads as a whole archive, while the app keeps running.
-/// 2. Stop the app and upload its current volumes as a new daily backup, so the restore can be undone.
-/// 3. Unpack into a staging folder, and only then swap each volume's contents.
-pub async fn restore(ctx: &Ctx, repo: &BackupRepo, name: &str, snapshot: &str) -> Result<()> {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PendingRestore {
+    release: Release,
+    volumes: Vec<String>,
+    stage: String,
+    undo_ready: bool,
+}
+
+pub async fn restore(ctx: &Ctx, repo: &BackupRepo, name: &str, snapshot: &str, test: bool) -> Result<()> {
     let Some((tier, stamp)) = snapshot
         .split_once('/')
         .filter(|(t, s)| TIERS.contains(t) && chrono::NaiveDateTime::parse_from_str(s, TIME).is_ok())
     else {
         bail!("bad snapshot id");
     };
-    let cur = ctx.app(name, |s| s.current.clone()).context("app is not deployed")?;
+    let release = ctx.app(name, |s| s.current.clone()).context("app is not deployed")?;
+    let volumes = docker::volumes(name).await?;
+    if volumes.is_empty() {
+        bail!("app has no volumes to restore");
+    }
+
     ctx.log_clear(name);
     let config = ctx.config().context("the infra repo is not loaded")?;
-    let r2 = crate::tunnel::r2(ctx, &config, repo).await?;
+    let r2 = crate::tunnel::r2(ctx, &config, repo, false).await?;
     let key = format!("{}{tier}/{name}/{stamp}.tar.gz", repo.prefix);
     let file = staging(ctx, &format!("{name}.restore.tar.gz"))?;
-    let before = staging(ctx, &format!("{name}.tar.gz"))?;
+    let mut salt = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+        .map_err(|_| anyhow::anyhow!("could not generate a restore volume name"))?;
+    let stage = format!("automata-restore-{}", hex::encode(salt));
+    let pending = PendingRestore { release, volumes, stage: stage.clone(), undo_ready: false };
     let result = async {
         ctx.log(name, format!("downloading {key}"));
         download(ctx, &r2, &key, &file).await?;
-        ctx.log(name, "checking the archive");
-        let mut check = helper(&[], "tar -tz > /dev/null");
-        check.stdin(Stdio::from(std::fs::File::open(&file)?));
-        docker::must(check, |l| ctx.log(name, l)).await.context("the snapshot is not a readable archive")?;
+        docker::must(docker(["volume", "create", "--label", "automata.restore-stage", &stage]), |_| {}).await?;
+        stage_snapshot(ctx, name, &pending, &file, false).await?;
+        if test {
+            ctx.log(name, "test restore verified in a disposable volume");
+            return Ok(());
+        }
+        apply_restore(ctx, &r2, repo, name, &pending).await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&file).await;
+    if ctx.app(name, |s| s.pending_restore.is_none()) {
+        discard(ctx, name, &pending).await;
+    }
+    result
+}
 
-        let vols = docker::volumes(name).await?;
-        ctx.log(name, format!("stopping {name}"));
-        docker::must(compose(name, &cur, &["stop"]), |l| ctx.log(name, l)).await?;
-        let swapped = async {
-            let undo = key_now(repo, name);
-            ctx.log(name, format!("saving the current data to {undo}"));
-            archive(ctx, name, &vols, &before, false).await?;
-            upload_file(ctx, &r2, &undo, &before).await.context("saving the current data")?;
+fn undo_file(ctx: &Ctx, name: &str) -> Result<PathBuf> {
+    staging(ctx, &format!("{name}.restore-undo.tar.gz"))
+}
 
-            ctx.log(name, format!("restoring {key}"));
-            let mounts: Vec<String> = vols.iter().map(|v| format!("{v}:/volumes/{v}")).collect();
-            let script = r#"set -e
-mkdir /staging
-tar -xz --numeric-owner -C /staging
+async fn stage_snapshot(ctx: &Ctx, name: &str, pending: &PendingRestore, snapshot: &Path, all: bool) -> Result<()> {
+    ctx.log(name, "unpacking and checking the staged snapshot");
+    // The archive is extracted in a helper that has no live volume mounts.
+    let mut check = helper(
+        &[format!("{}:/staging", pending.stage)],
+        r#"set -e
+find /staging -mindepth 1 -delete
+tar --numeric-owner -xz -C /staging"#,
+    );
+    check.stdin(Stdio::from(std::fs::File::open(snapshot)?));
+    docker::must(check, |l| ctx.log(name, l)).await.context("extracting the snapshot")?;
+    let mount = format!("{}:/staging:ro", pending.stage);
+    let mut scan = helper(
+        &[mount],
+        r#"for d in /staging/*; do
+  if [ -d "$d" ] && [ ! -L "$d" ]; then basename "$d"; fi
+done"#,
+    );
+    scan.stdin(Stdio::null());
+    let names = docker::output(scan).await?;
+    let count = pending.volumes.iter().filter(|v| names.lines().any(|n| n == v.as_str())).count();
+    if count == 0 || (all && count != pending.volumes.len()) {
+        bail!("snapshot does not contain the expected app volumes");
+    }
+    ctx.log(name, format!("staged {count} of {} app volumes", pending.volumes.len()));
+    Ok(())
+}
+
+async fn replace_staged(ctx: &Ctx, name: &str, pending: &PendingRestore) -> Result<()> {
+    let mut mounts = vec![format!("{}:/staging:ro", pending.stage)];
+    mounts.extend(pending.volumes.iter().map(|v| format!("{v}:/volumes/{v}")));
+    let script = r#"set -e
 for v in /volumes/*/; do
   n=$(basename "$v")
-  if [ -d "/staging/$n" ]; then
+  if [ -d "/staging/$n" ] && [ ! -L "/staging/$n" ]; then
     find "$v" -mindepth 1 -delete
     cp -a "/staging/$n/." "$v"
   else
     echo "$n is not in the snapshot, left as it was"
   fi
 done"#;
-            let mut restore = helper(&mounts, script);
-            restore.stdin(Stdio::from(std::fs::File::open(&file)?));
-            docker::must(restore, |l| ctx.log(name, l)).await.context("restoring")
+    let copy = format!("{}-copy", pending.stage);
+    let mut cmd = helper_named(&mounts, script, Some(&copy));
+    cmd.stdin(Stdio::null());
+    docker::must(cmd, |l| ctx.log(name, l)).await.context("copying the staged volumes")
+}
+
+async fn start_healthy(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
+    docker::must(compose(name, release, &["start"]), |l| ctx.log(name, l)).await?;
+    let ids = docker::output(compose(name, release, &["ps", "--all", "--quiet"])).await?;
+    let ids: Vec<_> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        bail!("no containers found after starting the app");
+    }
+    // Some Compose versions only offer --wait on "up". Inspect the existing
+    // containers after "start" so a restore never pulls or creates replacements.
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let format =
+            "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}}";
+        loop {
+            let states =
+                docker::output(docker(["inspect", "-f", format].into_iter().chain(ids.iter().copied()))).await?;
+            let mut ready = true;
+            let mut running = false;
+            for state in states.lines() {
+                match state.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["running", "healthy" | "none", _] => running = true,
+                    ["running", "starting", _] | ["created" | "restarting", _, _] => ready = false,
+                    ["exited", _, "0"] => {}
+                    _ => bail!("container failed to start cleanly: {state}"),
+                }
+            }
+            if ready {
+                if !running {
+                    bail!("no app containers stayed running");
+                }
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        .await;
-        docker::must(compose(name, &cur, &["start"]), |l| ctx.log(name, l)).await?;
-        swapped
+    })
+    .await
+    .context("timed out waiting for the restored app")??;
+    crate::deploy::settled(ctx, name).await
+}
+
+async fn apply_restore(ctx: &Ctx, r2: &R2, repo: &BackupRepo, name: &str, pending: &PendingRestore) -> Result<()> {
+    let undo = undo_file(ctx, name)?;
+    ctx.app(name, |s| s.pending_restore = Some(pending.clone()));
+    if !ctx.save_state().await {
+        ctx.app(name, |s| s.pending_restore = None);
+        bail!("could not save the restore recovery record");
+    }
+    let result = async {
+        docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await?;
+        ctx.log(name, "saving the original volumes");
+        archive(ctx, name, &pending.volumes, &undo, false).await?;
+        tokio::fs::File::open(&undo).await?.sync_all().await?;
+        let key = key_now(repo, name);
+        upload_file(ctx, r2, &key, &undo).await.context("uploading the original volumes")?;
+        ctx.app(name, |s| s.pending_restore.as_mut().unwrap().undo_ready = true);
+        if !ctx.save_state().await {
+            bail!("could not save the restore recovery record");
+        }
+        replace_staged(ctx, name, pending).await?;
+        ctx.log(name, "checking the app with the restored volumes");
+        start_healthy(ctx, name, &pending.release).await?;
+        clear_pending(ctx, name).await
     }
     .await;
-    let _ = tokio::fs::remove_file(&file).await;
-    let _ = tokio::fs::remove_file(&before).await;
-    result?;
-    ctx.log(name, "restored");
+    match result {
+        Ok(()) => {
+            ctx.log(name, "restored and verified healthy");
+            Ok(())
+        }
+        Err(error) => {
+            ctx.log(name, format!("restore failed: {error:#}"));
+            match recover_one(ctx, name).await {
+                Ok(()) => bail!("{error:#}; original volumes restored"),
+                Err(recovery) => {
+                    // If the health check of the rewind also failed, keep the app stopped for recovery.
+                    let stop = docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await;
+                    let stop = stop.err().map(|e| format!("; stopping the app failed: {e:#}")).unwrap_or_default();
+                    let message = format!("Restore recovery required: {recovery:#}{stop}");
+                    ctx.app(name, |s| s.error = Some(message.clone()));
+                    ctx.save().await;
+                    bail!("{error:#}; {message}");
+                }
+            }
+        }
+    }
+}
+
+async fn clear_pending(ctx: &Ctx, name: &str) -> Result<()> {
+    let saved = ctx.app(name, |s| s.pending_restore.take());
+    if !ctx.save_state().await {
+        ctx.app(name, |s| s.pending_restore = saved);
+        bail!("could not clear the restore recovery record");
+    }
     Ok(())
+}
+
+async fn discard(ctx: &Ctx, name: &str, pending: &PendingRestore) {
+    let _ = docker::output(docker(["volume", "rm", &pending.stage])).await;
+    if let Ok(path) = undo_file(ctx, name) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+async fn recover_one(ctx: &Ctx, name: &str) -> Result<()> {
+    let Some(pending) = ctx.app(name, |s| s.pending_restore.clone()) else { return Ok(()) };
+    ctx.log(name, "recovering the app after a failed or interrupted restore");
+    if pending.undo_ready {
+        let label = format!("name=^/{}-copy$", pending.stage);
+        let id = docker::output(docker(["ps", "-aq", "--filter", &label])).await?;
+        if !id.trim().is_empty() {
+            docker::must(docker(["rm", "-f", id.trim()]), |l| ctx.log(name, l)).await?;
+        }
+        docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await?;
+        docker::must(docker(["volume", "create", &pending.stage]), |_| {}).await?;
+        stage_snapshot(ctx, name, &pending, &undo_file(ctx, name)?, true).await?;
+        replace_staged(ctx, name, &pending).await?;
+    }
+    start_healthy(ctx, name, &pending.release).await?;
+    ctx.app(name, |s| {
+        if s.error.as_deref().is_some_and(|message| message.starts_with("Restore recovery required:")) {
+            s.error = None;
+        }
+    });
+    clear_pending(ctx, name).await?;
+    discard(ctx, name, &pending).await;
+    ctx.log(name, "original volumes restored");
+    Ok(())
+}
+
+pub async fn recover(ctx: &Ctx) {
+    let names = ctx.state(|s| {
+        s.apps.iter().filter(|(_, a)| a.pending_restore.is_some()).map(|(n, _)| n.clone()).collect::<Vec<_>>()
+    });
+    if names.is_empty() {
+        return;
+    }
+    for name in names {
+        let result = recover_one(ctx, &name).await;
+        let message = match result {
+            Ok(()) => "Interrupted restore recovered".to_string(),
+            Err(error) => {
+                tracing::error!("restore recovery for {name}: {error:#}");
+                format!("Restore recovery required: {error:#}")
+            }
+        };
+        ctx.app(&name, |s| {
+            if s.pending_restore.is_some() {
+                s.error = Some(message.clone());
+            }
+        });
+        record_activity(ctx, &name, "restore", &Outcome { at: now_ms(), ok: false, message: Some(message) });
+    }
+    ctx.save().await;
 }
 
 /// A daily key for a backup made now, outside the schedule.
@@ -409,6 +609,98 @@ async fn download(ctx: &Ctx, r2: &R2, key: &str, file: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    #[ignore = "uses disposable Docker containers and volumes"]
+    async fn interrupted_restore_reinstates_original_data_and_health() {
+        use crate::config::Env;
+
+        let name = format!("automata-restore-fixture-{}-{}", std::process::id(), now_ms());
+        let root = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&root).unwrap();
+        let compose_path = root.join("compose.yml");
+        std::fs::write(
+            &compose_path,
+            "services:\n  app:\n    image: alpine:3\n    command: [tail, -f, /dev/null]\n    volumes: [data:/data]\n    healthcheck:\n      test: [CMD, test, -f, /data/healthy]\n      interval: 1s\n      retries: 2\nvolumes: {data: {}}\n",
+        ).unwrap();
+        let env = || Env {
+            data: root.join("state"),
+            infra: root.display().to_string(),
+            github_token: None,
+            port: 0,
+            release_repo: String::new(),
+        };
+        let release = Release {
+            rev: "test".into(),
+            commit: None,
+            infra: None,
+            dir: root.clone(),
+            compose: compose_path,
+            at: 0,
+            domains: None,
+        };
+        let muted = |_: &str| {};
+        let stage = format!("{name}-stage");
+        let result: Result<()> = async {
+            let ctx = Ctx::new(env())?;
+            docker::must(compose(&name, &release, &["up", "-d"]), muted).await?;
+            docker::must(
+                compose(
+                    &name,
+                    &release,
+                    &["exec", "-T", "app", "sh", "-c", "touch /data/healthy; echo original >/data/value"],
+                ),
+                muted,
+            )
+            .await?;
+            let volumes = docker::volumes(&name).await?;
+            let volume = volumes.first().context("Compose created no volume")?;
+            let pending = PendingRestore {
+                release: release.clone(),
+                volumes: volumes.clone(),
+                stage: stage.clone(),
+                undo_ready: true,
+            };
+            docker::must(docker(["volume", "create", &stage]), muted).await?;
+            let snapshot = root.join("replacement.tar.gz");
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                std::fs::File::create(&snapshot)?,
+                flate2::Compression::default(),
+            ));
+            let data = b"replacement";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, format!("./{volume}/value"), data.as_slice())?;
+            tar.into_inner()?.finish()?;
+            stage_snapshot(&ctx, &name, &pending, &snapshot, false).await?;
+            let current =
+                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])).await?;
+            assert_eq!(current.trim(), "original");
+            docker::must(compose(&name, &release, &["stop"]), muted).await?;
+            archive(&ctx, &name, &volumes, &undo_file(&ctx, &name)?, false).await?;
+            ctx.app(&name, |s| s.pending_restore = Some(pending.clone()));
+            assert!(ctx.save_state().await);
+            replace_staged(&ctx, &name, &pending).await?;
+            let error = start_healthy(&ctx, &name, &release).await.expect_err("the replacement has no health marker");
+            assert!(error.to_string().contains("container failed to start cleanly"));
+            drop(ctx);
+
+            let ctx = Ctx::new(env())?;
+            assert!(ctx.restore_pending(&name));
+            recover_one(&ctx, &name).await?;
+            assert!(!ctx.restore_pending(&name));
+            let current =
+                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])).await?;
+            assert_eq!(current.trim(), "original");
+            Ok(())
+        }
+        .await;
+        let _ = docker::output(compose(&name, &release, &["down", "--volumes"])).await;
+        let _ = docker::output(docker(["volume", "rm", &stage])).await;
+        let _ = std::fs::remove_dir_all(root);
+        result.unwrap();
+    }
 
     #[test]
     fn tiers() {

@@ -407,12 +407,16 @@ impl Operations {
             conn.prepare("SELECT kind,at,ok,message FROM backup_activity WHERE app=? ORDER BY id DESC LIMIT 50")?;
         Ok(stmt
             .query_map([app], |r| {
-                let kind = if r.get::<_, String>(0)? == "restore" { "restore" } else { "backup" };
+                let (kind, label) = match r.get::<_, String>(0)?.as_str() {
+                    "restore" => ("restore", "Restore"),
+                    "restore_test" => ("restore_test", "Test restore"),
+                    _ => ("backup", "Backup"),
+                };
                 Ok(Activity {
                     kind,
                     at: r.get(1)?,
                     status: if r.get(2)? { "succeeded" } else { "failed" }.into(),
-                    label: if kind == "restore" { "Restore" } else { "Backup" }.into(),
+                    label: label.into(),
                     detail: r.get(3)?,
                     target: "backups",
                 })

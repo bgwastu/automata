@@ -1,10 +1,13 @@
 //! Making the host match the infra repo.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::{self, App, Config};
 use crate::ctx::{AppliedInfra, Ctx, now_ms};
@@ -19,17 +22,18 @@ pub const NETWORK: &str = "automata";
 const INTERVAL: Duration = Duration::from_secs(30);
 
 pub async fn run(ctx: Arc<Ctx>) {
+    restore_last_config(&ctx).await;
     loop {
-        let (request, retry) = {
+        let (request, retry, approval) = {
             let mut infra = ctx.infra.lock().unwrap();
             infra.syncing = true;
-            (infra.requested, infra.requested > infra.completed)
+            (infra.requested, infra.requested > infra.completed, infra.approval.take())
         };
         ctx.changed();
         if retry {
             ctx.state(|s| s.apps.values_mut().for_each(|a| a.failed = None));
         }
-        let applied = once(&ctx).await;
+        let applied = once(&ctx, approval.as_deref()).await;
         let at = now_ms();
         let commit = ctx.infra.lock().unwrap().commit.clone();
         let changed = applied
@@ -58,33 +62,161 @@ pub async fn run(ctx: Arc<Ctx>) {
     }
 }
 
-async fn once(ctx: &Ctx) -> bool {
+#[derive(Serialize)]
+pub struct Preview {
+    id: String,
+    commit: Option<String>,
+    changes: Vec<Change>,
+    pub review_required: bool,
+}
+
+#[derive(Serialize)]
+struct Change {
+    operation: &'static str,
+    subject: String,
+    detail: String,
+}
+
+struct Plan {
+    config: Arc<Config>,
+    previous: Option<Arc<Config>>,
+    routes: Vec<Route>,
+    targets: BTreeMap<String, Result<Target, String>>,
+    gone: Vec<String>,
+    preview: Preview,
+}
+
+async fn restore_last_config(ctx: &Ctx) {
+    let applied = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
+    if let Some(commit) = applied.filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        && let Ok(config) = config::load(&ctx.data().join("infra").join(&commit))
+        && ctx.data().join("infra").join(&commit).join(".automata-ok").is_file()
+    {
+        let config = Arc::new(config);
+        *ctx.config.write().unwrap() = Some(config.clone());
+        crate::access::refresh(ctx, &config).await;
+    }
+}
+
+pub async fn preview(ctx: &Ctx) -> Result<Preview> {
+    let _lock = ctx.plan_gate.try_lock().context("Sync is running. Try preview again when it finishes.")?;
+    Ok(plan(ctx).await?.preview)
+}
+
+async fn plan(ctx: &Ctx) -> Result<Plan> {
     let previous = ctx.config();
-    let mut applied = true;
-    let config = match sync_infra(ctx).await {
-        Ok((dir, commit)) => match config::load(&dir) {
-            Ok(c) => {
-                let c = Arc::new(c);
-                *ctx.config.write().unwrap() = Some(c.clone());
-                let mut infra = ctx.infra.lock().unwrap();
-                infra.error = None;
-                infra.commit = commit;
-                Some(c)
-            }
-            Err(e) => {
-                applied = false;
-                ctx.infra.lock().unwrap().error = Some(format!("{e:#}"));
-                previous.clone()
-            }
-        },
-        Err(e) => {
-            applied = false;
-            ctx.infra.lock().unwrap().error = Some(format!("{e:#}"));
-            previous.clone()
+    let (dir, commit) = sync_infra(ctx).await?;
+    let config = Arc::new(config::load(&dir)?);
+    let routes = routes(ctx, &config, previous.as_deref());
+    let mut targets = BTreeMap::new();
+    let mut changes = Vec::new();
+    let mut review_required = false;
+    for app in &config.apps {
+        let target = target(ctx, app, commit.clone()).await.map_err(|e| format!("{e:#}"));
+        let (current, held) = ctx.state(|s| {
+            s.apps
+                .get(&app.name)
+                .map(|a| (a.current.as_ref().map(|d| d.rev.clone()), a.rollback_hold))
+                .unwrap_or_default()
+        });
+        match &target {
+            Ok(t) if current.as_ref() != Some(&t.rev) => changes.push(Change {
+                operation: if held { "held" } else { "deploy" },
+                subject: app.name.clone(),
+                detail: t.rev.clone(),
+            }),
+            Err(e) => changes.push(Change { operation: "error", subject: app.name.clone(), detail: e.clone() }),
+            _ => {}
+        }
+        targets.insert(app.name.clone(), target);
+    }
+    for (name, error) in &config.invalid {
+        changes.push(Change { operation: "error", subject: name.clone(), detail: error.clone() });
+    }
+    let wanted: BTreeSet<_> = config.apps.iter().map(|app| app.name.as_str()).collect();
+    let gone = ctx.state(|s| {
+        s.apps
+            .iter()
+            .filter(|(name, _)| !wanted.contains(name.as_str()) && !config.invalid.contains_key(*name))
+            .map(|(name, app)| (name.clone(), app.current.is_some()))
+            .collect::<Vec<_>>()
+    });
+    for (name, live) in &gone {
+        if *live {
+            review_required = true;
+            changes.push(Change {
+                operation: "remove_app",
+                subject: name.clone(),
+                detail: "Stop and remove app containers".into(),
+            });
+        }
+    }
+    let previous_routes = match ctx.state(|s| (s.route_specs.clone(), s.routes.is_some())) {
+        (Some(routes), _) => routes,
+        (None, true) => tunnel::current_routes(ctx, previous.as_deref().unwrap_or(&config)).await?,
+        (None, false) => Vec::new(),
+    };
+    review_required |= append_route_changes(&mut changes, &previous_routes, &routes);
+    let id = hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required))?));
+    Ok(Plan {
+        config,
+        previous,
+        routes,
+        targets,
+        gone: gone.into_iter().map(|(name, _)| name).collect(),
+        preview: Preview { id, commit, changes, review_required },
+    })
+}
+
+fn append_route_changes(changes: &mut Vec<Change>, old: &[Route], new: &[Route]) -> bool {
+    let old: BTreeMap<_, _> = old.iter().map(|r| (r.hostname.as_str(), r)).collect();
+    let new: BTreeMap<_, _> = new.iter().map(|r| (r.hostname.as_str(), r)).collect();
+    for (host, route) in &new {
+        let operation = match old.get(host) {
+            Some(old) if *old == *route => continue,
+            Some(_) => "change_route",
+            None => "add_route",
+        };
+        changes.push(Change { operation, subject: (*host).into(), detail: route.service.clone() });
+    }
+    let mut removed = false;
+    for host in old.keys().filter(|host| !new.contains_key(*host)) {
+        removed = true;
+        changes.push(Change {
+            operation: "remove_route",
+            subject: (*host).into(),
+            detail: "Stop serving this hostname".into(),
+        });
+    }
+    removed
+}
+
+async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
+    let _lock = ctx.plan_gate.lock().await;
+    let Plan { config, previous, routes, mut targets, gone, preview } = match plan(ctx).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
+            return false;
         }
     };
-    let Some(config) = config else { return false };
-
+    let needs_review = preview.review_required && approval != Some(preview.id.as_str());
+    {
+        let mut infra = ctx.infra.lock().unwrap();
+        infra.error = None;
+        infra.commit = preview.commit.clone();
+        infra.review_required = needs_review;
+    }
+    if needs_review {
+        // Local checkouts may lack a previous on-disk infra commit.
+        if previous.is_none() {
+            *ctx.config.write().unwrap() = Some(config.clone());
+            crate::access::refresh(ctx, &config).await;
+        }
+        return false;
+    }
+    *ctx.config.write().unwrap() = Some(config.clone());
+    let mut applied = true;
     let gateway = match docker::ensure_network(NETWORK).await {
         Ok(g) => g,
         Err(e) => {
@@ -92,7 +224,6 @@ async fn once(ctx: &Ctx) -> bool {
             return false;
         }
     };
-    let routes = routes(ctx, &config, previous.as_deref());
     let tunnel = async {
         if routes.is_empty() && ctx.state(|s| s.tunnel.is_none()) {
             return Ok(());
@@ -109,14 +240,14 @@ async fn once(ctx: &Ctx) -> bool {
     ctx.changed();
 
     for app in &config.apps {
-        let target = match target(ctx, app).await {
+        let target = match targets.remove(&app.name).expect("resolved plan target") {
             Ok(t) => {
                 ctx.problems.lock().unwrap().remove(&app.name);
                 t
             }
             Err(e) => {
                 applied = false;
-                ctx.problems.lock().unwrap().insert(app.name.clone(), format!("{e:#}"));
+                ctx.problems.lock().unwrap().insert(app.name.clone(), e);
                 continue;
             }
         };
@@ -143,14 +274,6 @@ async fn once(ctx: &Ctx) -> bool {
         applied &= ctx.app(&app.name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev));
     }
 
-    // Apps whose folder is gone. An app that failed to load keeps running as it was.
-    let gone: Vec<String> = ctx.state(|s| {
-        s.apps
-            .keys()
-            .filter(|n| !config.apps.iter().any(|a| &a.name == *n) && !config.invalid.contains_key(*n))
-            .cloned()
-            .collect()
-    });
     for name in gone {
         match ctx.try_queue(&name, "remove", deploy::remove(ctx, &name)).await {
             Some(Ok(())) => {}
@@ -161,7 +284,22 @@ async fn once(ctx: &Ctx) -> bool {
             None => applied = false,
         }
     }
+    let last = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
+    prune_infra(ctx, preview.commit.as_deref(), last.as_deref()).await;
     applied
+}
+
+async fn prune_infra(ctx: &Ctx, current: Option<&str>, last: Option<&str>) {
+    let Some(current) = current else { return };
+    let root = ctx.data().join("infra");
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.file_name();
+        let name = file.to_string_lossy();
+        if name != current && Some(name.as_ref()) != last {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
 }
 
 /// Fetch the infra repo, or use it in place when it is a local folder.
@@ -178,19 +316,11 @@ async fn sync_infra(ctx: &Ctx) -> Result<(PathBuf, Option<String>)> {
         git::download(ctx, repo, &commit, &dir).await.context("infra repo")?;
         tokio::fs::write(dir.join(".automata-ok"), "").await?;
     }
-    if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
-        while let Ok(Some(e)) = entries.next_entry().await {
-            if e.path() != dir {
-                let _ = tokio::fs::remove_dir_all(e.path()).await;
-            }
-        }
-    }
     Ok((dir, Some(commit)))
 }
 
 /// What should be running: the infra folder's hash, plus the source commit when the app has one.
-async fn target(ctx: &Ctx, app: &App) -> Result<Target> {
-    let infra = ctx.infra.lock().unwrap().commit.clone();
+async fn target(ctx: &Ctx, app: &App, infra: Option<String>) -> Result<Target> {
     let Some(source) = &app.source else {
         return Ok(Target { rev: app.hash[..12].into(), commit: None, infra });
     };
@@ -260,7 +390,7 @@ pub async fn job(ctx: &Ctx, job: Job) {
     match job {
         Job::Backup(name) => {
             let (Some(repo), Some(app)) = (&config.backup, config.apps.iter().find(|a| a.name == name)) else { return };
-            if ctx.app(&name, |s| s.current.is_some()) {
+            if ctx.app(&name, |s| s.current.is_some() && s.pending_restore.is_none()) {
                 ctx.queue(&name, "backup", crate::backup::backup(ctx, repo, app)).await;
             }
         }
@@ -281,5 +411,26 @@ pub async fn job(ctx: &Ctx, job: Job) {
         Job::Cleanup => {
             ctx.queue("automata", "cleanup", crate::docker::cleanup(ctx)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_removed_hostnames_require_review() {
+        let route =
+            |host: &str, port| Route { hostname: host.into(), service: format!("http://service:{port}"), dns: true };
+        let old = [route("app.example.org", 3000)];
+        let mut changes = Vec::new();
+        assert!(!append_route_changes(&mut changes, &old, &old));
+        assert!(changes.is_empty());
+        let new = [route("app.example.org", 3001), route("extra.example.org", 3000)];
+        assert!(!append_route_changes(&mut changes, &old, &new));
+        assert_eq!(changes.iter().map(|c| c.operation).collect::<Vec<_>>(), ["change_route", "add_route"]);
+        changes.clear();
+        assert!(append_route_changes(&mut changes, &new, &old));
+        assert!(changes.iter().any(|c| c.operation == "remove_route" && c.subject == "extra.example.org"));
     }
 }

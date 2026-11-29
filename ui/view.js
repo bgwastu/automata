@@ -65,6 +65,7 @@ export function renderHeader(view) {
   const syncPending = infra.requested > infra.completed;
   const sync = infra.syncing ? { tone: "busy", label: "Syncing" } :
     syncPending ? { tone: "busy", label: "Sync queued" } :
+    infra.review_required ? { tone: "busy", label: "Review required" } :
     infra.result === false ? { tone: "bad", label: "Sync incomplete" } :
     infra.result === true ? null : { tone: "muted", label: "Waiting for first sync" };
   updateHtml($("sync-state"), sync
@@ -95,7 +96,7 @@ const routeLink = (url) => url.startsWith("*.") ? escape(url) :
 const routesList = (urls) => `<ul class="routes">${urls.map((url) => `<li>${routeLink(url)}</li>`).join("")}</ul>`;
 
 function deployCell(app, repo) {
-  const link = appLink(app.name, "task");
+  const link = appLink(app.name, "activity");
   const last = app.commit || app.infra_commit;
   const deployed = last ? github(app.commit ? app.source?.split(/[#@]/)[0] || "" : repo, last) : "";
   const at = app.deployed_at ? when(app.deployed_at) : "";
@@ -239,7 +240,7 @@ export function renderSnapshots(list) {
     <td class="snapshot-created" role="cell">${calendarTime(item.time)}</td>
     <td class="snapshot-tier" role="cell">${escape(item.id.split("/")[0])}</td>
     <td class="snapshot-size" role="cell">${size(item.size)}</td>
-    <td class="snapshot-action" role="cell"><button type="button" data-restore="${escape(item.id)}">Restore</button></td></tr>`);
+    <td class="snapshot-action" role="cell"><button type="button" data-restore="${escape(item.id)}">Restore…</button></td></tr>`);
   updateHtml($("snapshot-list"), rows.length ? `<table class="snapshot-table" role="table" aria-label="Backup snapshots">
     <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th><th class="snapshot-action" scope="col">Action</th></tr></thead>
     <tbody role="rowgroup">${rows.join("")}</tbody></table>` :

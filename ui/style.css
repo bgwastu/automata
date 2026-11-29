@@ -109,7 +109,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 #infra a, #sync-state a { display: inline-flex; align-items: center; min-height: 28px; }
 .commit-ref { white-space: nowrap; }
 #sync-state:empty, .infra-strip time:empty { display: none; }
-.alerts, .feedback, .incident {
+.alerts, .incident {
   margin: 0 0 14px;
   padding: 10px 13px;
   border: 1px solid var(--line);
@@ -117,7 +117,7 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
   background: var(--surface);
   overflow-wrap: anywhere;
 }
-.alerts, .incident, .feedback.bad { border-color: var(--bad); background: var(--danger-wash); }
+.alerts, .incident { border-color: var(--bad); background: var(--danger-wash); }
 .alerts { list-style-position: inside; }
 .incident strong { color: var(--bad); }
 .incident p { margin: 4px 0; white-space: pre-wrap; }
@@ -367,7 +367,7 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
 .jobs-toolbar, .job-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .operations-heading { font-size: 1rem; margin: 22px 0 2px; }
 #job-feedback { color: var(--bad); }
-#job-editor {
+#job-editor, #snapshot-choices, #sync-review {
   width: min(460px, calc(100% - 28px));
   padding: 18px;
   border: 1px solid var(--line);
@@ -375,7 +375,7 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
   color: inherit;
   background: var(--surface);
 }
-#job-editor::backdrop { background: #0007; }
+#job-editor::backdrop, #snapshot-choices::backdrop, #sync-review::backdrop { background: #0007; }
 #job-form { display: grid; gap: 12px; }
 #job-form h2, #job-form-error { margin: 0; }
 #job-form label { display: grid; gap: 4px; }
@@ -390,3 +390,45 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
   font: inherit;
 }
 #job-form .job-actions { justify-content: flex-end; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.toasts {
+  position: fixed;
+  z-index: 10;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  right: max(16px, env(safe-area-inset-right));
+  width: min(400px, calc(100% - 32px));
+  display: grid;
+  gap: 8px;
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 7px 6px 14px;
+  border: 1px solid var(--line);
+  border-inline-start: 4px solid var(--good);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 4px 20px #0002;
+  pointer-events: auto;
+}
+.toast-bad { border-inline-start-color: var(--bad); }
+.toast span { overflow-wrap: anywhere; }
+.toast button { flex: none; border: 0; background: transparent; min-width: 44px; font-size: 1.25rem; }
+
+#snapshot-choices h2, #sync-review h2 { margin: 0; }
+#snapshot-choices .job-actions, #sync-review .job-actions { justify-content: flex-end; }
+
+#sync-review-list { max-height: min(50vh, 320px); overflow: auto; padding-inline-start: 20px; overflow-wrap: anywhere; }

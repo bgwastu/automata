@@ -1,21 +1,23 @@
 import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, snapshotMessage, status, statusHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
+import { dismissToast, toast } from "/api/dashboard/toast.js";
 import { openOperations } from "/api/dashboard/jobs.js";
 
-const views = ["overview", "logs", "task", "deployments", "jobs", "activity", "backups"];
+const views = ["overview", "logs", "deployments", "jobs", "activity", "backups"];
 const tabs = [...document.querySelectorAll("[data-view]")];
 const appApi = (name) => `/api/apps/${encodeURIComponent(name)}`;
-let view, current, activeView, panelKey, cleanupPanel, syncRequest;
+let view, current, activeView, panelKey, cleanupPanel, syncRequest, syncPlan;
 let refreshing = false;
 let refreshAgain = false;
 let actionPending = false;
-let snapshotApp;
+let snapshotApp, snapshotChoice;
 let stale = false;
 
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
-  return { name: hash.get("app"), tab: hash.get("view"), container: hash.get("container") };
+  const tab = hash.get("view");
+  return { name: hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container") };
 }
 
 function navigate(hash, focus = false) {
@@ -56,12 +58,18 @@ function render() {
   $("inventory").hidden = !!name;
   const pending = view.infra.requested > view.infra.completed || syncRequest > view.infra.completed;
   $("sync").disabled = actionPending || pending;
+  $("sync-preview").disabled = actionPending || pending;
   $("sync-label").textContent = pending ? "Syncing…" : "Sync";
   if (syncRequest !== undefined && view.infra.completed >= syncRequest) {
     syncRequest = undefined;
     const applied = view.infra.applied?.commit?.slice(0, 7);
     const detail = applied ? " Last applied commit: " + applied + "." : "";
-    feedback((view.infra.result ? "Sync completed." : "Sync completed with issues.") + detail, view.infra.result ? "" : "bad");
+    if (view.infra.review_required) {
+      toast("Review app and route removals before syncing.", {tone:"bad", key:"sync-review"});
+    } else {
+      dismissToast("sync-review");
+      toast((view.infra.result ? "Sync completed." : "Sync completed with issues.") + detail, {tone:view.infra.result ? "good" : "bad"});
+    }
   }
   $("workspace").hidden = !current;
   $("unavailable").hidden = !name || !!current;
@@ -90,7 +98,7 @@ function renderWorkspace(app, container) {
   $("incident-title").textContent = app.failed ? "Latest deploy failed" : "App needs attention";
   $("incident-detail").textContent = app.error || "";
   $("incident-output").hidden = !app.failed;
-  $("incident-output").href = appLink(app.name, "task");
+  $("incident-output").href = appLink(app.name, "activity");
   $("restart").disabled = actionPending || !!app.busy || !app.rev;
   $("backup").hidden = !app.backup;
   $("backup").disabled = $("restart").disabled;
@@ -102,7 +110,8 @@ function renderWorkspace(app, container) {
     else link.removeAttribute("aria-current");
   }
   $("overview").hidden = activeView !== "overview";
-  $("output").hidden = !["logs", "task"].includes(activeView);
+  $("output").hidden = !["logs", "activity"].includes(activeView);
+  $("task-output-title").hidden = activeView !== "activity";
   $("log-container-label").hidden = activeView !== "logs";
   if (activeView === "logs") renderLogContainers(app, container);
   $("snapshots").hidden = activeView !== "backups";
@@ -119,7 +128,12 @@ function renderWorkspace(app, container) {
 }
 
 function openPanel(app, tab, id, container) {
-  if (tab === "jobs" || tab === "activity") return openOperations(app, tab);
+  if (tab === "jobs") return openOperations(app, tab);
+  if (tab === "activity") {
+    const stop = followOutput(`${appApi(app.name)}/task`, "task", refresh);
+    const closeActivity = openOperations(app, tab);
+    return () => { stop(); closeActivity(); };
+  }
   if (tab === "deployments") {
     const request = new AbortController();
     loadDeployments(app, request.signal);
@@ -130,8 +144,7 @@ function openPanel(app, tab, id, container) {
     loadSnapshots(app, request.signal);
     return () => request.abort();
   }
-  if (tab === "logs" || tab === "task") {
-    if (tab === "task") return followOutput(`${appApi(app.name)}/task`, tab, refresh);
+  if (tab === "logs") {
     const query = new URLSearchParams({ details: "true", ...(id && { container: id }) });
     const url = (id ? container : app.rev) ? `${appApi(app.name)}/logs?${query}` : null;
     return followOutput(url, tab, refresh, {
@@ -182,12 +195,6 @@ async function loadSnapshots(app, signal) {
 
 const signIn = () => location.assign("/");
 
-function feedback(text, tone = "") {
-  $("feedback").textContent = text;
-  $("feedback").className = `feedback ${tone}`;
-  $("feedback").hidden = !text;
-}
-
 async function post(path) {
   const response = await fetch(path, { method: "POST", headers: { "x-automata": "1" } });
   if (response.status === 401) {
@@ -201,32 +208,62 @@ async function post(path) {
 async function action(path, label, onSuccess) {
   if (actionPending) return;
   actionPending = true;
-  feedback("");
   render();
   try {
     if (await post(path)) {
-      feedback(label);
+      toast(label);
       onSuccess?.();
       refresh();
     }
   } catch (error) {
-    feedback(error.message, "bad");
+    toast(error.message, {tone:"bad"});
   } finally {
     actionPending = false;
     render();
   }
 }
 
-async function sync() {
-  if ($("sync").disabled) return;
+async function previewSync() {
+  if ($("sync-preview").disabled) return;
   actionPending = true;
-  feedback("");
   render();
   try {
-    const response = await post("/api/sync");
+    const res = await fetch("/api/sync/preview", {cache:"no-store"});
+    if (res.status === 401) return signIn();
+    if (!res.ok) throw Error(await res.text() || res.statusText);
+    syncPlan = await res.json();
+    const labels = {
+      deploy:"Deploy", held:"Keep rolled back", error:"Needs attention", remove_app:"Remove app",
+      add_route:"Add route", change_route:"Change route", remove_route:"Remove route",
+    };
+    $("sync-review-list").replaceChildren(...syncPlan.changes.map(change => {
+      const li = document.createElement("li");
+      li.textContent = `${labels[change.operation] || change.operation} · ${change.subject} · ${change.detail}`;
+      return li;
+    }));
+    $("sync-review-note").textContent = syncPlan.review_required
+      ? "Applying this sync will remove the apps or routes listed below."
+      : syncPlan.changes.length ? "Changes found in the latest config." : "No pending changes.";
+    $("sync-review").showModal();
+  } catch (error) {
+    toast(error.message, {tone:"bad"});
+  } finally {
+    actionPending = false;
+    render();
+  }
+}
+
+async function sync(approved) {
+  if ($("sync").disabled) return;
+  if (view.infra.review_required && !approved) return previewSync();
+  actionPending = true;
+  render();
+  try {
+    const query = approved ? `?${new URLSearchParams({approved})}` : "";
+    const response = await post("/api/sync" + query);
     if (response) syncRequest = (await response.json()).request;
   } catch (error) {
-    feedback(error.message, "bad");
+    toast(error.message, {tone:"bad"});
   } finally {
     actionPending = false;
     render();
@@ -239,11 +276,17 @@ function appAction(kind, label, query = "") {
   const { name } = current;
   const hash = location.hash;
   action(`${appApi(name)}/${kind}${query}`, label, () => {
-    if (current?.name === name && location.hash === hash) goTo(name, "task");
+    if (current?.name === name && location.hash === hash) goTo(name, "activity");
   });
 }
 
-$("sync").addEventListener("click", sync);
+$("sync").addEventListener("click", () => sync());
+$("sync-preview").addEventListener("click", previewSync);
+$("sync-review-close").addEventListener("click", () => $("sync-review").close());
+$("sync-review-apply").addEventListener("click", () => {
+  $("sync-review").close();
+  if (syncPlan) sync(syncPlan.id);
+});
 $("restart").addEventListener("click", () => appAction("restart", "Restart requested."));
 $("backup").addEventListener("click", () => appAction("backup", "Backup requested."));
 $("resume-deploys").addEventListener("click", () => {
@@ -262,11 +305,22 @@ $("log-container").addEventListener("change", (event) => {
 $("snapshot-list").addEventListener("click", (event) => {
   const button = event.target.closest("[data-restore]");
   if (!button || !current || $("restart").disabled) return;
-  const { restore } = button.dataset;
-  if (confirm(`Stop ${current.name} and replace its volumes with snapshot ${restore}?`)) {
-    appAction("restore", "Restore requested.", `?${new URLSearchParams({ snapshot: restore })}`);
-  }
+  snapshotChoice = { name: current.name, id: button.dataset.restore };
+  $("snapshot-choice-id").textContent = snapshotChoice.id;
+  $("snapshot-choices").showModal();
 });
+
+function useSnapshot(test) {
+  const choice = snapshotChoice;
+  $("snapshot-choices").close();
+  if (current?.name !== choice?.name || $("restart").disabled) return;
+  const query = `?${new URLSearchParams({ snapshot: choice.id })}`;
+  appAction(test ? "test-restore" : "restore", test ? "Test restore requested." : "Restore requested.", query);
+}
+
+$("snapshot-choice-close").addEventListener("click", () => $("snapshot-choices").close());
+$("snapshot-test").addEventListener("click", () => useSnapshot(true));
+$("snapshot-apply").addEventListener("click", () => useSnapshot(false));
 
 $("logout").addEventListener("click", async () => {
   if (!view?.auth.password) return;
@@ -274,7 +328,7 @@ $("logout").addEventListener("click", async () => {
     if (!await post("/logout")) return;
     location.assign(view.auth.access === "on" ? "/cdn-cgi/access/logout" : "/");
   } catch (error) {
-    feedback(error.message, "bad");
+    toast(error.message, {tone:"bad"});
   }
 });
 
@@ -291,7 +345,7 @@ window.addEventListener("hashchange", () => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (!view || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+  if (document.querySelector("dialog[open]") || !view || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
       event.target.closest("input, textarea, select, [contenteditable]")) return;
   const key = event.key;
   if (key === "Escape" && $("app-actions").open) {
@@ -304,7 +358,7 @@ document.addEventListener("keydown", (event) => {
   if (key === "r") appAction("restart", "Restart requested.");
   if (key === "b" && current?.backup) appAction("backup", "Backup requested.");
   if (key === "l" && current) goTo(current.name, "logs");
-  if (key === "t" && current) goTo(current.name, "task");
+  if (key === "t" && current) goTo(current.name, "activity");
   if (key === "j" || key === "k") {
     const apps = orderedApps();
     const index = apps.findIndex((app) => app.name === current?.name);
@@ -328,14 +382,14 @@ async function refresh() {
       view = await response.json();
       if (stale) {
         stale = false;
-        if ($("feedback").textContent === "Could not refresh dashboard data. Retrying…") feedback("");
+        dismissToast("refresh-error");
       }
       render();
     } catch {
       if (!view) $("empty").textContent = "Could not load apps. Retrying…";
-      else {
+      else if (!stale) {
         stale = true;
-        feedback("Could not refresh dashboard data. Retrying…", "bad");
+        toast("Could not refresh dashboard data. Retrying…", {tone:"bad", key:"refresh-error"});
       }
     }
   } while (refreshAgain);

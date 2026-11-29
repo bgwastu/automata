@@ -18,7 +18,7 @@ const CONTAINER: &str = "automata-cloudflared";
 pub const IMAGE: &str = "cloudflare/cloudflared:latest";
 const OWNER: &str = "managed by automata";
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct Route {
     pub hostname: String,
     pub service: String,
@@ -158,11 +158,39 @@ pub async fn ensure(ctx: &Ctx, api: &Api<'_>, config: &Config, gateway: &str) ->
     Ok(())
 }
 
+/// Reconstruct the route baseline written by older Automata versions.
+pub async fn current_routes(ctx: &Ctx, config: &Config) -> Result<Vec<Route>> {
+    let Some(tunnel) = ctx.state(|s| s.tunnel.clone()) else { return Ok(Vec::new()) };
+    let api = Api::new(ctx, config)?;
+    let account = if tunnel.account.is_empty() { account(&api, config).await? } else { tunnel.account };
+    let path = format!("/accounts/{account}/cfd_tunnel/{}/configurations", tunnel.id);
+    let result: Value = api.get(&path).await.context("reading the current tunnel routes for sync review")?;
+    let ingress = result["config"]["ingress"].as_array().context("tunnel configuration has no ingress list")?;
+    ingress
+        .iter()
+        .filter_map(|r| r["hostname"].as_str().map(|host| (host, r)))
+        .map(|(host, r)| {
+            let service = r["service"].as_str().context("tunnel route has no service")?;
+            Ok(Route { hostname: host.into(), service: service.into(), dns: true })
+        })
+        .collect()
+}
+
 /// Point the tunnel at `routes`, and keep a CNAME to it for the routes that ask for one.
 pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     let Tunnel { id, account, .. } = ctx.state(|s| s.tunnel.clone()).context("no tunnel")?;
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&(&id, routes))?));
-    if ctx.state(|s| s.routes.clone()).as_deref() == Some(hash.as_str()) {
+    if ctx.state(|s| s.routes.as_deref() == Some(hash.as_str())) {
+        let seeded = ctx.state(|s| {
+            if s.route_specs.is_some() {
+                return false;
+            }
+            s.route_specs = Some(routes.to_vec());
+            true
+        });
+        if seeded {
+            ctx.save().await;
+        }
         return Ok(());
     }
     let mut ingress: Vec<Value> =
@@ -170,6 +198,7 @@ pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     ingress.push(json!({ "service": "http_status:404" }));
     let path = format!("/accounts/{account}/cfd_tunnel/{id}/configurations");
     api.call::<Value>(reqwest::Method::PUT, &path, Some(json!({ "config": { "ingress": ingress } }))).await?;
+    ctx.state(|s| s.route_specs = Some(routes.to_vec()));
 
     let target = format!("{id}.cfargotunnel.com");
     let wanted: BTreeSet<&str> = routes.iter().filter(|r| r.dns).map(|r| r.hostname.as_str()).collect();
@@ -260,17 +289,19 @@ async fn zone_of(api: &Api<'_>, hostname: &str) -> Result<String> {
 pub struct R2 {
     pub bucket: rusty_s3::Bucket,
     pub creds: rusty_s3::Credentials,
+    managed: bool,
 }
 
 /// R2's S3 API takes the Cloudflare token itself: its id is the access key, its SHA-256 the secret.
 /// Creates the bucket the first time and keeps its expiry rules in line with `keep`.
-pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo) -> Result<R2> {
+pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo, manage: bool) -> Result<R2> {
     let api = Api::new(ctx, config)?;
     let cache_key =
         hex::encode(Sha256::digest(format!("{}\0{}\0{}\0{:?}", api.token, repo.bucket, repo.prefix, repo.keep)));
     let mut cached = ctx.r2.lock().await;
     if let Some((k, r2)) = cached.as_ref()
         && *k == cache_key
+        && (!manage || r2.managed)
     {
         return Ok(r2.clone());
     }
@@ -283,44 +314,99 @@ pub async fn r2(ctx: &Ctx, config: &Config, repo: &BackupRepo) -> Result<R2> {
         Ok(t) => t,
         Err(_) => api.get::<Id>("/user/tokens/verify").await?,
     };
-    let path = format!("/accounts/{account}/r2/buckets/{}", repo.bucket);
-    if api.get::<Value>(&path).await.is_err() {
-        let body = json!({ "name": repo.bucket });
-        api.call::<Value>(reqwest::Method::POST, &format!("/accounts/{account}/r2/buckets"), Some(body))
-            .await
-            .context("creating the R2 bucket; the token needs Account > Workers R2 Storage > Edit")?;
+    if manage {
+        let path = format!("/accounts/{account}/r2/buckets/{}", repo.bucket);
+        if api.get::<Value>(&path).await.is_err() {
+            let body = json!({ "name": repo.bucket });
+            api.call::<Value>(reqwest::Method::POST, &format!("/accounts/{account}/r2/buckets"), Some(body))
+                .await
+                .context("creating the R2 bucket; the token needs Account > Workers R2 Storage > Edit")?;
+        }
+        let lifecycle = format!("{path}/lifecycle");
+        let existing: Lifecycle = api.get(&lifecycle).await.context("reading the bucket’s expiry rules")?;
+        let rules = lifecycle_rules(&existing.rules, &repo.prefix, &repo.keep);
+        if rules.len() != existing.rules.len() || rules.iter().any(|rule| !existing.rules.contains(rule)) {
+            api.call::<Value>(reqwest::Method::PUT, &lifecycle, Some(json!({ "rules": rules })))
+                .await
+                .context("setting the bucket’s expiry rules")?;
+        }
     }
-    api.call::<Value>(reqwest::Method::PUT, &format!("{path}/lifecycle"), Some(lifecycle(&repo.prefix, &repo.keep)))
-        .await
-        .context("setting the bucket's expiry rules")?;
     let endpoint = format!("https://{account}.r2.cloudflarestorage.com").parse()?;
     let r2 = R2 {
         bucket: rusty_s3::Bucket::new(endpoint, rusty_s3::UrlStyle::Path, repo.bucket.clone(), "auto")?,
         creds: rusty_s3::Credentials::new(verified.id, hex::encode(Sha256::digest(api.token))),
+        managed: manage,
     };
     *cached = Some((cache_key, r2.clone()));
     Ok(r2)
 }
 
-/// Each tier is a prefix that R2 empties by age, so nothing in Automata ever deletes a backup.
-/// The rules cover the whole bucket's configuration, so hosts sharing a bucket must agree on `keep`.
-fn lifecycle(prefix: &str, keep: &Keep) -> Value {
+#[derive(Deserialize)]
+struct Lifecycle {
+    #[serde(default)]
+    rules: Vec<Value>,
+}
+
+/// Replace only the rules owned by this object prefix. Other prefixes may share the bucket.
+fn lifecycle_rules(existing: &[Value], prefix: &str, keep: &Keep) -> Vec<Value> {
     const DAY: u64 = 86400;
-    let mut rules = vec![json!({
-        "id": "automata: abort stale uploads",
+    let hash = hex::encode(Sha256::digest(prefix));
+    let owner = format!("automata:{}:", &hash[..16]);
+    let mut rules: Vec<_> = existing
+        .iter()
+        .filter(|rule| {
+            let id = rule["id"].as_str().unwrap_or("");
+            let scope = rule["conditions"]["prefix"].as_str();
+            let legacy_abort = id == "automata: abort stale uploads" && scope == Some(prefix);
+            // Early builds used unscoped tier rules even when given backup.prefix.
+            // Only an unprefixed installation can safely claim and migrate those rules.
+            let legacy_tier = prefix.is_empty()
+                && ["daily", "weekly", "monthly"].iter().any(|tier| {
+                    scope == Some(format!("{tier}/").as_str())
+                        && id
+                            .strip_prefix(&format!("automata: keep {tier} for "))
+                            .is_some_and(|n| n.parse::<u32>().is_ok())
+                });
+            !id.starts_with(&owner) && !legacy_abort && !legacy_tier
+        })
+        .cloned()
+        .collect();
+    rules.push(json!({
+        "id": format!("{owner}abort"),
         "enabled": true,
         "conditions": { "prefix": prefix },
         "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": DAY } },
-    })];
+    }));
     for (tier, n, days) in [("daily", keep.daily, 1), ("weekly", keep.weekly, 7), ("monthly", keep.monthly, 31)] {
         if n > 0 {
             rules.push(json!({
-                "id": format!("automata: keep {tier} for {n}"),
+                "id": format!("{owner}{tier}"),
                 "enabled": true,
-                "conditions": { "prefix": format!("{tier}/") },
+                "conditions": { "prefix": format!("{prefix}{tier}/") },
                 "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": u64::from(n) * days * DAY } },
             }));
         }
     }
-    json!({ "rules": rules })
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_keeps_other_rules_and_uses_the_full_object_prefix() {
+        let custom = json!({"id":"photos","conditions":{"prefix":"photos/"},"enabled":false});
+        let legacy = json!({"id":"automata: keep daily for 7","conditions":{"prefix":"daily/"},"enabled":true});
+        let first = lifecycle_rules(&[custom.clone(), legacy.clone()], "apollo/", &Keep::default());
+        assert_eq!(&first[..2], &[custom.clone(), legacy.clone()]);
+        assert_eq!(first[3]["conditions"]["prefix"], "apollo/daily/");
+        assert_eq!(lifecycle_rules(&first, "apollo/", &Keep::default()), first);
+        let second = lifecycle_rules(&first, "mars/", &Keep::default());
+        assert_eq!(&second[..first.len()], first.as_slice());
+        assert_eq!(second[first.len() + 1]["conditions"]["prefix"], "mars/daily/");
+        let root = lifecycle_rules(&second, "", &Keep::default());
+        assert!(root.contains(&custom) && !root.contains(&legacy));
+        assert!(root.iter().any(|r| r["conditions"]["prefix"] == "apollo/monthly/"));
+    }
 }

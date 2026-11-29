@@ -22,6 +22,9 @@ pub fn is_latest(image: &str) -> bool {
 /// Pull new versions of the app's `:latest` images and recreate the services that use them.
 /// If a service fails to stay up on the new image, put the old image back.
 pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
+    if ctx.restore_pending(name) {
+        return Ok(());
+    }
     let Some(mut cur) = ctx.app(name, |s| if s.rollback_hold { None } else { s.current.clone() }) else {
         return Ok(());
     };

@@ -36,6 +36,7 @@ pub struct AppState {
     pub active_deployment: Option<String>,
     pub rollback_hold: bool,
     pub pending_deployment: Option<crate::history::Deployment>,
+    pub pending_restore: Option<crate::backup::PendingRestore>,
     /// A rev that failed to deploy. Reconcile skips it until the rev changes or someone presses sync.
     pub failed: Option<String>,
     pub error: Option<String>,
@@ -78,6 +79,7 @@ pub struct State {
     pub dns: Vec<DnsRecord>,
     /// Hash of the ingress and DNS set last pushed to Cloudflare.
     pub routes: Option<String>,
+    pub route_specs: Option<Vec<crate::tunnel::Route>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +97,9 @@ pub struct Infra {
     pub requested: u64,
     pub completed: u64,
     pub result: Option<bool>,
+    pub review_required: bool,
+    #[serde(skip)]
+    pub approval: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -128,6 +133,7 @@ pub struct Ctx {
     write: tokio::sync::Mutex<()>,
     pub config: RwLock<Option<Arc<Config>>>,
     pub infra: Mutex<Infra>,
+    pub plan_gate: tokio::sync::Mutex<()>,
     pub tunnel_error: Mutex<Option<String>>,
     /// S3 credentials for R2, derived from the Cloudflare token it was made from.
     pub r2: tokio::sync::Mutex<Option<(String, crate::tunnel::R2)>>,
@@ -174,6 +180,7 @@ impl Ctx {
             write: tokio::sync::Mutex::new(()),
             config: RwLock::new(None),
             infra: Mutex::default(),
+            plan_gate: tokio::sync::Mutex::default(),
             tunnel_error: Mutex::default(),
             r2: tokio::sync::Mutex::default(),
             self_status: Mutex::new(SelfStatus { version: env!("CARGO_PKG_VERSION"), ..Default::default() }),
@@ -234,10 +241,18 @@ impl Ctx {
     }
 
     pub fn busy(&self, name: &str) -> Option<String> {
-        self.busy.lock().unwrap().get(name).map(|busy| busy.label.clone())
+        let active = self.busy.lock().unwrap().get(name).map(|busy| busy.label.clone());
+        active.or_else(|| self.restore_pending(name).then(|| "Restore recovery required".into()))
+    }
+
+    pub fn restore_pending(&self, name: &str) -> bool {
+        self.state(|s| s.apps.get(name).is_some_and(|a| a.pending_restore.is_some()))
     }
 
     fn reserve(&self, name: &str, label: &str, exclusive: bool) -> bool {
+        if exclusive && self.restore_pending(name) {
+            return false;
+        }
         let mut busy = self.busy.lock().unwrap();
         if exclusive && busy.contains_key(name) {
             return false;

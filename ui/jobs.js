@@ -1,3 +1,4 @@
+import { toast } from "/api/dashboard/toast.js";
 import { $, appLink, calendarTime, escape, updateHtml } from "/api/dashboard/view.js";
 
 const statuses = {
@@ -107,15 +108,21 @@ export function openOperations(app, view) {
     }
   }
 
-  async function mutate(path, method, payload, after, errorNode = feedback) {
+  async function mutate(path, method, payload, message, after, errorNode) {
     if (busy) return;
     busy = true;
-    show(errorNode, "");
+    if (errorNode) show(errorNode, "");
     try {
       await request(path, method, payload);
-      if (!signal.aborted) after?.();
+      if (!signal.aborted) {
+        after?.();
+        toast(message);
+      }
     } catch (error) {
-      if (!signal.aborted) show(errorNode, error.message);
+      if (!signal.aborted) {
+        if (errorNode) show(errorNode, error.message);
+        else toast(error.message, {tone:"bad"});
+      }
     } finally {
       busy = false;
       load();
@@ -159,7 +166,7 @@ export function openOperations(app, view) {
         command, timeout_seconds: field("timeout").valueAsNumber, paused: editing?.paused || false,
       };
       mutate(editing ? `/jobs/${editing.id}` : "/jobs", editing ? "PATCH" : "POST", spec,
-        () => dialog.close(), $("job-form-error"));
+        editing ? "Job updated." : "Job created.", () => dialog.close(), $("job-form-error"));
     }, { signal });
     $("job-list").addEventListener("click", (event) => {
       const button = event.target.closest("[data-job]");
@@ -169,18 +176,18 @@ export function openOperations(app, view) {
       const path = `/jobs/${job.id}`;
       switch (button.dataset.action) {
         case "edit": return openEditor(job);
-        case "run": return mutate(path + "/run", "POST");
+        case "run": return mutate(path + "/run", "POST", undefined, "Job queued.");
         case "pause": {
           const { id, next_at, ...spec } = job;
-          return mutate(path, "PATCH", { ...spec, paused: !job.paused });
+          return mutate(path, "PATCH", { ...spec, paused: !job.paused }, job.paused ? "Job resumed." : "Job paused.");
         }
         case "delete":
-          if (confirm(`Delete “${job.name}”? Run history will be kept.`)) mutate(path, "DELETE");
+          if (confirm(`Delete “${job.name}”? Run history will be kept.`)) mutate(path, "DELETE", undefined, "Job deleted.");
       }
     }, { signal });
     $("job-runs").addEventListener("click", (event) => {
       const button = event.target.closest("[data-cancel]");
-      if (button) mutate(`/job-runs/${button.dataset.cancel}/cancel`, "POST");
+      if (button) mutate(`/job-runs/${button.dataset.cancel}/cancel`, "POST", undefined, "Cancellation requested.");
     }, { signal });
   } else {
     updateHtml($("activity-list"), empty("Loading activity…"));
