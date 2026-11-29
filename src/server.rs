@@ -221,6 +221,7 @@ struct AppView {
     /// Where the app is reachable, without the scheme.
     urls: Vec<String>,
     route_access: BTreeMap<String, access::RouteStatus>,
+    managed_access: Vec<String>,
     rev: Option<String>,
     commit: Option<String>,
     /// Infra repo commit the running release came from.
@@ -261,6 +262,9 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         Err(e) => (Vec::new(), Some(format!("{e:#}"))),
     };
     let config = ctx.config();
+    let managed_access = ctx.state(|s| {
+        s.managed_access.iter().filter(|(_, record)| record.active()).map(|(host, _)| host.clone()).collect::<Vec<_>>()
+    });
     let problems = ctx.problems.lock().unwrap().clone();
     let view = |c: &Container| ContainerView {
         id: c.id.clone(),
@@ -275,6 +279,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     for app in config.iter().flat_map(|c| &c.apps) {
         let urls: Vec<_> = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
         let route_access = urls.iter().map(|host| (host.clone(), ctx.access.route(host))).collect();
+        let managed = urls.iter().filter(|host| managed_access.contains(host)).cloned().collect();
         let source = app.source.as_ref().map(|s| match &s.commit {
             Some(c) => format!("{}@{}", s.github, &c[..7]),
             None => format!("{}#{}", s.github, s.branch),
@@ -285,6 +290,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             source,
             urls,
             route_access,
+            managed_access: managed,
             rev: s.current.as_ref().map(|c| c.rev.clone()),
             commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
@@ -317,6 +323,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             "cleanup_schedule": c.cleanup,
             "timezone": chrono::Local::now().format("%Z").to_string(),
             "tunnel_name": tunnel_name,
+        "cloudflare_api_configured": c.secrets.cloudflare_token.is_some(),
             "backup": c.backup.as_ref().map(|backup| json!({
                 "bucket": backup.bucket, "prefix": backup.prefix, "schedule": backup.schedule,
             })),
@@ -330,7 +337,8 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
             "result": infra.result, "applied": applied, "review_required": infra.review_required,
-            "access_preview_only": infra.access_preview_only,
+            "access_blocked": infra.access_blocked,
+            "access_management": ctx.access.management.lock().unwrap().clone(),
         },
         "runtime_error": runtime_error,
         "settings": settings,

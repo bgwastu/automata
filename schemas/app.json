@@ -76,7 +76,7 @@
   "additionalProperties": false,
   "$defs": {
     "AccessSpec": {
-      "description": "Cloudflare Access configuration for preview.",
+      "description": "Desired Cloudflare Access rules.",
       "type": "object",
       "properties": {
         "allow_emails": {
@@ -86,7 +86,7 @@
           }
         },
         "application_id": {
-          "description": "Existing Cloudflare Access application to compare for adoption.",
+          "description": "Existing dedicated Cloudflare Access application to adopt after preview.",
           "type": [
             "string",
             "null"

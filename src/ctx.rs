@@ -80,6 +80,7 @@ pub struct State {
     /// Hash of the ingress and DNS set last pushed to Cloudflare.
     pub routes: Option<String>,
     pub route_specs: Option<Vec<crate::tunnel::Route>>,
+    pub managed_access: BTreeMap<String, crate::access::managed::Owned>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +99,7 @@ pub struct Infra {
     pub completed: u64,
     pub result: Option<bool>,
     pub review_required: bool,
-    pub access_preview_only: bool,
+    pub access_blocked: bool,
     #[serde(skip)]
     pub approval: Option<String>,
 }
@@ -129,6 +130,8 @@ struct Busy {
 pub struct Ctx {
     pub env: Env,
     pub http: reqwest::Client,
+    #[cfg(test)]
+    pub cloudflare_test_origin: Option<String>,
     state: Mutex<State>,
     state_path: PathBuf,
     write: tokio::sync::Mutex<()>,
@@ -176,6 +179,8 @@ impl Ctx {
                 .pool_idle_timeout(Duration::from_secs(20))
                 .build()?,
             env,
+            #[cfg(test)]
+            cloudflare_test_origin: None,
             state: Mutex::new(state),
             state_path,
             write: tokio::sync::Mutex::new(()),

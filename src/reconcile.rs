@@ -68,7 +68,8 @@ pub struct Preview {
     commit: Option<String>,
     changes: Vec<Change>,
     pub review_required: bool,
-    pub access_preview_only: bool,
+    pub access_blocked: bool,
+    access_has_work: bool,
     access: Vec<crate::access::AccessPreview>,
 }
 
@@ -86,6 +87,7 @@ struct Plan {
     targets: BTreeMap<String, Result<Target, String>>,
     gone: Vec<String>,
     preview: Preview,
+    access: crate::access::managed::Plan,
 }
 
 async fn restore_last_config(ctx: &Ctx) {
@@ -102,14 +104,13 @@ async fn restore_last_config(ctx: &Ctx) {
 
 pub async fn preview(ctx: &Ctx) -> Result<Preview> {
     let _lock = ctx.plan_gate.try_lock().context("Sync is running. Try preview again when it finishes.")?;
-    Ok(plan(ctx, true).await?.preview)
+    Ok(plan(ctx).await?.preview)
 }
 
-async fn plan(ctx: &Ctx, compare_access: bool) -> Result<Plan> {
+async fn plan(ctx: &Ctx) -> Result<Plan> {
     let previous = ctx.config();
     let (dir, commit) = sync_infra(ctx).await?;
     let config = Arc::new(config::load(&dir)?);
-    let access_preview_only = config.apps.iter().any(|app| !app.access.is_empty());
     let routes = routes(ctx, &config, previous.as_deref());
     let mut targets = BTreeMap::new();
     let mut changes = Vec::new();
@@ -160,15 +161,27 @@ async fn plan(ctx: &Ctx, compare_access: bool) -> Result<Plan> {
         (None, false) => Vec::new(),
     };
     review_required |= append_route_changes(&mut changes, &previous_routes, &routes);
-    let id = hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required))?));
-    let access = if compare_access { crate::access::preview(ctx, &config).await } else { Vec::new() };
+    let mut access = crate::access::managed::plan(ctx, &config, &routes).await;
+    review_required |= access.review;
+    let id =
+        hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required, access.approval()?))?));
+    let preview = Preview {
+        id,
+        commit,
+        changes,
+        review_required,
+        access_blocked: access.blocked,
+        access_has_work: access.has_work(),
+        access: std::mem::take(&mut access.previews),
+    };
     Ok(Plan {
         config,
         previous,
         routes,
         targets,
         gone: gone.into_iter().map(|(name, _)| name).collect(),
-        preview: Preview { id, commit, changes, review_required, access_preview_only, access },
+        preview,
+        access,
     })
 }
 
@@ -197,27 +210,35 @@ fn append_route_changes(changes: &mut Vec<Change>, old: &[Route], new: &[Route])
 
 async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
     let _lock = ctx.plan_gate.lock().await;
-    let Plan { config, previous, routes, mut targets, gone, preview } = match plan(ctx, false).await {
+    let Plan { config, previous, routes, mut targets, gone, mut preview, mut access } = match plan(ctx).await {
         Ok(plan) => plan,
         Err(error) => {
             ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
+            if let Some(config) = ctx.config() {
+                crate::access::managed::repair_last(ctx, &config).await;
+                hold_unverified_access(ctx, &config).await;
+            }
             return false;
         }
     };
+    access.previews = std::mem::take(&mut preview.access);
     let needs_review = preview.review_required && approval != Some(preview.id.as_str());
     {
         let mut infra = ctx.infra.lock().unwrap();
         infra.error = None;
         infra.commit = preview.commit.clone();
         infra.review_required = needs_review;
-        infra.access_preview_only = preview.access_preview_only;
+        infra.access_blocked = preview.access_blocked;
     }
-    if preview.access_preview_only {
-        ctx.infra.lock().unwrap().error = Some(
-            "This config proposes Cloudflare Access changes. Remove the access blocks to sync in this version.".into(),
-        );
+    let result = access.apply(ctx, &config, !needs_review && !preview.access_blocked, false).await;
+    access.publish(ctx, result.as_ref().err().map(|error| format!("{error:#}")));
+    if let Err(error) = result {
+        ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
     }
-    if needs_review || preview.access_preview_only {
+    if preview.access_blocked || ctx.infra.lock().unwrap().error.is_some() {
+        hold_unverified_access(ctx, previous.as_deref().unwrap_or(&config)).await;
+    }
+    if needs_review || preview.access_blocked || ctx.infra.lock().unwrap().error.is_some() {
         // Local checkouts may lack a previous on-disk infra commit.
         if previous.is_none() {
             *ctx.config.write().unwrap() = Some(config.clone());
@@ -243,6 +264,13 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
         tunnel::sync(ctx, &api, &routes).await
     };
     let tunnel_error = tunnel.await.err().map(|e| format!("{e:#}"));
+    if tunnel_error.is_none()
+        && let Err(error) = access.apply(ctx, &config, true, true).await
+    {
+        ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
+        access.publish(ctx, Some(format!("{error:#}")));
+        applied = false;
+    }
     applied &= tunnel_error.is_none() && config.invalid.is_empty();
     *ctx.tunnel_error.lock().unwrap() = tunnel_error;
     crate::access::refresh(ctx, &config).await;
@@ -297,6 +325,12 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
     let last = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
     prune_infra(ctx, preview.commit.as_deref(), last.as_deref()).await;
     applied
+}
+
+async fn hold_unverified_access(ctx: &Ctx, config: &Config) {
+    if let Err(error) = crate::access::managed::hold_unverified_routes(ctx, config).await {
+        tracing::warn!("could not verify or pause Access routes: {error:#}");
+    }
 }
 
 async fn prune_infra(ctx: &Ctx, current: Option<&str>, last: Option<&str>) {

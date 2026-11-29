@@ -74,13 +74,13 @@ function render() {
   const pending = view.infra.requested > view.infra.completed || syncRequest > view.infra.completed;
   $("sync").disabled = actionPending || pending;
   $("sync-preview").disabled = actionPending || pending;
-  $("sync-label").textContent = pending ? "Syncing…" : view.infra.access_preview_only ? "Review sync" : "Sync";
+  $("sync-label").textContent = pending ? "Syncing…" : (view.infra.access_blocked || view.infra.review_required) ? "Review sync" : "Sync";
   if (syncRequest !== undefined && view.infra.completed >= syncRequest) {
     syncRequest = undefined;
     const applied = view.infra.applied?.commit?.slice(0, 7);
     const detail = applied ? " Last applied commit: " + applied + "." : "";
     if (view.infra.review_required) {
-      toast("Review app and route removals before syncing.", {tone:"bad", key:"sync-review"});
+      toast("Review the pending changes before syncing.", {tone:"bad", key:"sync-review"});
     } else {
       dismissToast("sync-review");
       toast((view.infra.result ? "Sync completed." : "Sync completed with issues.") + detail, {tone:view.infra.result ? "good" : "bad"});
@@ -291,13 +291,14 @@ async function previewSync() {
       return li;
     }));
     renderAccessPreview(syncPlan.access || []);
-    note.textContent = syncPlan.access_preview_only
-      ? "This version can preview Access policies. Remove the proposed access settings to sync this config."
+    const hasChanges = syncPlan.changes.length || syncPlan.access_has_work;
+    note.textContent = syncPlan.access_blocked
+      ? "Resolve the Cloudflare Access blocks below before applying."
       : syncPlan.review_required
-      ? "Applying this sync will remove the apps or routes listed below."
-      : syncPlan.changes.length ? "Changes found in the latest config." : "No pending changes.";
+      ? "Review these changes before applying them."
+      : hasChanges ? "Changes found in the latest config." : "No pending changes.";
     note.hidden = false;
-    apply.hidden = syncPlan.access_preview_only || !syncPlan.changes.length;
+    apply.hidden = syncPlan.access_blocked || !hasChanges;
     apply.classList.toggle("danger", syncPlan.review_required);
   } catch (error) {
     note.textContent = error.message;
@@ -311,7 +312,7 @@ async function previewSync() {
 
 async function sync(approved) {
   if ($("sync").disabled) return;
-  if (view.infra.access_preview_only || (view.infra.review_required && !approved)) return previewSync();
+  if (view.infra.access_blocked || (view.infra.review_required && !approved)) return previewSync();
   actionPending = true;
   render();
   try {
@@ -340,7 +341,7 @@ $("sync").addEventListener("click", () => sync());
 $("sync-preview").addEventListener("click", previewSync);
 $("sync-review-close").addEventListener("click", () => $("sync-review").close());
 $("sync-review-apply").addEventListener("click", () => {
-  if (!syncPlan?.changes.length || syncPlan.access_preview_only) return;
+  if (!syncPlan || syncPlan.access_blocked || (!syncPlan.changes.length && !syncPlan.access_has_work)) return;
   $("sync-review").close();
   sync(syncPlan.id);
 });

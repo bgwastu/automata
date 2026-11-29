@@ -14,7 +14,10 @@ function resultPill(status) {
 const empty = (message) => `<p class="list-message">${escape(message)}</p>`;
 const list = (rows, message) => rows.length ? `<ol class="event-list" role="list">${rows.join("")}</ol>` : empty(message);
 const eventTime = (at) => calendarTime(at, new Date(), true);
-const eventIcons = { deployment: "layers", job: "calendar", backup: "archive", restore: "archive", restore_test: "archive" };
+const eventIcons = {
+  deployment: "layers", job: "calendar", backup: "archive", restore: "archive", restore_test: "archive",
+  access_apply: "shield", access_adopt: "shield", access_repair: "shield", access_retire: "shield",
+};
 
 function eventRow(glyph, label, meta, result, detail, key) {
   return `<li class="event">

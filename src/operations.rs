@@ -410,6 +410,10 @@ impl Operations {
                 let (kind, label) = match r.get::<_, String>(0)?.as_str() {
                     "restore" => ("restore", "Restore"),
                     "restore_test" => ("restore_test", "Test restore"),
+                    "access_apply" => ("access_apply", "Applied Access policy"),
+                    "access_adopt" => ("access_adopt", "Recorded Access ownership"),
+                    "access_repair" => ("access_repair", "Repaired Access policy"),
+                    "access_retire" => ("access_retire", "Retired Access management"),
                     _ => ("backup", "Backup"),
                 };
                 Ok(Activity {
@@ -418,7 +422,7 @@ impl Operations {
                     status: if r.get(2)? { "succeeded" } else { "failed" }.into(),
                     label: label.into(),
                     detail: r.get(3)?,
-                    target: "backups",
+                    target: if kind.starts_with("access_") { "overview" } else { "backups" },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

@@ -45,11 +45,11 @@ Run `automata check` in the infra checkout, push to GitHub, then start the servi
 sudo systemctl start automata
 ```
 
-Open the dashboard to see the first sync. **Preview changes** shows pending deployments and route changes. Applying the preview is required for removals. Configure app Access policies in Cloudflare Zero Trust and review them under **App → Overview → Routes**. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
+Open the dashboard to see the first sync. **Preview changes** shows pending deployments, route changes, and Access policy changes. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
 
-### Preview Access policies
+### Manage Cloudflare Access policies
 
-Use a test infra checkout to preview an Access policy on an exact hostname:
+For hostnames Automata should manage, add Access settings to the app config:
 
 ```yaml
 domains:
@@ -60,7 +60,15 @@ domains:
       public_paths: ["/api", "/api/*"]
 ```
 
-`protect: ["/"]` covers the entire hostname. List individual sections such as `/admin` to scope protection. The separate `/api` and `/api/*` exceptions cover the endpoint and its subpaths. Add `application_id` to compare an existing self-hosted Cloudflare Access application. **Preview changes** reads Access using the existing token and shows a policy comparison. A config containing an Access proposal stays in preview until you remove the `access` block. Keep these proposals on a test checkout while preview is the only supported operation.
+`protect: ["/"]` covers the entire hostname. List sections such as `/admin` to scope protection. Specify both `/api` and `/api/*` for the endpoint and its subpaths. Routes without `access` can still use policies managed in Cloudflare.
+
+Grant the account-scoped **Access Apps and Policies Write** permission to the existing encrypted `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. **Preview changes** shows what Git proposes, and **Apply sync** confirms policy creation, adoption, edits, and retirement. Automata verifies the policy before publishing a newly protected route.
+
+To adopt an existing application, set `application_id` to its Cloudflare ID. It must cover only this hostname and already match the proposed paths and inline email allowlist. Resolve overlapping applications in Cloudflare before adopting. Automata keeps its own dashboard’s Access application outside this feature.
+
+Automata checks managed policies during sync and repairs drift against the last approved policy. **App → Overview → Routes** shows ownership, and **Status** and **Activity** show checks and repairs. If Automata detects lost protection and cannot repair it, it attempts to pause the affected route through the tunnel. Cloudflare API outages can delay verification, repairs, and route pauses. To pause policy writes while keeping reads and tunnel management, remove the Access write permission from the token.
+
+Remove a managed route and approve the sync to retire management. The Cloudflare Access application remains in place. Include `DATA_DIR/state.json` in host backups to preserve ownership records alongside the Git config.
 
 ## Back up and restore
 

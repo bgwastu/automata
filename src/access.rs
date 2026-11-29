@@ -25,6 +25,8 @@ use crate::ctx::Ctx;
 use crate::session;
 use crate::tunnel::{self, Api};
 
+pub mod managed;
+
 pub const COOKIE: &str = "CF_Authorization";
 pub const HEADER: &str = "cf-access-jwt-assertion";
 
@@ -59,6 +61,8 @@ pub struct Access {
     checked: Mutex<Option<(String, Instant)>>,
     keys: tokio::sync::Mutex<Keys>,
     applications: Mutex<Option<Vec<Application>>>,
+    pub management: Mutex<managed::Status>,
+    retry_at: Mutex<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -127,7 +131,7 @@ struct Org {
     auth_domain: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Application {
     id: Option<String>,
     #[serde(rename = "type")]
@@ -139,6 +143,20 @@ struct Application {
     destinations: Option<Vec<Destination>>,
     #[serde(default)]
     policies: Vec<Policy>,
+    name: Option<String>,
+    app_launcher_visible: Option<bool>,
+    allowed_idps: Option<Vec<String>>,
+    allow_authenticate_via_warp: Option<bool>,
+    auto_redirect_to_identity: Option<bool>,
+    options_preflight_bypass: Option<bool>,
+    session_duration: Option<String>,
+    mfa_config: Option<Value>,
+    oauth_configuration: Option<Value>,
+    scim_config: Option<Value>,
+    enable_binding_cookie: Option<bool>,
+    http_only_cookie_attribute: Option<bool>,
+    eager_redirect_cookie_setting: Option<bool>,
+    same_site_cookie_attribute: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -149,30 +167,6 @@ pub struct AccessPreview {
     allowed_count: usize,
     status: &'static str,
     detail: String,
-}
-
-pub async fn preview(ctx: &Ctx, config: &Config) -> Vec<AccessPreview> {
-    let policies = config.apps.iter().flat_map(|app| app.access.iter());
-    if policies.clone().next().is_none() {
-        return Vec::new();
-    }
-    let inventory = inventory(ctx, config).await;
-    policies
-        .map(|(host, policy)| {
-            let (status, detail) = match &inventory {
-                Ok((_, apps)) => compare_policy(host, policy, apps),
-                Err(error) => ("Unavailable", format!("{error:#}")),
-            };
-            AccessPreview {
-                hostname: host.clone(),
-                protect: policy.protect.clone(),
-                public_paths: policy.public_paths.clone(),
-                allowed_count: policy.allow_emails.len(),
-                status,
-                detail,
-            }
-        })
-        .collect()
 }
 
 fn location_parts(location: &str) -> (&str, &str) {
@@ -246,6 +240,7 @@ fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'sta
         .collect();
     let Some(mut emails) = emails.filter(|emails| {
         !emails.is_empty()
+            && rule.reusable != Some(true)
             && rule.decision.as_deref() == Some("allow")
             && rule.require.is_empty()
             && rule.exclude.is_empty()
@@ -288,20 +283,20 @@ fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'sta
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Destination {
     uri: Option<String>,
     #[serde(default)]
     overrides: Vec<PathOverride>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct PathOverride {
     behavior: String,
     path_pattern: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Policy {
     decision: Option<String>,
     #[serde(default)]
@@ -310,6 +305,11 @@ struct Policy {
     exclude: Vec<Value>,
     #[serde(default)]
     require: Vec<Value>,
+    reusable: Option<bool>,
+    approval_required: Option<bool>,
+    isolation_required: Option<bool>,
+    purpose_justification_required: Option<bool>,
+    session_duration: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -424,10 +424,20 @@ fn add_match(matches: &mut BTreeMap<String, (bool, Protection)>, path: String, e
 
 async fn inventory(ctx: &Ctx, config: &Config) -> Result<(String, Vec<Application>)> {
     let api = Api::new(ctx, config)?;
-    let account = match ctx.state(|s| s.tunnel.as_ref().map(|t| t.account.clone())).filter(|a| !a.is_empty()) {
+    let account = match config
+        .cloudflare_account
+        .clone()
+        .or_else(|| ctx.state(|s| s.tunnel.as_ref().map(|t| t.account.clone())))
+        .filter(|a| !a.is_empty())
+    {
         Some(a) => a,
         None => tunnel::account(&api, config).await?,
     };
+    let apps = inventory_in_account(&api, &account).await?;
+    Ok((account, apps))
+}
+
+async fn inventory_in_account(api: &Api<'_>, account: &str) -> Result<Vec<Application>> {
     let mut apps = Vec::new();
     for page in 1..=100 {
         let batch: Vec<Application> = api
@@ -437,7 +447,7 @@ async fn inventory(ctx: &Ctx, config: &Config) -> Result<(String, Vec<Applicatio
         let last = batch.len() < 100;
         apps.extend(batch);
         if last {
-            return Ok((account, apps));
+            return Ok(apps);
         }
     }
     bail!("the Access application inventory exceeded 100 pages")

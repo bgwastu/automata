@@ -441,6 +441,7 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
 .route-host .route-link { min-height: 32px; color: var(--ink); font-size: 1rem; text-decoration: none; }
 .route-host .route-link:hover { color: var(--accent); text-decoration: underline; }
 .route-host .route-link > .icon { color: var(--muted); }
+.route-badges { display: flex; flex-wrap: wrap; gap: 6px; }
 .route-paths { flex-wrap: wrap; gap: 6px 12px; padding: 9px 14px; border-top: 1px solid var(--line); }
 .route-paths > span { color: var(--muted); font-size: .82rem; font-weight: 650; }
 .route-paths ul { flex-wrap: wrap; gap: 5px; padding: 0; margin: 0; list-style: none; min-width: 0; }

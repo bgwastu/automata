@@ -1,0 +1,913 @@
+//! Cloudflare Access applications owned by Automata.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{AccessPreview, Application, compare_policy, inventory, inventory_in_account, location_parts, overlaps};
+use crate::config::{AccessSpec, Auth, Config};
+use crate::ctx::{Ctx, Outcome, now_ms};
+use crate::tunnel::{Api, ApiError, Route};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Owned {
+    account: String,
+    owner: String,
+    id: Option<String>,
+    imported_id: Option<String>,
+    name: String,
+    policy: AccessSpec,
+    profile: Profile,
+    #[serde(default)]
+    retired: bool,
+}
+
+impl Owned {
+    pub fn active(&self) -> bool {
+        !self.retired && self.id.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Profile {
+    launcher: bool,
+    idps: Vec<String>,
+    warp: bool,
+    redirect: bool,
+    session: Option<String>,
+}
+
+impl Profile {
+    fn observed(app: &Application) -> Self {
+        let mut idps = app.allowed_idps.clone().unwrap_or_default();
+        idps.sort();
+        Self {
+            launcher: app.app_launcher_visible.unwrap_or(true),
+            idps,
+            warp: app.allow_authenticate_via_warp.unwrap_or_default(),
+            redirect: app.auto_redirect_to_identity.unwrap_or_default(),
+            session: app.session_duration.clone(),
+        }
+    }
+
+    fn new_app() -> Self {
+        Self { session: Some("24h".into()), ..Self::default() }
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct Status {
+    pub checked_at: Option<i64>,
+    pub problem: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Plan {
+    account: String,
+    pub previews: Vec<AccessPreview>,
+    pub blocked: bool,
+    pub review: bool,
+    checks: Vec<(String, AccessSpec, Option<Application>)>,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    host: String,
+    owned: Owned,
+    op: Operation,
+    review: bool,
+}
+
+#[derive(PartialEq, Serialize)]
+enum Operation {
+    Create,
+    Adopt,
+    Update,
+    Recover,
+    Retire,
+}
+
+impl Plan {
+    pub fn approval(&self) -> Result<String> {
+        let work: Vec<_> = self.steps.iter().filter(|s| s.review).map(|s| (&s.host, &s.owned, &s.op)).collect();
+        if work.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(&self.checks, work))?)))
+    }
+
+    fn show(&mut self, host: &str, spec: &AccessSpec, status: &'static str, detail: impl Into<String>) {
+        self.previews.push(AccessPreview {
+            hostname: host.into(),
+            protect: spec.protect.clone(),
+            public_paths: spec.public_paths.clone(),
+            allowed_count: spec.allow_emails.len(),
+            status,
+            detail: detail.into(),
+        });
+    }
+
+    fn conflict(&mut self, host: &str, spec: &AccessSpec, detail: impl Into<String>) {
+        self.blocked = true;
+        self.show(host, spec, "Blocked", detail);
+    }
+
+    fn step(
+        &mut self,
+        host: &str,
+        owned: Owned,
+        op: Operation,
+        review: bool,
+        status: &'static str,
+        detail: impl Into<String>,
+    ) {
+        self.show(host, &owned.policy, status, detail);
+        self.review |= review;
+        self.steps.push(Step { host: host.into(), owned, op, review });
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.steps.is_empty()
+    }
+}
+
+fn plain(spec: &AccessSpec) -> AccessSpec {
+    AccessSpec { application_id: None, ..spec.clone() }
+}
+
+fn safe_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(
+            |(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+            },
+        )
+}
+
+fn safe_account(account: &str) -> bool {
+    account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn dedicated(host: &str, app: &Application) -> bool {
+    app.kind.as_deref() == Some("self_hosted")
+        && app.locations().next().is_some()
+        && app.locations().all(|uri| location_parts(uri).0.eq_ignore_ascii_case(host))
+        && app.destinations.iter().flatten().all(|d| d.uri.is_some())
+}
+
+fn live_matches(host: &str, owned: &Owned, app: &Application) -> bool {
+    let mut spec = owned.policy.clone();
+    spec.application_id = app.id.clone();
+    matches!(&app.id, Some(id) if safe_id(id))
+        && dedicated(host, app)
+        && app.name.as_deref() == Some(&owned.name)
+        && compare_policy(host, &spec, std::slice::from_ref(app)).0 == "Rules match"
+        && app.destinations.iter().flatten().all(|dest| {
+            let (_, path) = location_parts(dest.uri.as_deref().unwrap_or_default());
+            dest.overrides.iter().all(|rule| rule.behavior == "public" && within(&rule.path_pattern, path))
+        })
+        && app.options_preflight_bypass != Some(true)
+        && app.mfa_config.is_none()
+        && app.oauth_configuration.is_none()
+        && app.scim_config.is_none()
+        && app.enable_binding_cookie != Some(true)
+        && app.http_only_cookie_attribute != Some(false)
+        && app.eager_redirect_cookie_setting != Some(false)
+        && app.same_site_cookie_attribute.as_deref().is_none_or(str::is_empty)
+        && app.policies.iter().all(|policy| {
+            policy.approval_required != Some(true)
+                && policy.isolation_required != Some(true)
+                && policy.purpose_justification_required != Some(true)
+                && policy.session_duration.as_deref().is_none_or(str::is_empty)
+        })
+        && Profile::observed(app) == owned.profile
+}
+
+fn within(path: &str, destination_path: &str) -> bool {
+    destination_path.is_empty()
+        || destination_path == "*"
+        || path
+            .strip_prefix('/')
+            .and_then(|path| path.strip_prefix(destination_path))
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn payload(host: &str, owned: &Owned) -> Value {
+    let destinations: Vec<_> = owned
+        .policy
+        .protect
+        .iter()
+        .map(|path| {
+            let subpath = if path == "/" { "" } else { path };
+            let overrides: Vec<_> = owned
+                .policy
+                .public_paths
+                .iter()
+                .filter(|p| within(p, subpath.trim_start_matches('/')))
+                .map(|path| json!({"behavior":"public","path_pattern":path}))
+                .collect();
+            json!({"type":"public","uri":format!("{host}{subpath}"),"overrides":overrides})
+        })
+        .collect();
+    let include: Vec<_> = owned.policy.allow_emails.iter().map(|email| json!({"email":{"email":email}})).collect();
+    let mut body = json!({
+        "type":"self_hosted", "name":owned.name, "domain":destinations[0]["uri"], "destinations":destinations,
+        "app_launcher_visible":owned.profile.launcher, "allowed_idps":owned.profile.idps,
+        "allow_authenticate_via_warp":owned.profile.warp, "auto_redirect_to_identity":owned.profile.redirect,
+        "options_preflight_bypass":false,
+        "policies":[{"name":"Automata email allowlist","decision":"allow","precedence":1,"include":include,"exclude":[],"require":[]}]
+    });
+    if let Some(session) = &owned.profile.session {
+        body["session_duration"] = json!(session);
+    }
+    body
+}
+
+fn evaluate(
+    plan: &mut Plan,
+    host: &str,
+    owner: &str,
+    desired: &AccessSpec,
+    owned: Option<&Owned>,
+    apps: &[Application],
+) {
+    let covering: Vec<_> =
+        apps.iter().filter(|app| app.locations().any(|loc| overlaps(location_parts(loc).0, host))).collect();
+    let live = match covering.as_slice() {
+        [] => None,
+        [app] if dedicated(host, app) => Some(*app),
+        _ => {
+            return plan.conflict(
+                host,
+                desired,
+                "An overlapping or shared Cloudflare application covers this hostname.",
+            );
+        }
+    };
+    let target = plain(desired);
+    if let Some(owned) = owned {
+        if owned.account != plan.account
+            || owned.owner != owner
+            || (desired.application_id.is_some()
+                && desired.application_id != owned.id
+                && desired.application_id != owned.imported_id)
+        {
+            return plan.conflict(
+                host,
+                desired,
+                "The configured account, app, or application ID differs from the ownership record.",
+            );
+        }
+        if let Some(app) = live {
+            if owned.id.is_none() {
+                if live_matches(host, owned, app) {
+                    let found = Owned { id: app.id.clone(), ..owned.clone() };
+                    plan.step(
+                        host,
+                        found,
+                        Operation::Recover,
+                        false,
+                        "Recover creation",
+                        "Record the verified application from the previous create attempt.",
+                    );
+                } else {
+                    plan.conflict(
+                        host,
+                        desired,
+                        "The pending creation does not match the application found in Cloudflare.",
+                    );
+                }
+                return;
+            }
+            if owned.id != app.id {
+                return plan.conflict(
+                    host,
+                    desired,
+                    "Cloudflare returned a different application ID for this hostname.",
+                );
+            }
+        } else if owned.id.is_none() {
+            return plan.conflict(host, desired, "Cloudflare did not confirm the previous create attempt. Verify it in Cloudflare before clearing the pending record.");
+        } else if apps.iter().any(|app| app.id == owned.id) {
+            return plan.conflict(host, desired, "The owned application now covers a different hostname.");
+        }
+
+        if !owned.retired {
+            match live {
+                Some(app) if !live_matches(host, owned, app) => {
+                    plan.step(
+                        host,
+                        owned.clone(),
+                        Operation::Update,
+                        false,
+                        "Repair drift",
+                        "Restore the last applied Access policy.",
+                    );
+                    return;
+                }
+                None => {
+                    plan.step(
+                        host,
+                        owned.clone(),
+                        Operation::Create,
+                        false,
+                        "Repair drift",
+                        "Recreate the missing Access application.",
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if owned.retired || owned.policy != target {
+            plan.checks.push((host.into(), desired.clone(), live.cloned()));
+            let next = Owned { policy: target, retired: false, ..owned.clone() };
+            let op = if live.is_some() { Operation::Update } else { Operation::Create };
+            plan.step(
+                host,
+                next,
+                op,
+                true,
+                "Update policy",
+                "Apply the proposed paths and allowlist to the owned application.",
+            );
+        } else {
+            plan.show(host, desired, "In sync", "Cloudflare matches the applied policy.");
+        }
+        return;
+    }
+
+    let record = Owned {
+        account: plan.account.clone(),
+        owner: owner.into(),
+        id: None,
+        imported_id: desired.application_id.clone(),
+        name: String::new(),
+        policy: target,
+        profile: Profile::new_app(),
+        retired: false,
+    };
+    match (live, &desired.application_id) {
+        (None, None) => {
+            plan.checks.push((host.into(), desired.clone(), None));
+            plan.step(
+                host,
+                record,
+                Operation::Create,
+                true,
+                "Create policy",
+                "Create a dedicated Cloudflare Access application.",
+            );
+        }
+        (Some(app), Some(id))
+            if app.id.as_ref() == Some(id)
+                && app.options_preflight_bypass != Some(true)
+                && compare_policy(host, desired, std::slice::from_ref(app)).0 == "Rules match" =>
+        {
+            let Some(name) = app.name.clone() else {
+                return plan.conflict(host, desired, "The existing application has no name.");
+            };
+            let record = Owned { name, id: Some(id.clone()), profile: Profile::observed(app), ..record };
+            if !live_matches(host, &record, app) {
+                return plan.conflict(
+                    host,
+                    desired,
+                    "The existing application uses settings this release cannot reconcile.",
+                );
+            }
+            plan.checks.push((host.into(), desired.clone(), Some(app.clone())));
+            plan.step(
+                host,
+                record,
+                Operation::Adopt,
+                true,
+                "Adopt policy",
+                "Record ownership of the matching application and start drift checks.",
+            );
+        }
+        (Some(app), Some(id)) if app.id.as_ref() == Some(id) && app.options_preflight_bypass == Some(true) => {
+            plan.conflict(
+                host,
+                desired,
+                "Disable the existing CORS preflight bypass before adopting this application.",
+            );
+        }
+        (Some(app), _) => {
+            let (_, detail) = compare_policy(host, desired, std::slice::from_ref(app));
+            plan.conflict(host, desired, detail);
+        }
+        (None, Some(_)) => plan.conflict(host, desired, "The application ID was not found for this hostname."),
+    }
+}
+
+pub async fn hold_unverified_routes(ctx: &Ctx, config: &Config) -> Result<()> {
+    if ctx.access.retry_at.lock().unwrap().is_some_and(|at| at > std::time::Instant::now()) {
+        return Ok(());
+    }
+    let (owned, routes) = ctx.state(|s| (s.managed_access.clone(), s.route_specs.clone()));
+    let Some(mut routes) = routes else {
+        return Ok(());
+    };
+    if owned.values().all(|record| !record.active()) {
+        return Ok(());
+    }
+    let (account, apps) = inventory(ctx, config).await?;
+    ensure!(safe_account(&account), "invalid Cloudflare account ID");
+    let mut changed = false;
+    for route in &mut routes {
+        if config.dashboard.domain.as_deref() == Some(&route.hostname) {
+            continue;
+        }
+        let Some(record) = owned.get(&route.hostname).filter(|record| record.active() && record.account == account)
+        else {
+            continue;
+        };
+        let covering: Vec<_> = apps
+            .iter()
+            .filter(|app| app.locations().any(|loc| overlaps(location_parts(loc).0, &route.hostname)))
+            .collect();
+        let verified =
+            matches!(covering.as_slice(), [app] if app.id == record.id && live_matches(&route.hostname, record, app));
+        if !verified && route.service != "http_status:503" {
+            route.service = "http_status:503".into();
+            changed = true;
+        }
+    }
+    if changed {
+        let api = Api::new(ctx, config)?;
+        crate::tunnel::sync(ctx, &api, &routes).await.context("pausing routes with unverified Access protection")?;
+    }
+    Ok(())
+}
+
+pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
+    let proposals: BTreeMap<_, _> = config
+        .apps
+        .iter()
+        .flat_map(|app| app.access.iter().map(|(host, spec)| (host.as_str(), (app.name.as_str(), spec))))
+        .collect();
+    let owned = ctx.state(|s| s.managed_access.clone());
+    let mut plan = Plan::default();
+    if proposals.is_empty() && owned.values().all(|r| r.retired) {
+        return plan;
+    }
+    let read = if ctx.access.retry_at.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) {
+        Err(anyhow::anyhow!("Cloudflare rate limited Access reconciliation. Waiting to retry."))
+    } else {
+        inventory(ctx, config).await
+    };
+    let (account, apps) = match read {
+        Ok(value) => value,
+        Err(error) => {
+            backoff(ctx, &error);
+            for (host, (_, spec)) in &proposals {
+                plan.conflict(host, spec, format!("{error:#}"));
+            }
+            for (host, record) in owned.iter().filter(|(host, r)| !r.retired && !proposals.contains_key(host.as_str()))
+            {
+                plan.conflict(host, &record.policy, format!("{error:#}"));
+            }
+            return plan;
+        }
+    };
+    let previous = ctx.config();
+    let is_dashboard = |host: &str| {
+        config.dashboard.domain.as_deref() == Some(host)
+            || previous.as_ref().and_then(|c| c.dashboard.domain.as_deref()) == Some(host)
+    };
+    if !safe_account(&account) {
+        plan.blocked = true;
+        for (host, (_, spec)) in proposals {
+            plan.conflict(host, spec, "Invalid Cloudflare account ID.");
+        }
+        return plan;
+    }
+    plan.account = account;
+    for (host, (owner, spec)) in &proposals {
+        if is_dashboard(host) {
+            plan.conflict(host, spec, "Access management excludes the Automata dashboard hostname.");
+        } else {
+            evaluate(&mut plan, host, owner, spec, owned.get(*host), &apps);
+        }
+    }
+    for (host, record) in owned.iter().filter(|(host, r)| !r.retired && !proposals.contains_key(host.as_str())) {
+        if is_dashboard(host) {
+            plan.conflict(host, &record.policy, "Access management excludes the Automata dashboard hostname.");
+        } else if routes.iter().any(|route| overlaps(&route.hostname, host))
+            || config.invalid.contains_key(&record.owner)
+        {
+            evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
+            plan.conflict(
+                host,
+                &record.policy,
+                "Keep the Access settings while this hostname is routed. Remove the route to retire it.",
+            );
+        } else if record.account != plan.account {
+            plan.conflict(
+                host,
+                &record.policy,
+                "The Cloudflare account has changed. Restore the original account before retiring this route.",
+            );
+        } else {
+            plan.step(
+                host,
+                record.clone(),
+                Operation::Retire,
+                true,
+                "Retire management",
+                "Stop managing this hostname once its route is removed. Keep its Cloudflare protection.",
+            );
+        }
+    }
+    if config.dashboard.auth == Auth::Open && config.dashboard.domain.is_some() {
+        plan.blocked = true;
+        plan.show_problem("Access changes require a signed-in dashboard when it has a public hostname.");
+    }
+    plan
+}
+
+impl Plan {
+    fn show_problem(&mut self, problem: &str) {
+        for preview in &mut self.previews {
+            if preview.status != "Blocked" && preview.status != "In sync" {
+                preview.status = "Blocked";
+                preview.detail = problem.into();
+            }
+        }
+    }
+
+    pub fn publish(&self, ctx: &Ctx, problem: Option<String>) {
+        if self.previews.is_empty() && !self.blocked && problem.is_none() {
+            *ctx.access.management.lock().unwrap() = Status::default();
+            return;
+        }
+        let mut status = ctx.access.management.lock().unwrap();
+        if problem.is_none() && !self.blocked {
+            status.checked_at = Some(now_ms());
+        }
+        status.problem = problem.or_else(|| {
+            self.blocked.then(|| {
+                self.previews
+                    .iter()
+                    .find(|preview| preview.status == "Blocked")
+                    .map(|preview| preview.detail.clone())
+                    .unwrap_or_else(|| "Access management is blocked.".into())
+            })
+        });
+    }
+
+    pub async fn apply(&self, ctx: &Ctx, config: &Config, approved: bool, retire: bool) -> Result<()> {
+        let mut steps =
+            self.steps.iter().filter(|s| (s.op == Operation::Retire) == retire && (!s.review || approved)).peekable();
+        if steps.peek().is_none() {
+            return Ok(());
+        }
+        let api = Api::new(ctx, config)?;
+        for step in steps {
+            let expected =
+                self.checks.iter().find(|(host, _, _)| host == &step.host).and_then(|(_, _, app)| app.as_ref());
+            if let Err(error) = apply_step(ctx, &api, step, expected).await {
+                backoff(ctx, &error);
+                return Err(error.context(format!("Access {}", step.host)));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn repair_last(ctx: &Ctx, config: &Config) {
+    if config.secrets.cloudflare_token.is_none()
+        || ctx.access.retry_at.lock().unwrap().is_some_and(|at| at > std::time::Instant::now())
+    {
+        return;
+    }
+    let owned = ctx.state(|s| s.managed_access.clone());
+    if owned.values().all(|record| record.retired) {
+        return;
+    }
+    let (account, apps) = match inventory(ctx, config).await {
+        Ok(value) => value,
+        Err(error) => {
+            backoff(ctx, &error);
+            ctx.access.management.lock().unwrap().problem = Some(format!("{error:#}"));
+            return;
+        }
+    };
+    let mut plan = Plan { account, ..Plan::default() };
+    for (host, record) in owned.iter().filter(|(_, record)| !record.retired) {
+        if config.dashboard.domain.as_deref() == Some(host) {
+            plan.conflict(host, &record.policy, "Access management excludes the Automata dashboard hostname.");
+            continue;
+        }
+        evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
+    }
+    let result = plan.apply(ctx, config, false, false).await;
+    plan.publish(ctx, result.err().map(|error| format!("{error:#}")));
+}
+
+async fn persist(ctx: &Ctx, host: &str, next: Option<Owned>) -> Result<()> {
+    let previous = ctx.state(|s| match next {
+        Some(record) => s.managed_access.insert(host.into(), record),
+        None => s.managed_access.remove(host),
+    });
+    if ctx.save_state().await {
+        return Ok(());
+    }
+    ctx.state(|s| match previous {
+        Some(record) => {
+            s.managed_access.insert(host.into(), record);
+        }
+        None => {
+            s.managed_access.remove(host);
+        }
+    });
+    bail!("could not save Access ownership");
+}
+
+async fn apply_step(ctx: &Ctx, api: &Api<'_>, step: &Step, expected: Option<&Application>) -> Result<()> {
+    let host = &step.host;
+    let mut owned = step.owned.clone();
+    ensure!(safe_account(&owned.account), "invalid Cloudflare account ID");
+    let path = format!("/accounts/{}/access/apps", owned.account);
+    if step.op != Operation::Retire {
+        let apps = inventory_in_account(api, &owned.account).await?;
+        let covers_host = |app: &Application| app.locations().any(|loc| overlaps(location_parts(loc).0, host));
+        let covering: Vec<_> = apps.iter().filter(|app| covers_host(app)).collect();
+        if step.op == Operation::Create {
+            ensure!(
+                covering.is_empty()
+                    && owned.id.as_ref().is_none_or(|id| !apps.iter().any(|app| app.id.as_ref() == Some(id))),
+                "a Cloudflare application appeared or moved after preview"
+            );
+        } else {
+            ensure!(
+                matches!(covering.as_slice(), [app] if app.id == owned.id && dedicated(host, app)),
+                "Cloudflare application ownership changed after preview"
+            );
+            if let Some(expected) = expected {
+                ensure!(
+                    serde_json::to_value(expected)? == serde_json::to_value(covering[0])?,
+                    "Access changed after preview"
+                );
+            }
+        }
+    }
+    let activity = match step.op {
+        Operation::Adopt | Operation::Recover => {
+            let id = owned.id.as_deref().context("missing application ID")?;
+            let found: Application = api.get(&format!("{path}/{id}")).await?;
+            ensure!(live_matches(host, &owned, &found), "Access changed after preview");
+            persist(ctx, host, Some(owned.clone())).await?;
+            "access_adopt"
+        }
+        Operation::Create => {
+            let previous = ctx.state(|s| s.managed_access.get(host).cloned());
+            let mut nonce = [0; 12];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+                .map_err(|_| anyhow::anyhow!("could not generate Access ownership marker"))?;
+            owned.name = format!("Automata {host} {}", hex::encode(nonce));
+            owned.id = None;
+            persist(ctx, host, Some(owned.clone())).await?;
+            let response: Result<Application> = api.call(Method::POST, &path, Some(payload(host, &owned))).await;
+            let app = match response {
+                Ok(app) => app,
+                Err(error) => {
+                    if error.downcast_ref::<ApiError>().is_some_and(|e| {
+                        e.status.is_client_error()
+                            && !matches!(e.status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)
+                    }) {
+                        persist(ctx, host, previous).await?;
+                    }
+                    return Err(error);
+                }
+            };
+            owned.id = app.id.filter(|id| safe_id(id));
+            let id = owned.id.as_deref().context("Cloudflare did not return the created application ID")?;
+            let found: Application = api.get(&format!("{path}/{id}")).await?;
+            ensure!(live_matches(host, &owned, &found), "Cloudflare did not confirm created policy");
+            persist(ctx, host, Some(owned.clone())).await?;
+            if step.review { "access_apply" } else { "access_repair" }
+        }
+        Operation::Update => {
+            let id = owned.id.as_ref().context("missing application ID")?;
+            let endpoint = format!("{path}/{id}");
+            let current: Application = api.get(&endpoint).await?;
+            ensure!(current.id.as_ref() == Some(id) && dedicated(host, &current), "application ownership changed");
+            if let Some(expected) = expected {
+                ensure!(
+                    serde_json::to_value(expected)? == serde_json::to_value(&current)?,
+                    "Access changed after preview"
+                );
+            }
+            let _: Application = api.call(Method::PUT, &endpoint, Some(payload(host, &owned))).await?;
+            let verified: Application = api.get(&endpoint).await?;
+            ensure!(live_matches(host, &owned, &verified), "Cloudflare did not confirm updated policy");
+            persist(ctx, host, Some(owned.clone())).await?;
+            if step.review { "access_apply" } else { "access_repair" }
+        }
+        Operation::Retire => {
+            owned.retired = true;
+            persist(ctx, host, Some(owned.clone())).await?;
+            "access_retire"
+        }
+    };
+    let outcome = Outcome { at: now_ms(), ok: true, message: Some(host.clone()) };
+    if let Err(error) = ctx.operations.backup(&owned.owner, activity, &outcome) {
+        tracing::warn!("recording Access activity: {error:#}");
+    }
+    *ctx.access.checked.lock().unwrap() = None;
+    Ok(())
+}
+
+fn backoff(ctx: &Ctx, error: &anyhow::Error) {
+    if let Some(error) = error.downcast_ref::<ApiError>()
+        && error.status == StatusCode::TOO_MANY_REQUESTS
+    {
+        let delay = error.retry_after.unwrap_or(Duration::from_secs(60));
+        *ctx.access.retry_at.lock().unwrap() = std::time::Instant::now().checked_add(delay);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{Json, Router, body::to_bytes, extract::Request, response::IntoResponse};
+
+    use super::*;
+    use crate::config::Env;
+
+    const HOST: &str = "app.example.com";
+    const ID: &str = "11111111-1234-1234-1234-123456789012";
+
+    struct TestDir(std::path::PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        apps: Vec<Value>,
+        writes: Vec<Method>,
+        lost_create_response: bool,
+        deny_updates: bool,
+        tunnel: Option<Value>,
+    }
+
+    async fn request(cloud: Arc<Mutex<Mock>>, request: Request) -> axum::response::Response {
+        let method = request.method().clone();
+        let path = request.uri().path().to_string();
+        let data = to_bytes(request.into_body(), 100_000).await.unwrap();
+        let mut cloud = cloud.lock().unwrap();
+        let ok = |result: Value| Json(json!({"success":true,"result":result})).into_response();
+        let failed = |status| (status, Json(json!({"success":false,"errors":[{"message":"fixture"}]}))).into_response();
+        match (method, path.as_str()) {
+            (Method::GET, p) if p.ends_with("/apps") => ok(json!(cloud.apps)),
+            (Method::GET, p) if p.ends_with(ID) => {
+                cloud.apps.first().cloned().map(ok).unwrap_or_else(|| failed(StatusCode::NOT_FOUND))
+            }
+            (Method::POST, p) if p.ends_with("/apps") => {
+                cloud.writes.push(Method::POST);
+                let mut app: Value = serde_json::from_slice(&data).unwrap();
+                app["id"] = json!(ID);
+                cloud.apps.push(app.clone());
+                if cloud.lost_create_response { failed(StatusCode::BAD_GATEWAY) } else { ok(app) }
+            }
+            (Method::PUT, p) if p.ends_with(ID) => {
+                cloud.writes.push(Method::PUT);
+                if cloud.deny_updates {
+                    return failed(StatusCode::FORBIDDEN);
+                }
+                let mut app: Value = serde_json::from_slice(&data).unwrap();
+                app["id"] = json!(ID);
+                cloud.apps[0] = app.clone();
+                ok(app)
+            }
+            (Method::PUT, p) if p.ends_with("/configurations") => {
+                cloud.tunnel = Some(serde_json::from_slice(&data).unwrap());
+                ok(json!({}))
+            }
+            _ => failed(StatusCode::NOT_FOUND),
+        }
+    }
+
+    fn config(root: &std::path::Path, emails: &str) -> Config {
+        let app = root.join("apps/web");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("automata.yml"), format!(
+            "domains:\n - host: {HOST}\n   access:\n     allow_emails: [{emails}]\n     protect: [\"/\"]\n     public_paths: [\"/api\", \"/api/*\"]\n"
+        )).unwrap();
+        let mut config = crate::config::load(root).unwrap();
+        config.cloudflare_account = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+        config.secrets.cloudflare_token = Some("fixture-read".into());
+        config
+    }
+
+    async fn fixture() -> (TestDir, Arc<Ctx>, Arc<Mutex<Mock>>, tokio::task::JoinHandle<()>) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = TestDir(std::env::temp_dir().join(format!("automata-access-{}-{index}", std::process::id())));
+        let mut ctx = Ctx::new(Env {
+            data: dir.0.join("data"),
+            infra: dir.0.display().to_string(),
+            port: 0,
+            github_token: None,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::get_mut(&mut ctx).unwrap().cloudflare_test_origin =
+            Some(format!("http://{}", listener.local_addr().unwrap()));
+        let mock = Arc::new(Mutex::new(Mock::default()));
+        let cloud = mock.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(move |req| request(cloud.clone(), req))).await.unwrap();
+        });
+        (dir, ctx, mock, task)
+    }
+
+    #[tokio::test]
+    async fn approved_changes_repair_drift_and_keep_retired_protection() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        let original = config(&dir.0, "owner@example.com");
+        let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
+        let proposal = plan(&ctx, &original, &routes).await;
+        assert!(proposal.review && !proposal.blocked);
+        proposal.apply(&ctx, &original, false, false).await.unwrap();
+        assert!(cloud.lock().unwrap().writes.is_empty());
+        proposal.apply(&ctx, &original, true, false).await.unwrap();
+        let state = std::fs::read(dir.0.join("data/state.json")).unwrap();
+        let stored: crate::ctx::State = serde_json::from_slice(&state).unwrap();
+        assert_eq!(stored.managed_access[HOST].id.as_deref(), Some(ID));
+
+        let changed = config(&dir.0, "owner@example.com, new@example.com");
+        let proposed = plan(&ctx, &changed, &routes).await;
+        assert!(proposed.review);
+        cloud.lock().unwrap().apps[0]["policies"][0]["include"] = json!([{"everyone":{}}]);
+        assert!(proposed.apply(&ctx, &changed, true, false).await.is_err(), "a stale approval must not write");
+        let repairs = plan(&ctx, &changed, &routes).await;
+        assert_eq!(repairs.previews[0].status, "Repair drift");
+        repairs.apply(&ctx, &changed, false, false).await.unwrap();
+        let proposed = plan(&ctx, &changed, &routes).await;
+        assert!(proposed.review);
+        proposed.apply(&ctx, &changed, true, false).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().writes, [Method::POST, Method::PUT, Method::PUT]);
+        assert_eq!(plan(&ctx, &changed, &routes).await.previews[0].status, "In sync");
+
+        let mut remove = changed;
+        remove.apps.clear();
+        assert!(plan(&ctx, &remove, &routes).await.blocked, "keep Access when the route is still live");
+        let retire = plan(&ctx, &remove, &[]).await;
+        assert!(retire.review);
+        retire.apply(&ctx, &remove, true, false).await.unwrap();
+        assert!(ctx.state(|s| s.managed_access[HOST].active()));
+        retire.apply(&ctx, &remove, true, true).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[HOST].active()));
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "retirement keeps the Cloudflare protection");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_uses_the_persisted_creation_marker_and_holds_unprotected_routes() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        let config = config(&dir.0, "owner@example.com");
+        let routes = [
+            Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false },
+            Route { hostname: "unrelated.example.com".into(), service: "http://other:80".into(), dns: false },
+        ];
+        cloud.lock().unwrap().lost_create_response = true;
+        let create = plan(&ctx, &config, &routes).await;
+        assert!(create.apply(&ctx, &config, true, false).await.is_err());
+        assert!(ctx.state(|s| s.managed_access[HOST].id.is_none()));
+        let recovered = plan(&ctx, &config, &routes).await;
+        assert_eq!(recovered.previews[0].status, "Recover creation");
+        recovered.apply(&ctx, &config, false, false).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().writes, [Method::POST]);
+        ctx.state(|s| {
+            s.tunnel = Some(crate::ctx::Tunnel {
+                id: "fixture".into(),
+                account: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: "fixture".into(),
+                token: String::new(),
+            });
+            s.route_specs = Some(routes.to_vec());
+        });
+        cloud.lock().unwrap().apps[0]["policies"][0]["include"] = json!([{"everyone":{}}]);
+        cloud.lock().unwrap().deny_updates = true;
+        assert!(plan(&ctx, &config, &routes).await.apply(&ctx, &config, false, false).await.is_err());
+        hold_unverified_routes(&ctx, &config).await.unwrap();
+        let cloud = cloud.lock().unwrap();
+        let ingress = &cloud.tunnel.as_ref().unwrap()["config"]["ingress"];
+        assert_eq!(ingress[0]["service"], "http_status:503");
+        assert_eq!(ingress[1]["service"], "http://other:80");
+        task.abort();
+    }
+}

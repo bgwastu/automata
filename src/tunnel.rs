@@ -39,22 +39,50 @@ struct CfError {
     message: String,
 }
 
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: reqwest::StatusCode,
+    pub retry_after: Option<Duration>,
+    message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 /// The Cloudflare API with the token from the root .env.
 pub struct Api<'a> {
     http: &'a reqwest::Client,
     token: &'a str,
+    base: &'a str,
 }
 
 impl<'a> Api<'a> {
     pub fn new(ctx: &'a Ctx, config: &'a Config) -> Result<Api<'a>> {
         let token = config.secrets.cloudflare_token.as_deref().context("set CLOUDFLARE_API_TOKEN in the root .env")?;
-        Ok(Api { http: &ctx.http, token })
+        Ok(Self::with_token(ctx, token))
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<T> {
+    fn with_token(ctx: &'a Ctx, token: &'a str) -> Self {
+        let base = "https://api.cloudflare.com/client/v4";
+        #[cfg(test)]
+        let base = ctx.cloudflare_test_origin.as_deref().unwrap_or(base);
+        Self { http: &ctx.http, token, base }
+    }
+
+    pub(crate) async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
         let mut req = self
             .http
-            .request(method.clone(), format!("https://api.cloudflare.com/client/v4{path}"))
+            .request(method.clone(), format!("{}{path}", self.base))
             .bearer_auth(self.token)
             .timeout(Duration::from_secs(20));
         if let Some(b) = body {
@@ -62,11 +90,21 @@ impl<'a> Api<'a> {
         }
         let res = req.send().await?;
         let status = res.status();
-        let env: Envelope<T> =
-            res.json().await.with_context(|| format!("cloudflare {method} {path}: HTTP {status}"))?;
-        if !env.success {
+        let retry_after = res
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .map(Duration::from_secs);
+        let failure = |detail: &str| ApiError {
+            status,
+            retry_after,
+            message: format!("Cloudflare {method} {}: HTTP {status} {detail}", path.split('?').next().unwrap_or(path)),
+        };
+        let env: Envelope<T> = res.json().await.map_err(|_| failure("invalid response"))?;
+        if !status.is_success() || !env.success {
             let msg: Vec<_> = env.errors.into_iter().map(|e| e.message).collect();
-            bail!("cloudflare {method} {}: {}", path.split('?').next().unwrap_or(path), msg.join("; "));
+            return Err(failure(&msg.join("; ")).into());
         }
         env.result.context("cloudflare returned no result")
     }

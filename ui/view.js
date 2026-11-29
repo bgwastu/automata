@@ -63,7 +63,7 @@ export function updateHtml(node, html) {
 function syncStatus(infra) {
   if (infra.syncing) return { tone: "busy", label: "Syncing" };
   if (infra.requested > infra.completed) return { tone: "busy", label: "Sync queued" };
-  if (infra.access_preview_only) return { tone: "busy", label: "Access preview only" };
+  if (infra.access_blocked) return { tone: "bad", label: "Access blocked" };
   if (infra.review_required) return { tone: "busy", label: "Review required" };
   if (infra.result === false) return { tone: "bad", label: "Sync incomplete" };
   if (infra.result === true) return { tone: "good", label: "Synced" };
@@ -142,6 +142,9 @@ export function renderSystemStatus(view) {
       ["Cloudflare Access", statusHtml(access[auth.access] || { tone: "muted", label: "Checking" })],
       ["Cloudflare Tunnel", view.tunnel_error ? statusHtml({ tone: "bad", label: "Sync failed" })
         : (settings?.tunnel_name ? code(settings.tunnel_name) : unset)],
+      ["Cloudflare API", settings?.cloudflare_api_configured ? "Token configured" : "Not configured"],
+      ...(infra.access_management?.checked_at ? [["Access checked", calendarTime(infra.access_management.checked_at, new Date())]] : []),
+      ...(infra.access_management?.problem ? [["Access issue", escape(infra.access_management.problem)]] : []),
     ]),
     card("Infra sync", [
       ["Source", github(repo)],
@@ -249,13 +252,14 @@ const routeAccess = {
   unknown: ["minus", "Access unknown", "muted"],
 };
 
-function routeCard(host, access) {
+function routeCard(host, access, managed) {
   const [glyph, label, tone] = routeAccess[access?.status] || routeAccess.unknown;
   const paths = access?.public_paths || [];
   return `<li class="route-card">
     <div class="route-card-heading">
       <div class="route-host">${icon("globe")}${routeLink(host)}</div>
-      <span class="pill ${tone}">${icon(glyph)}${label}</span>
+      <div class="route-badges"><span class="pill ${tone}">${icon(glyph)}${label}</span>
+      ${managed ? '<span class="pill muted">Managed by Automata</span>' : ""}</div>
     </div>
     ${paths.length ? `<div class="route-paths"><span>Public paths</span><ul>${paths.map((path) => `<li><code>${escape(path)}</code></li>`).join("")}</ul></div>` : ""}
   </li>`;
@@ -269,7 +273,7 @@ export function renderOverview(app, view) {
     app.rev && !app.infra_commit && !app.commit && `<span>Revision <code>${escape(app.rev)}</code></span>`,
     app.deployed_at && `<span class="release-time">${calendarTime(app.deployed_at, new Date())}</span>`,
   ].filter(Boolean);
-  const routes = app.urls.map((host) => routeCard(host, app.route_access?.[host])).join("");
+  const routes = app.urls.map((host) => routeCard(host, app.route_access?.[host], app.managed_access?.includes(host))).join("");
   updateHtml($("overview"), `<section class="overview-routes" aria-labelledby="routes-title"><h2 id="routes-title">Routes</h2>
     ${routes ? `<ul class="route-cards" role="list">${routes}</ul>` : '<p class="muted">No routes configured.</p>'}
     </section><section aria-labelledby="deployment-title"><h2 id="deployment-title">Deployment</h2><dl class="facts">

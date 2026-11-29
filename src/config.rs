@@ -150,15 +150,15 @@ pub struct Domain {
     pub service: Option<String>,
 }
 
-/// Cloudflare Access configuration for preview.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// Desired Cloudflare Access rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccessSpec {
     pub allow_emails: Vec<String>,
     pub protect: Vec<String>,
     #[serde(default)]
     pub public_paths: Vec<String>,
-    /// Existing Cloudflare Access application to compare for adoption.
+    /// Existing dedicated Cloudflare Access application to adopt after preview.
     pub application_id: Option<String>,
 }
 
