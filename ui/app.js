@@ -6,6 +6,8 @@ import { openOperations } from "/api/dashboard/jobs.js";
 
 const views = ["overview", "logs", "deployments", "jobs", "activity", "backups"];
 const tabs = [...document.querySelectorAll("[data-view]")];
+const sortButtons = [...document.querySelectorAll(".app-sort-button")];
+const compareText = new Intl.Collator(undefined, { numeric: true }).compare;
 const appApi = (name) => `/api/apps/${encodeURIComponent(name)}`;
 let view, current, activeView, panelKey, cleanupPanel, syncRequest, syncPlan;
 let refreshing = false;
@@ -13,6 +15,7 @@ let refreshAgain = false;
 let actionPending = false;
 let snapshotApp, snapshotChoice;
 let stale = false;
+let sortColumn = "runtime", sortDirection = "ascending";
 
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -36,14 +39,41 @@ function goTo(name, tab) {
   navigate(appLink(name, tab));
 }
 
+const sortValue = {
+  name: (app) => app.name,
+  runtime: (app) => {
+    const { tone } = status(app, view.runtime_error);
+    if (tone === "bad" || app.failed || app.error) return 0;
+    if (tone === "busy" || app.busy?.startsWith("deploy")) return 1;
+    return tone === "good" ? 2 : 3;
+  },
+  deployed: (app) => app.deployed_at,
+  routes: (app) => app.urls[0],
+};
+
 function orderedApps() {
-  const rank = (app) => {
-    const runtime = status(app, view.runtime_error);
-    if (runtime.tone === "bad" || app.failed || app.error) return 0;
-    if (runtime.tone === "busy" || app.busy?.startsWith("deploy")) return 1;
-    return runtime.tone === "good" ? 2 : 3;
+  const direction = sortDirection === "ascending" ? 1 : -1;
+  const order = (left, right) => {
+    // Missing timestamps and routes stay at the bottom in either direction.
+    if (left == null) return right == null ? 0 : 1;
+    if (right == null) return -1;
+    return direction * (typeof left === "number" ? left - right : compareText(left, right));
   };
-  return [...view.apps].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  return view.apps.map((app) => ({ app, value: sortValue[sortColumn](app) }))
+    .sort((a, b) => order(a.value, b.value) || a.app.name.localeCompare(b.app.name))
+    .map(({ app }) => app);
+}
+
+function renderInventory() {
+  for (const button of sortButtons) {
+    const selected = button.dataset.sort === sortColumn;
+    if (selected) button.parentElement.setAttribute("aria-sort", sortDirection);
+    else button.parentElement.removeAttribute("aria-sort");
+    button.querySelector("use").setAttribute("href", selected ? "#i-down" : "#i-sort");
+  }
+  $("app-sort").value = `${sortColumn}:${sortDirection}`;
+  $("app-sort-mobile").hidden = !view.apps.length;
+  renderApps(orderedApps(), view);
 }
 
 function render() {
@@ -64,13 +94,12 @@ function render() {
   }
   $("workspace-loading").hidden = true;
 
-  const apps = orderedApps();
-  current = apps.find((app) => app.name === name);
+  current = view.apps.find((app) => app.name === name);
   activeView = views.includes(tab) && (tab !== "backups" || current?.backup) ? tab : "overview";
 
   renderHeader(view);
   if (systemStatus) renderSystemStatus(view);
-  else if (!name) renderApps(apps, view);
+  else if (!name) renderInventory();
   const pending = view.infra.requested > view.infra.completed || syncRequest > view.infra.completed;
   $("demo-label").hidden = !view.demo;
   $("sync").hidden = !!view.demo;
@@ -385,6 +414,21 @@ function useSnapshot(test) {
 $("snapshot-choice-close").addEventListener("click", () => $("snapshot-choices").close());
 $("snapshot-test").addEventListener("click", () => useSnapshot(true));
 $("snapshot-apply").addEventListener("click", () => useSnapshot(false));
+
+for (const button of sortButtons) {
+  button.addEventListener("click", () => {
+    const column = button.dataset.sort;
+    sortDirection = column === sortColumn
+      ? (sortDirection === "ascending" ? "descending" : "ascending")
+      : (column === "deployed" ? "descending" : "ascending");
+    sortColumn = column;
+    renderInventory();
+  });
+}
+$("app-sort").addEventListener("change", (event) => {
+  [sortColumn, sortDirection] = event.target.value.split(":");
+  renderInventory();
+});
 
 $("logout").addEventListener("click", async () => {
   if (!view?.auth.password) return;

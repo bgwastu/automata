@@ -176,6 +176,27 @@ thead th { background: var(--subtle); color: var(--muted); font-size: .82rem; fo
 thead th:first-child { border-top-left-radius: calc(var(--radius) - 1px); }
 thead th:last-child { border-top-right-radius: calc(var(--radius) - 1px); }
 tbody td, tbody th { border-top: 1px solid var(--line); }
+.app-table thead th { padding: 0; }
+.app-sort-button {
+  --button-bg: transparent;
+  --button-border: transparent;
+  --button-ink: var(--muted);
+  width: 100%;
+  justify-content: flex-start;
+  padding-inline: 12px;
+  border-radius: inherit;
+  font-weight: inherit;
+  text-align: left;
+}
+.app-sort-button:focus-visible { outline-offset: -3px; }
+.app-sort-button .icon { margin-left: auto; }
+.app-table th[aria-sort] .app-sort-button {
+  --button-bg: var(--accent-wash);
+  --button-ink: var(--accent);
+  --button-hover: var(--subtle);
+}
+.app-table th[aria-sort="ascending"] .icon { transform: rotate(180deg); }
+.app-sort-mobile, .app-column-label { display: none; }
 .app-table tbody th { font-size: 1rem; }
 .app-table tbody tr { position: relative; }
 .app-table tbody tr:focus-within { background: var(--subtle); }
@@ -374,6 +395,21 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
 
 @media (max-width: 700px) {
   .log-toolbar input, .log-toolbar select, .login input { font-size: 16px; }
+  .app-sort-button { display: none; }
+  .app-column-label { display: inline; }
+  .app-sort-mobile { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--muted); font-size: .85rem; }
+  .app-sort-mobile label { flex: none; }
+  .app-sort-mobile select {
+    min-width: 0;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 5px 8px;
+    border: 1px solid var(--control-border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 16px;
+  }
   .app-table, .app-table tbody, .snapshot-table, .snapshot-table tbody { display: block; }
   .app-table thead, .snapshot-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .app-table tbody tr, .snapshot-table tbody tr { display: grid; align-items: center; padding: 6px 11px 8px; }
