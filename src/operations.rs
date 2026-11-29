@@ -1,0 +1,506 @@
+//! Durable job definitions, run history, and backup activity. Deployment history stays in state.json.
+
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::ctx::{Outcome, now_ms};
+
+const JOB_LIMIT: i64 = 100;
+const HISTORY_LIMIT: i64 = 100;
+const LATE_WINDOW_MS: i64 = 60_000;
+
+pub struct Operations(Mutex<Connection>);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSpec {
+    pub name: String,
+    pub service: String,
+    pub schedule: String,
+    pub command: Vec<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u32,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+fn default_timeout() -> u32 {
+    300
+}
+
+impl JobSpec {
+    pub fn validate(&mut self) -> Result<Option<i64>> {
+        self.name = self.name.trim().into();
+        self.schedule = self.schedule.trim().into();
+        if self.name.is_empty() || self.name.len() > 80 || self.name.chars().any(char::is_control) {
+            bail!("job name must be 1–80 bytes of text");
+        }
+        if self.service.is_empty()
+            || self.service.len() > 128
+            || !self.service.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            bail!("invalid Compose service name");
+        }
+        let Some(program) = self.command.first() else { bail!("command must contain an executable") };
+        if program.is_empty()
+            || program.starts_with('-')
+            || !program.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.-+".contains(&b))
+        {
+            bail!("the first command element must be an executable name or path");
+        }
+        if self.command.len() > 64
+            || self.command.iter().map(String::len).sum::<usize>() > 8192
+            || self.command.iter().any(|a| a.contains('\0'))
+        {
+            bail!("command exceeds the argument limit or contains a NUL byte");
+        }
+        if !(1..=3600).contains(&self.timeout_seconds) {
+            bail!("timeout must be between 1 and 3600 seconds");
+        }
+        if self.schedule.split_whitespace().count() != 5 || self.schedule.len() > 100 {
+            bail!("schedule must be a five-field cron expression");
+        }
+        let at = crate::sched::parse(&self.schedule)?
+            .find_next_occurrence(&chrono::Local::now(), false)
+            .context("schedule has no upcoming occurrence")?;
+        Ok((!self.paused).then_some(at.timestamp_millis()))
+    }
+
+    fn next(&self) -> Option<i64> {
+        (!self.paused).then(|| crate::sched::next(&self.schedule)).flatten().map(|at| at.timestamp_millis())
+    }
+}
+
+#[derive(Serialize)]
+pub struct Job {
+    id: i64,
+    #[serde(flatten)]
+    spec: JobSpec,
+    next_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct Run {
+    pub id: i64,
+    pub job_id: i64,
+    pub name: String,
+    pub status: String,
+    pub queued_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub scheduled_at: Option<i64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Pending {
+    pub id: i64,
+    pub app: String,
+    pub container: String,
+}
+
+pub enum Edit<T> {
+    Done(T),
+    Missing,
+    Conflict(&'static str),
+}
+
+#[derive(Serialize)]
+pub struct Activity {
+    pub at: i64,
+    pub kind: &'static str,
+    pub status: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub target: &'static str,
+}
+
+fn parse_spec(row: &Row<'_>, index: usize) -> rusqlite::Result<JobSpec> {
+    let json: String = row.get(index)?;
+    serde_json::from_str(&json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+impl Operations {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             BEGIN;
+             CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, name TEXT NOT NULL,
+                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS job_names ON jobs(app, name) WHERE deleted_at IS NULL;
+             CREATE TABLE IF NOT EXISTS job_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL REFERENCES jobs(id),
+                app TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, container TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL, queued_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
+                scheduled_at INTEGER, message TEXT, logs TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS job_runs_app ON job_runs(app, id);
+             CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON job_runs(job_id)
+                WHERE status IN ('queued', 'running', 'cancelling');
+             CREATE TABLE IF NOT EXISTS backup_activity (
+                id INTEGER PRIMARY KEY, app TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL,
+                ok INTEGER NOT NULL, message TEXT
+             );
+             CREATE INDEX IF NOT EXISTS backup_activity_app ON backup_activity(app, id);
+             COMMIT;",
+        )?;
+        Ok(Self(Mutex::new(conn)))
+    }
+
+    pub fn jobs(&self, app: &str) -> Result<Vec<Job>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id, spec, next_at FROM jobs WHERE app=? AND deleted_at IS NULL ORDER BY name")?;
+        Ok(stmt
+            .query_map([app], |row| Ok(Job { id: row.get(0)?, spec: parse_spec(row, 1)?, next_at: row.get(2)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_job(&self, app: &str, id: Option<i64>, spec: JobSpec, next: Option<i64>) -> Result<Edit<i64>> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let named: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE app=?1 AND name=?2 AND deleted_at IS NULL AND id!=?3)",
+            params![app, spec.name, id.unwrap_or(0)],
+            |r| r.get(0),
+        )?;
+        if named {
+            return Ok(Edit::Conflict("a job with that name already exists"));
+        }
+        if let Some(id) = id {
+            let existing = tx
+                .query_row(
+                    "SELECT spec, next_at FROM jobs WHERE app=? AND id=? AND deleted_at IS NULL",
+                    params![app, id],
+                    |r| Ok((parse_spec(r, 0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()?;
+            let Some((old, previous_next)) = existing else { return Ok(Edit::Missing) };
+            let next = if old.schedule == spec.schedule && old.paused == spec.paused { previous_next } else { next };
+            tx.execute(
+                "UPDATE jobs SET name=?1,spec=?2,next_at=?3 WHERE id=?4",
+                params![spec.name, serde_json::to_string(&spec)?, next, id],
+            )?;
+            if spec.paused && !old.paused {
+                tx.execute(
+                    "UPDATE job_runs SET status='cancelled',finished_at=?,message='Job paused'
+                     WHERE job_id=? AND status='queued' AND scheduled_at IS NOT NULL",
+                    params![now_ms(), id],
+                )?;
+                trim_runs(&tx, app)?;
+            }
+            tx.commit()?;
+            return Ok(Edit::Done(id));
+        }
+        let count: i64 =
+            tx.query_row("SELECT count(*) FROM jobs WHERE app=? AND deleted_at IS NULL", [app], |r| r.get(0))?;
+        if count >= JOB_LIMIT {
+            return Ok(Edit::Conflict("this app has reached the job limit"));
+        }
+        tx.execute(
+            "INSERT INTO jobs(app,name,spec,next_at) VALUES(?,?,?,?)",
+            params![app, spec.name, serde_json::to_string(&spec)?, next],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Edit::Done(id))
+    }
+
+    pub fn delete_job(&self, app: &str, id: i64) -> Result<Edit<()>> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let running: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job_runs WHERE app=? AND job_id=? AND status IN ('running','cancelling'))",
+            params![app, id],
+            |r| r.get(0),
+        )?;
+        if running {
+            return Ok(Edit::Conflict("cancel the active run before deleting this job"));
+        }
+        if tx.execute(
+            "UPDATE jobs SET deleted_at=?1, next_at=NULL WHERE app=?2 AND id=?3 AND deleted_at IS NULL",
+            params![now_ms(), app, id],
+        )? == 0
+        {
+            return Ok(Edit::Missing);
+        }
+        tx.execute("UPDATE job_runs SET status='cancelled',finished_at=?1,message='Job deleted' WHERE app=?2 AND job_id=?3 AND status='queued'",
+            params![now_ms(), app, id])?;
+        trim_runs(&tx, app)?;
+        tx.commit()?;
+        Ok(Edit::Done(()))
+    }
+
+    pub fn enqueue(&self, app: &str, id: i64) -> Result<Edit<i64>> {
+        let conn = self.0.lock().unwrap();
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE app=? AND id=? AND deleted_at IS NULL)",
+            params![app, id],
+            |r| r.get(0),
+        )?;
+        if !found {
+            return Ok(Edit::Missing);
+        }
+        Ok(match insert_run(&conn, id, None)? {
+            Some(id) => Edit::Done(id),
+            None => Edit::Conflict("this job already has a queued or running run"),
+        })
+    }
+
+    /// Advance schedules atomically with enqueueing their latest due occurrence.
+    pub fn schedule(&self, available: impl Fn(&str) -> bool) -> Result<bool> {
+        let now = now_ms();
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let due = {
+            let mut stmt =
+                tx.prepare("SELECT id, app, spec, next_at FROM jobs WHERE next_at<=? AND deleted_at IS NULL")?;
+            stmt.query_map([now], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, parse_spec(r, 2)?, r.get::<_, i64>(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let changed = !due.is_empty();
+        for (id, app, spec, due_at) in due {
+            if now.saturating_sub(due_at) < LATE_WINDOW_MS && available(&app) {
+                insert_run(&tx, id, Some(due_at))?;
+            }
+            tx.execute("UPDATE jobs SET next_at=? WHERE id=?", params![spec.next(), id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn pending(&self, interrupted: bool) -> Result<Vec<Pending>> {
+        let conn = self.0.lock().unwrap();
+        let sql = if interrupted {
+            "SELECT id, app, container FROM job_runs WHERE status IN ('running','cancelling') ORDER BY id"
+        } else {
+            "SELECT r.id, r.app, r.container FROM job_runs r JOIN jobs j ON j.id=r.job_id
+             WHERE r.status='queued' AND j.deleted_at IS NULL
+             AND r.id=(SELECT min(id) FROM job_runs WHERE app=r.app AND status='queued')
+             ORDER BY r.id"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        Ok(stmt
+            .query_map([], |r| Ok(Pending { id: r.get(0)?, app: r.get(1)?, container: r.get(2)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn claim(&self, id: i64) -> Result<Option<JobSpec>> {
+        let conn = self.0.lock().unwrap();
+        let spec = conn
+            .query_row("SELECT spec FROM job_runs WHERE id=? AND status='queued'", [id], |r| parse_spec(r, 0))
+            .optional()?;
+        if spec.is_some() {
+            conn.execute("UPDATE job_runs SET status='running', started_at=? WHERE id=?", params![now_ms(), id])?;
+        }
+        Ok(spec)
+    }
+
+    pub fn cancel(&self, app: &str, id: i64) -> Result<Edit<()>> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let status: Option<String> = tx
+            .query_row("SELECT status FROM job_runs WHERE app=? AND id=?", params![app, id], |r| r.get(0))
+            .optional()?;
+        match status.as_deref() {
+            None => return Ok(Edit::Missing),
+            Some("queued") => {
+                tx.execute("UPDATE job_runs SET status='cancelled', finished_at=? WHERE id=?", params![now_ms(), id])?;
+                trim_runs(&tx, app)?;
+            }
+            Some("running" | "cancelling") => {
+                tx.execute("UPDATE job_runs SET status='cancelling' WHERE id=?", [id])?;
+            }
+            _ => return Ok(Edit::Conflict("this run has already finished")),
+        }
+        tx.commit()?;
+        Ok(Edit::Done(()))
+    }
+
+    pub fn cancelling(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT status='cancelling' FROM job_runs WHERE id=?", [id], |r| r.get(0))?)
+    }
+
+    pub fn finish(&self, app: &str, id: i64, status: &str, message: Option<&str>, logs: &str) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE job_runs SET status=?, finished_at=?, message=?, logs=? WHERE id=? AND status IN ('running','cancelling')",
+            params![status, now_ms(), message, logs, id])?;
+        trim_runs(&tx, app)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn runs(&self, app: &str) -> Result<Vec<Run>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,job_id,name,status,queued_at,started_at,finished_at,scheduled_at,message
+             FROM job_runs WHERE app=? ORDER BY (finished_at IS NULL) DESC,id DESC LIMIT 100",
+        )?;
+        Ok(stmt
+            .query_map([app], |r| {
+                Ok(Run {
+                    id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    name: r.get(2)?,
+                    status: r.get(3)?,
+                    queued_at: r.get(4)?,
+                    started_at: r.get(5)?,
+                    finished_at: r.get(6)?,
+                    scheduled_at: r.get(7)?,
+                    message: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn logs(&self, app: &str, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT logs FROM job_runs WHERE app=? AND id=?", params![app, id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn backup(&self, app: &str, kind: &'static str, outcome: &Outcome) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO backup_activity(app,kind,at,ok,message) VALUES(?,?,?,?,?)",
+            params![app, kind, outcome.at, outcome.ok, outcome.message],
+        )?;
+        tx.execute(
+            "DELETE FROM backup_activity WHERE app=?1 AND id NOT IN
+            (SELECT id FROM backup_activity WHERE app=?1 ORDER BY id DESC LIMIT ?2)",
+            params![app, HISTORY_LIMIT],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn backups(&self, app: &str) -> Result<Vec<Activity>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT kind,at,ok,message FROM backup_activity WHERE app=? ORDER BY id DESC LIMIT 50")?;
+        Ok(stmt
+            .query_map([app], |r| {
+                let kind = if r.get::<_, String>(0)? == "restore" { "restore" } else { "backup" };
+                Ok(Activity {
+                    kind,
+                    at: r.get(1)?,
+                    status: if r.get(2)? { "succeeded" } else { "failed" }.into(),
+                    label: if kind == "restore" { "Restore" } else { "Backup" }.into(),
+                    detail: r.get(3)?,
+                    target: "backups",
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn trim_runs(conn: &Connection, app: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM job_runs WHERE app=?1 AND finished_at IS NOT NULL AND id NOT IN
+         (SELECT id FROM job_runs WHERE app=?1 AND finished_at IS NOT NULL ORDER BY id DESC LIMIT ?2)",
+        params![app, HISTORY_LIMIT],
+    )?;
+    conn.execute(
+        "DELETE FROM jobs WHERE app=? AND deleted_at IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM job_runs WHERE job_id=jobs.id)",
+        [app],
+    )?;
+    Ok(())
+}
+
+fn insert_run(conn: &Connection, id: i64, due: Option<i64>) -> Result<Option<i64>> {
+    let mut salt = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+        .map_err(|_| anyhow::anyhow!("could not generate a job run ID"))?;
+    let container = format!("automata-job-{}", hex::encode(salt));
+    let wrote = conn.execute(
+        "INSERT INTO job_runs(job_id,app,name,spec,container,status,queued_at,scheduled_at)
+         SELECT id,app,name,spec,?2,'queued',?3,?4 FROM jobs WHERE id=?1 AND deleted_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM job_runs WHERE job_id=?1 AND status IN ('queued','running','cancelling'))",
+        params![id, container, now_ms(), due],
+    )?;
+    Ok((wrote == 1).then(|| conn.last_insert_rowid()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definitions_cancel_without_losing_prior_runs() {
+        let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
+        let mut spec = JobSpec {
+            name: "Refresh".into(),
+            service: "app".into(),
+            schedule: "0 * * * *".into(),
+            command: vec!["true".into()],
+            timeout_seconds: 10,
+            paused: false,
+        };
+        let next = spec.validate().unwrap();
+        let Edit::Done(id) = db.save_job("demo", None, spec, next).unwrap() else { panic!("create") };
+        assert!(matches!(db.enqueue("other", id).unwrap(), Edit::Missing));
+        let Edit::Done(first) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
+        assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Conflict(_)));
+        assert!(db.claim(first).unwrap().is_some());
+        assert!(matches!(db.delete_job("demo", id).unwrap(), Edit::Conflict(_)));
+        db.finish("demo", first, "succeeded", None, "output").unwrap();
+        let Edit::Done(second) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
+        assert!(matches!(db.delete_job("demo", id).unwrap(), Edit::Done(())));
+        assert!(db.claim(second).unwrap().is_none());
+        assert!(db.jobs("demo").unwrap().is_empty());
+        assert_eq!(db.runs("demo").unwrap().len(), 2);
+        assert_eq!(db.logs("demo", first).unwrap().as_deref(), Some("output"));
+    }
+
+    #[test]
+    fn pausing_cancels_a_queued_occurrence_but_allows_manual_runs() {
+        let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
+        let mut spec = JobSpec {
+            name: "Refresh".into(),
+            service: "app".into(),
+            schedule: "* * * * *".into(),
+            command: vec!["true".into()],
+            timeout_seconds: 10,
+            paused: false,
+        };
+        let Edit::Done(id) = db.save_job("demo", None, spec.clone(), Some(now_ms() - 1)).unwrap() else {
+            panic!("create")
+        };
+        assert!(db.schedule(|app| app == "demo").unwrap());
+        let scheduled = db.runs("demo").unwrap().pop().unwrap();
+        assert!(scheduled.scheduled_at.is_some());
+        spec.paused = true;
+        db.save_job("demo", Some(id), spec, None).unwrap();
+        assert_eq!(db.runs("demo").unwrap()[0].status, "cancelled");
+        assert!(db.claim(scheduled.id).unwrap().is_none());
+        assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Done(_)));
+    }
+}

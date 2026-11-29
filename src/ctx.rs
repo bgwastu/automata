@@ -141,6 +141,9 @@ pub struct Ctx {
     pub changed: watch::Sender<u64>,
     pub wake: Notify,
     pub scheduler: Scheduler,
+    pub operations: crate::operations::Operations,
+    app_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub job_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn now_ms() -> i64 {
@@ -157,6 +160,7 @@ impl Ctx {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(_) => State::default(),
         };
+        let operations = crate::operations::Operations::open(&env.data.join("operations.sqlite"))?;
         Ok(Arc::new(Ctx {
             http: reqwest::Client::builder()
                 .user_agent(concat!("automata/", env!("CARGO_PKG_VERSION")))
@@ -181,6 +185,9 @@ impl Ctx {
             changed: watch::channel(0).0,
             wake: Notify::new(),
             scheduler: Scheduler::default(),
+            operations,
+            app_locks: Mutex::default(),
+            job_slots: Arc::new(tokio::sync::Semaphore::new(crate::jobs::MAX_CONCURRENT)),
         }))
     }
 
@@ -244,7 +251,7 @@ impl Ctx {
     /// Run tasks one at a time, so builds and backups never compete on a small host.
     pub async fn queue<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> T {
         self.reserve(name, label, false);
-        self.run_reserved(name, label, task).await
+        self.run_reserved(name, label, true, task).await
     }
 
     /// Reserve an app before returning an accepted response to a dashboard action.
@@ -258,12 +265,33 @@ impl Ctx {
         }
         let task = task(self.clone(), name.clone());
         let ctx = self.clone();
-        tokio::spawn(async move { ctx.run_reserved(&name, label, task).await });
+        tokio::spawn(async move { ctx.run_reserved(&name, label, true, task).await });
         true
     }
 
-    async fn run_reserved<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> T {
-        let _turn = self.queue.lock().await;
+    pub async fn try_queue<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> Option<T> {
+        if !self.reserve(name, label, true) {
+            return None;
+        }
+        Some(self.run_reserved(name, label, true, task).await)
+    }
+
+    pub fn dispatch_job(self: &Arc<Self>, run: crate::operations::Pending) {
+        let Ok(slot) = self.job_slots.clone().try_acquire_owned() else { return };
+        if !self.reserve(&run.app, "job", true) {
+            return;
+        }
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            ctx.run_reserved(&run.app.clone(), "job", false, crate::jobs::execute(&ctx, run)).await;
+        });
+    }
+
+    async fn run_reserved<T>(&self, name: &str, label: &str, heavy: bool, task: impl Future<Output = T>) -> T {
+        let app = self.app_locks.lock().unwrap().entry(name.into()).or_default().clone();
+        let _app = app.lock().await;
+        let _turn = if heavy { Some(self.queue.lock().await) } else { None };
         self.busy.lock().unwrap().get_mut(name).unwrap().label = label.into();
         self.changed();
         let out = task.await;
@@ -277,6 +305,9 @@ impl Ctx {
         }
         drop(busy);
         self.changed();
+        if !heavy {
+            self.reconcile();
+        }
         out
     }
 

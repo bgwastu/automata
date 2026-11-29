@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -60,7 +61,7 @@ pub struct Dashboard {
 }
 
 /// What a dashboard request must carry. There is no implicit open mode: a missing lock fails closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Auth {
     /// A token from the Cloudflare Access application that covers the dashboard domain.
@@ -72,12 +73,9 @@ pub enum Auth {
 }
 
 /// `encrypted_env` in the root automata.yml.
-#[derive(Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Secrets {
-    #[serde(rename = "CLOUDFLARE_API_TOKEN")]
     pub cloudflare_token: Option<String>,
-    #[serde(rename = "DASHBOARD_PASSWORD")]
     pub password: Option<String>,
 }
 
@@ -107,7 +105,7 @@ pub struct BackupRepo {
     pub keep: Keep,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Keep {
     pub daily: u32,
@@ -177,7 +175,7 @@ pub struct AppBackup {
 }
 
 /// How to get a consistent copy of the volumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BackupMode {
     /// Freeze the app's containers while the volumes are copied. Safe for SQLite and most
@@ -189,7 +187,7 @@ pub enum BackupMode {
     Live,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawRoot {
     dashboard: Option<RawDashboard>,
@@ -199,25 +197,60 @@ struct RawRoot {
     cleanup: Option<RawSchedule>,
     self_update: Option<bool>,
     cloudflare_account: Option<String>,
+    secrets: Option<RawSecretRecipients>,
     #[serde(default)]
-    encrypted_env: BTreeMap<String, String>,
+    encrypted_env: RawRootEncryptedEnv,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(JsonSchema, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawRootEncryptedEnv {
+    #[serde(rename = "CLOUDFLARE_API_TOKEN")]
+    cloudflare_token: Option<String>,
+    #[serde(rename = "DASHBOARD_PASSWORD")]
+    password: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecretRecipients {
+    recipients: Vec<String>,
+}
+
+pub fn recipients(dir: &Path) -> Result<Vec<age::x25519::Recipient>> {
+    let root: RawRoot = yaml(&dir.join("automata.yml"))?.unwrap_or_default();
+    secret_recipients(root.secrets)
+}
+
+fn secret_recipients(raw: Option<RawSecretRecipients>) -> Result<Vec<age::x25519::Recipient>> {
+    let Some(raw) = raw else { return Ok(Vec::new()) };
+    crate::secret::recipients(&raw.recipients)
+}
+
+pub fn schema(kind: &str) -> Result<schemars::Schema> {
+    let settings = schemars::generate::SchemaSettings::draft2020_12().for_deserialize();
+    Ok(match kind {
+        "root" => settings.into_generator().into_root_schema_for::<RawRoot>(),
+        "app" => settings.into_generator().into_root_schema_for::<RawApp>(),
+        _ => bail!("schema kind must be root or app"),
+    })
+}
+
+#[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawDashboard {
     domain: Option<String>,
     auth: Option<Auth>,
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(untagged)]
 enum RawSchedule {
     On(bool),
     Cron(String),
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRepo {
     bucket: String,
@@ -227,7 +260,7 @@ struct RawRepo {
     keep: Keep,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RawApp {
     source: Option<RawSource>,
@@ -238,21 +271,29 @@ struct RawApp {
     service: Option<String>,
     port: Option<u16>,
     #[serde(default)]
-    env: BTreeMap<String, serde_yaml_ng::Value>,
+    env: BTreeMap<String, RawEnv>,
     #[serde(default)]
     encrypted_env: BTreeMap<String, String>,
     backup: Option<RawAppBackup>,
 }
 
+#[derive(JsonSchema, Deserialize)]
+#[serde(untagged)]
+enum RawEnv {
+    String(String),
+    Bool(bool),
+    Number(#[schemars(with = "f64")] serde_yaml_ng::Number),
+}
+
 /// `app.example.com`, or the long form with a port or service.
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(untagged)]
 enum RawDomain {
     Short(String),
     Full(RawDomainFull),
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDomainFull {
     host: String,
@@ -260,7 +301,7 @@ struct RawDomainFull {
     service: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSource {
     github: String,
@@ -269,14 +310,14 @@ struct RawSource {
     path: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(untagged)]
 enum RawAppBackup {
     On(bool),
     Options(RawBackupOptions),
 }
 
-#[derive(Deserialize)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBackupOptions {
     schedule: Option<String>,
@@ -300,8 +341,14 @@ pub fn load(root: &Path) -> Result<Config> {
     if let Some(c) = &cleanup {
         sched::parse(c).context("cleanup")?;
     }
-    let secrets: Secrets = serde_json::from_value(serde_json::to_value(decrypt_all(&raw.encrypted_env)?)?)
-        .context("encrypted_env takes CLOUDFLARE_API_TOKEN and DASHBOARD_PASSWORD")?;
+    secret_recipients(raw.secrets)?;
+    let decrypt = |key, value: Option<String>| {
+        value.map(|v| crate::secret::decrypt(&v).with_context(|| format!("encrypted_env.{key}"))).transpose()
+    };
+    let secrets = Secrets {
+        cloudflare_token: decrypt("CLOUDFLARE_API_TOKEN", raw.encrypted_env.cloudflare_token)?,
+        password: decrypt("DASHBOARD_PASSWORD", raw.encrypted_env.password)?,
+    };
     let backup = raw
         .backup
         .map(|b| -> Result<_> {
@@ -482,10 +529,9 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
     let mut env = decrypt_all(&raw.encrypted_env)?;
     for (k, v) in raw.env {
         let v = match v {
-            serde_yaml_ng::Value::String(s) => s,
-            serde_yaml_ng::Value::Bool(b) => b.to_string(),
-            serde_yaml_ng::Value::Number(n) => n.to_string(),
-            _ => bail!("env.{k} must be a string, number or boolean"),
+            RawEnv::String(s) => s,
+            RawEnv::Bool(b) => b.to_string(),
+            RawEnv::Number(n) => n.to_string(),
         };
         if env.insert(k.clone(), v).is_some() {
             bail!("{k} is in both env and encrypted_env");

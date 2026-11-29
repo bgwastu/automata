@@ -256,7 +256,7 @@ async fn service_images(name: &str) -> Result<BTreeMap<String, String>> {
     Ok(images)
 }
 
-fn image_key(image: &str) -> Result<&str> {
+pub fn image_key(image: &str) -> Result<&str> {
     image
         .strip_prefix("sha256:")
         .filter(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))

@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RawRoot",
+  "type": "object",
+  "properties": {
+    "backup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawRepo"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cleanup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSchedule"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cloudflare_account": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dashboard": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawDashboard"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "encrypted_env": {
+      "$ref": "#/$defs/RawRootEncryptedEnv"
+    },
+    "image_check": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "secrets": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSecretRecipients"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "self_update": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "tunnel": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Auth": {
+      "description": "What a dashboard request must carry. There is no implicit open mode: a missing lock fails closed.",
+      "oneOf": [
+        {
+          "description": "A token from the Cloudflare Access application that covers the dashboard domain.",
+          "type": "string",
+          "const": "access"
+        },
+        {
+          "description": "A session from DASHBOARD_PASSWORD.",
+          "type": "string",
+          "const": "password"
+        },
+        {
+          "description": "Anyone who can reach the dashboard.",
+          "type": "string",
+          "const": "open"
+        }
+      ]
+    },
+    "Keep": {
+      "type": "object",
+      "properties": {
+        "daily": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 7,
+          "minimum": 0
+        },
+        "monthly": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 6,
+          "minimum": 0
+        },
+        "weekly": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 4,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawDashboard": {
+      "type": "object",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Auth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "domain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawRepo": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "keep": {
+          "$ref": "#/$defs/Keep"
+        },
+        "prefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket"
+      ]
+    },
+    "RawRootEncryptedEnv": {
+      "type": "object",
+      "properties": {
+        "CLOUDFLARE_API_TOKEN": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "DASHBOARD_PASSWORD": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawSchedule": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "RawSecretRecipients": {
+      "type": "object",
+      "properties": {
+        "recipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "recipients"
+      ]
+    }
+  }
+}

@@ -117,6 +117,7 @@ pub async fn run(ctx: &Ctx) {
     let on = ctx.config().is_none_or(|c| c.self_update);
     let Some(update) = update.filter(|_| on) else { return };
 
+    let Ok(_slots) = ctx.job_slots.try_acquire_many(crate::jobs::MAX_CONCURRENT as u32) else { return };
     ctx.queue("automata", "self-update", async {
         tracing::info!("updating to {}", update.version);
         match install(&ctx.http, &update).await {

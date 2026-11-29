@@ -168,8 +168,15 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
             Outcome { at: now_ms(), ok: false, message: Some(format!("{e:#}")) }
         }
     };
+    record_activity(ctx, name, "backup", &outcome);
     ctx.app(name, |s| s.backup = Some(outcome));
     ctx.save().await;
+}
+
+pub fn record_activity(ctx: &Ctx, name: &str, kind: &'static str, outcome: &Outcome) {
+    if let Err(error) = ctx.operations.backup(name, kind, outcome) {
+        tracing::error!("recording {kind} for {name}: {error:#}");
+    }
 }
 
 fn key(repo: &BackupRepo, tier: &str, name: &str, at: chrono::DateTime<Utc>) -> String {

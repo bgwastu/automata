@@ -130,7 +130,8 @@ async fn once(ctx: &Ctx) -> bool {
         });
         if rev.as_ref() == Some(&target.rev) {
             if needs_history && ctx.busy(&app.name).is_none() {
-                ctx.queue(&app.name, "recording deployment", history::seed(ctx, &app.name, Some(&app.domains))).await;
+                ctx.try_queue(&app.name, "recording deployment", history::seed(ctx, &app.name, Some(&app.domains)))
+                    .await;
             }
             continue;
         }
@@ -138,7 +139,7 @@ async fn once(ctx: &Ctx) -> bool {
             applied = false;
             continue;
         }
-        ctx.queue(&app.name, "deploy", deploy::deploy(ctx, app, &target)).await;
+        ctx.try_queue(&app.name, "deploy", deploy::deploy(ctx, app, &target)).await;
         applied &= ctx.app(&app.name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev));
     }
 
@@ -151,9 +152,13 @@ async fn once(ctx: &Ctx) -> bool {
             .collect()
     });
     for name in gone {
-        if let Err(e) = ctx.queue(&name, "remove", deploy::remove(ctx, &name)).await {
-            applied = false;
-            tracing::error!("removing {name}: {e:#}");
+        match ctx.try_queue(&name, "remove", deploy::remove(ctx, &name)).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                applied = false;
+                tracing::error!("removing {name}: {e:#}");
+            }
+            None => applied = false,
         }
     }
     applied

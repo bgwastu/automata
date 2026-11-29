@@ -7,6 +7,9 @@ mod docker;
 mod git;
 mod history;
 mod images;
+mod jobs;
+mod jobs_api;
+mod operations;
 mod reconcile;
 mod sched;
 mod secret;
@@ -30,14 +33,44 @@ async fn main() -> Result<()> {
         }
         Some("update") => update().await,
         Some("check") => check(std::env::args().nth(2).as_deref().unwrap_or(".")),
+        Some("schema") => {
+            let kind = std::env::args().nth(2).context("usage: automata schema root|app")?;
+            println!("{}", serde_json::to_string_pretty(&config::schema(&kind)?)?);
+            Ok(())
+        }
+        Some("age-keygen") => {
+            let path = std::env::args_os().nth(2);
+            println!("{}", secret::generate(path.as_deref().map(std::path::Path::new))?);
+            Ok(())
+        }
         Some("encrypt") => {
+            let args: Vec<_> = std::env::args().skip(2).collect();
+            let keys = match args.as_slice() {
+                [] => Vec::new(),
+                [flag, dir] if flag == "--config" => {
+                    let keys = config::recipients(std::path::Path::new(dir))?;
+                    if keys.is_empty() {
+                        bail!("root automata.yml has no secrets.recipients");
+                    }
+                    keys
+                }
+                words
+                    if words.chunks_exact(2).remainder().is_empty()
+                        && words.chunks_exact(2).all(|p| p[0] == "--recipient") =>
+                {
+                    secret::recipients(&words.chunks_exact(2).map(|p| p[1].clone()).collect::<Vec<_>>())?
+                }
+                _ => bail!("usage: automata encrypt [--config infra-dir | --recipient age1…] < value"),
+            };
             let mut value = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
-            println!("{}", secret::encrypt(value.strip_suffix('\n').unwrap_or(&value))?);
+            println!("{}", secret::encrypt(value.strip_suffix('\n').unwrap_or(&value), &keys)?);
             Ok(())
         }
         Some(other) => {
-            bail!("unknown command {other}\nusage: automata [update | check [infra-dir] | encrypt < value | --version]")
+            bail!(
+                "unknown command {other}\nusage: automata [update | check [infra-dir] | schema root|app | age-keygen [path] | encrypt < value | --version]"
+            )
         }
     }
 }
@@ -80,7 +113,9 @@ async fn serve() -> Result<()> {
 
     // A backup that was cut off mid-copy may have left containers paused.
     docker::unpause_all().await;
+    jobs::recover(&ctx).await?;
     history::recover(&ctx).await;
+    tokio::spawn(jobs::run(ctx.clone()));
     tokio::spawn(sched::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
     let check = ctx.clone();
@@ -95,10 +130,12 @@ async fn serve() -> Result<()> {
 
 /// Read an infra checkout the way the service would and report what it found.
 fn check(dir: &str) -> Result<()> {
-    let readable = secret::readable_or_skip();
+    secret::enable_check();
     let config = config::load(std::path::Path::new(dir))?;
-    if !readable {
-        println!("note: {} is not set, so encrypted values were not decrypted", secret::VAR);
+    if secret::skipped_in_check() {
+        println!(
+            "note: some encrypted values could only be checked for age file structure; decryption credentials are unavailable"
+        );
     }
     println!(
         "dashboard: {} (auth: {:?})",

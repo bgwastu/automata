@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RawApp",
+  "type": "object",
+  "properties": {
+    "backup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawAppBackup"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RawDomain"
+      }
+    },
+    "encrypted_env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/RawEnv"
+      }
+    },
+    "image": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "port": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0
+    },
+    "service": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSource"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "volumes": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "BackupMode": {
+      "description": "How to get a consistent copy of the volumes.",
+      "oneOf": [
+        {
+          "description": "Freeze the app's containers while the volumes are copied. Safe for SQLite and most\ndatabases; requests wait for a few seconds instead of failing.",
+          "type": "string",
+          "const": "pause"
+        },
+        {
+          "description": "Run `before` in `service` (like a database dump into the volume), then copy while running.",
+          "type": "string",
+          "const": "hook"
+        },
+        {
+          "description": "Copy while the app runs. Only for files that are never written mid-change.",
+          "type": "string",
+          "const": "live"
+        }
+      ]
+    },
+    "RawAppBackup": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawBackupOptions"
+        }
+      ]
+    },
+    "RawBackupOptions": {
+      "type": "object",
+      "properties": {
+        "before": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackupMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RawDomain": {
+      "description": "`app.example.com`, or the long form with a port or service.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawDomainFull"
+        }
+      ]
+    },
+    "RawDomainFull": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host"
+      ]
+    },
+    "RawEnv": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        }
+      ]
+    },
+    "RawSource": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "github": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "github"
+      ]
+    }
+  }
+}

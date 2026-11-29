@@ -42,6 +42,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -55,6 +56,6 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > key.pem
           for f in automata-*-linux; do openssl pkeyutl -sign -inkey key.pem -rawin -in "$f" -out "$f.sig"; done
           rm key.pem
-      - run: gh release create "$GITHUB_REF_NAME" automata-* --repo "$GITHUB_REPOSITORY" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" automata-* schemas/*.json --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

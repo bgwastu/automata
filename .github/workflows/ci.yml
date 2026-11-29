@@ -16,3 +16,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Verify published YAML schemas
+        run: |
+          set -o pipefail
+          for kind in root app; do
+            cargo run --locked --quiet -- schema "$kind" | diff -u "schemas/$kind.json" -
+          done

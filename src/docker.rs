@@ -100,16 +100,20 @@ struct PsLine {
 /// Every container Automata started, running or not.
 pub async fn containers() -> Result<Vec<Container>> {
     let out = output(docker(["ps", "-a", "--filter", "label=automata.app", "--format", "{{json .}}"])).await?;
-    out.lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let c: PsLine = serde_json::from_str(l)?;
+    let lines: Vec<PsLine> =
+        out.lines().filter(|l| !l.is_empty()).map(serde_json::from_str).collect::<Result<_, _>>()?;
+    Ok(lines
+        .into_iter()
+        .filter_map(|c| {
             let labels: HashMap<&str, &str> = c.labels.split(',').filter_map(|kv| kv.split_once('=')).collect();
+            if labels.contains_key(crate::jobs::RUN_LABEL) {
+                return None;
+            }
             let health = ["unhealthy", "healthy", "health: starting"]
                 .into_iter()
                 .find(|h| c.status.contains(&format!("({h})")))
                 .map(|h| h.trim_start_matches("health: ").to_string());
-            Ok(Container {
+            Some(Container {
                 app: labels.get("automata.app").unwrap_or(&"").to_string(),
                 service: labels.get("com.docker.compose.service").map_or(c.names.clone(), |s| s.to_string()),
                 name: c.names,
@@ -120,7 +124,7 @@ pub async fn containers() -> Result<Vec<Container>> {
                 image: c.image,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Resolve a dashboard container ID to an immutable full ID, after checking its app label.

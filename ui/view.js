@@ -1,5 +1,5 @@
 export const $ = (id) => document.getElementById(id);
-const escape = (value) => String(value ?? "").replace(/[&<>"]/g, (char) => (
+export const escape = (value) => String(value ?? "").replace(/[&<>"]/g, (char) => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[char]
 ));
 
@@ -42,10 +42,11 @@ export const statusHtml = ({ tone, label }) =>
   `<span class="status ${tone}">${icon({ good: "check", bad: "warning", busy: "clock", muted: "minus" }[tone])}${escape(label)}</span>`;
 
 const markup = new WeakMap();
-function updateHtml(node, html) {
+export function updateHtml(node, html) {
   if (markup.get(node) === html) return;
   const active = document.activeElement;
-  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback;
+  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback ||
+    item.dataset.cancel || (item.dataset.job && item.dataset.job + item.dataset.action);
   const key = active && node.contains(active) && focusKey(active);
   node.innerHTML = html;
   markup.set(node, html);
@@ -175,9 +176,20 @@ export function renderOverview(app, view) {
     app.deployed_at && `<span class="release-time">${calendarTime(app.deployed_at, new Date())}</span>`,
   ].filter(Boolean);
   const source = app.image ? `<code>${escape(app.image)}</code>` : app.source ? github(sourceRepo) : "Infra repository";
+  const accessLabels = {
+    protected: "Access protected", public_bypass: "Access bypass", path_scoped: "Path-scoped Access",
+    no_application: "No Access application", unknown: "Access unknown",
+  };
+  const routes = app.urls.map((host) => {
+    const access = app.route_access?.[host];
+    const label = accessLabels[access?.status] || accessLabels.unknown;
+    const paths = access?.public_paths.map((path) => `<code>${escape(path)}</code>`).join(", ");
+    return `<div class="route-access">${routesList([host])}<small class="muted">${label}</small>
+      ${paths ? `<small class="muted">Public paths ${paths}</small>` : ""}</div>`;
+  }).join("");
   const imageCheck = app.images && `<dt>Image check</dt><dd class="${app.images.ok ? "" : "bad"}">${escape(app.images.message || (app.images.ok ? "Completed" : "Failed"))}</dd>`;
   updateHtml($("overview"), `<section aria-labelledby="deployment-title"><h2 id="deployment-title">Deployment</h2><dl class="facts">
-    <dt>Routes</dt><dd>${app.urls.length ? routesList(app.urls) : '<span class="muted">No routes configured</span>'}</dd>
+    <dt>Routes</dt><dd>${routes || '<span class="muted">No routes configured</span>'}</dd>
     <dt>${app.image ? "Configured image" : "Source"}</dt><dd>${source}</dd>
     <dt>Release</dt><dd class="release">${release.join("") || '<span class="muted">Not deployed</span>'}</dd>
     ${imageCheck || ""}
@@ -200,7 +212,7 @@ function relativeDay(date, now) {
     (date.getFullYear() === now.getFullYear() ? dayFormat : dateFormat).format(date);
 }
 
-function calendarTime(at, now) {
+export function calendarTime(at, now) {
   const date = new Date(at);
   const day = now ? relativeDay(date, now) : dateFormat.format(date);
   return `<time datetime="${date.toISOString()}" title="${escape(exactFormat.format(date))}">${escape(day)} <span class="clock">at ${escape(clockFormat.format(date))}</span></time>`;

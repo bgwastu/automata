@@ -89,6 +89,8 @@
           <a data-view="logs"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Logs</a>
           <a data-view="task"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Last task</a>
           <a data-view="deployments"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Deployments</a>
+          <a data-view="jobs">Jobs</a>
+          <a data-view="activity">Activity</a>
           <a data-view="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups</a>
         </nav>
         <div id="overview" class="overview" hidden></div>
@@ -121,6 +123,33 @@
           </div>
           <div id="deployment-list"></div>
         </section>
+        <section id="jobs" class="snapshots" aria-label="Jobs" hidden>
+          <div class="jobs-toolbar"><button id="job-new" type="button">New job</button><span id="job-timezone" class="muted"></span></div>
+          <p id="job-feedback" role="status" hidden></p>
+          <div id="job-list"></div>
+          <h2 class="operations-heading">Run history</h2>
+          <div id="job-runs"></div>
+        </section>
+        <section id="activity" class="snapshots" aria-label="Activity" hidden>
+          <div id="activity-list"></div>
+        </section>
+        <dialog id="job-editor" aria-labelledby="job-editor-title">
+          <form id="job-form">
+            <h2 id="job-editor-title">New job</h2>
+            <label>Name <input name="name" required maxlength="80"></label>
+            <label>Compose service <select name="service" required></select></label>
+            <label>Cron schedule <input name="schedule" required placeholder="0 * * * *"></label>
+            <label>Command arguments (JSON array)
+              <textarea name="command" required rows="3" placeholder='["bun", "scripts/refresh.ts"]'></textarea>
+            </label>
+            <label>Timeout in seconds <input name="timeout" type="number" min="1" max="3600" value="300" required></label>
+            <p id="job-form-error" class="bad" role="alert" hidden></p>
+            <div class="job-actions">
+              <button id="job-editor-close" type="button">Close</button>
+              <button type="submit">Save job</button>
+            </div>
+          </form>
+        </dialog>
       </section>
       <p id="unavailable" class="unavailable" tabindex="-1" hidden></p>
     </main>

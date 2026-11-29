@@ -10,14 +10,14 @@
 //! Nothing is configured by hand: the team domain and the application's audience tag come from
 //! the Cloudflare API with the same token Automata uses for the tunnel.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use axum::http::HeaderMap;
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -58,6 +58,7 @@ pub struct Access {
     /// What the mode was worked out from, and when.
     checked: Mutex<Option<(String, Instant)>>,
     keys: tokio::sync::Mutex<Keys>,
+    applications: Mutex<Option<Vec<Application>>>,
 }
 
 #[derive(Default)]
@@ -73,32 +74,52 @@ impl Access {
     }
 }
 
-/// Look for the Access application, at most every ten minutes unless the domain or token changed.
+/// Refresh the Access inventory once per account lookup, for the dashboard and app routes.
 pub async fn refresh(ctx: &Ctx, config: &Config) {
-    let (Some(domain), Some(token)) = (&config.dashboard.domain, &config.secrets.cloudflare_token) else {
+    let Some(token) = config.secrets.cloudflare_token.as_ref() else {
         *ctx.access.mode.lock().unwrap() = Mode::Off;
+        *ctx.access.applications.lock().unwrap() = None;
         return;
     };
-    let key = format!("{domain}\0{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes())));
-    let fresh = ctx.access.checked.lock().unwrap().as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < RECHECK);
-    let failed = matches!(ctx.access.mode(), Mode::Failed(_) | Mode::Unknown);
-    if fresh && !failed {
+    let domain = config.dashboard.domain.as_deref();
+    let key = format!(
+        "{domain:?}\0{:?}\0{}",
+        config.cloudflare_account,
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()))
+    );
+    let recent = ctx.access.checked.lock().unwrap().as_ref().is_some_and(|(k, at)| {
+        let interval = if matches!(ctx.access.mode(), Mode::Failed(_)) { Duration::from_secs(60) } else { RECHECK };
+        *k == key && at.elapsed() < interval
+    });
+    if recent {
         return;
     }
-    let mode = match discover(ctx, config, domain).await {
-        Ok(Some((team, aud))) => Mode::On { team, aud },
-        Ok(None) => Mode::Off,
-        Err(e) => Mode::Failed(format!("{e:#}")),
+    let (mode, apps) = match inventory(ctx, config).await {
+        Ok((account, apps)) => {
+            let aud: Vec<_> = apps
+                .iter()
+                .filter(|app| domain.is_some_and(|domain| app.locations().any(|d| covers(d, domain))))
+                .filter_map(|a| a.aud.clone())
+                .collect();
+            let mode = if aud.is_empty() {
+                Mode::Off
+            } else {
+                match team(ctx, config, &account).await {
+                    Ok(team) => Mode::On { team, aud },
+                    Err(e) => Mode::Failed(format!("{e:#}")),
+                }
+            };
+            (mode, Some(apps))
+        }
+        Err(e) => (Mode::Failed(format!("{e:#}")), None),
     };
     if let Mode::Failed(e) = &mode {
         tracing::warn!("cloudflare access: {e}");
     }
-    let changed = *ctx.access.mode.lock().unwrap() != mode;
     *ctx.access.mode.lock().unwrap() = mode;
+    *ctx.access.applications.lock().unwrap() = apps;
     *ctx.access.checked.lock().unwrap() = Some((key, Instant::now()));
-    if changed {
-        ctx.changed();
-    }
+    ctx.changed();
 }
 
 #[derive(Deserialize)]
@@ -107,41 +128,183 @@ struct Org {
 }
 
 #[derive(Deserialize)]
-struct App {
+struct Application {
     aud: Option<String>,
     domain: Option<String>,
     #[serde(default)]
     self_hosted_domains: Vec<String>,
+    destinations: Option<Vec<Destination>>,
+    #[serde(default)]
+    policies: Vec<Policy>,
 }
 
-async fn discover(ctx: &Ctx, config: &Config, domain: &str) -> Result<Option<(String, Vec<String>)>> {
+#[derive(Deserialize)]
+struct Destination {
+    uri: Option<String>,
+    #[serde(default)]
+    overrides: Vec<PathOverride>,
+}
+
+#[derive(Deserialize)]
+struct PathOverride {
+    behavior: String,
+    path_pattern: String,
+}
+
+#[derive(Deserialize)]
+struct Policy {
+    decision: Option<String>,
+    #[serde(default)]
+    include: Vec<Value>,
+    #[serde(default)]
+    exclude: Vec<Value>,
+    #[serde(default)]
+    require: Vec<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Protection {
+    Protected,
+    PublicBypass,
+    PathScoped,
+    NoApplication,
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteStatus {
+    status: Protection,
+    public_paths: Vec<String>,
+}
+
+impl Application {
+    fn locations(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        match &self.destinations {
+            Some(destinations) => Box::new(destinations.iter().filter_map(|d| d.uri.as_deref())),
+            None => Box::new(self.domain.iter().chain(&self.self_hosted_domains).map(String::as_str)),
+        }
+    }
+
+    fn protection(&self) -> Protection {
+        if self.policies.iter().any(|p| {
+            p.decision.as_deref() == Some("bypass")
+                && p.include.iter().any(|r| r.get("everyone").is_some())
+                && p.exclude.is_empty()
+                && p.require.is_empty()
+        }) {
+            return Protection::PublicBypass;
+        }
+        if self.policies.is_empty()
+            || self
+                .policies
+                .iter()
+                .any(|p| !matches!(p.decision.as_deref(), Some("allow" | "deny" | "non_identity" | "service_auth")))
+        {
+            return Protection::Unknown;
+        }
+        Protection::Protected
+    }
+}
+
+impl Access {
+    pub fn route(&self, host: &str) -> RouteStatus {
+        observe(self.applications.lock().unwrap().as_deref(), host)
+    }
+}
+
+fn host_specificity(matcher: &str, host: &str) -> Option<bool> {
+    if matcher.eq_ignore_ascii_case(host) {
+        return Some(true);
+    }
+    let suffix = matcher.strip_prefix("*.")?;
+    let label = host.strip_suffix(suffix)?.strip_suffix('.')?;
+    (!label.is_empty() && !label.contains('.') && !label.contains('*')).then_some(false)
+}
+
+fn observe(apps: Option<&[Application]>, host: &str) -> RouteStatus {
+    let Some(apps) = apps else { return RouteStatus { status: Protection::Unknown, public_paths: Vec::new() } };
+    let mut matches = BTreeMap::new();
+    for app in apps {
+        for location in app.locations() {
+            let uri = location.trim_start_matches("https://").trim_start_matches("http://");
+            let (pattern, path) = uri.split_once('/').unwrap_or((uri, ""));
+            let Some(exact) = host_specificity(pattern, host) else { continue };
+            let path = match path {
+                "" | "*" => "/".to_string(),
+                path => format!("/{path}"),
+            };
+            add_match(&mut matches, path.clone(), exact, app.protection());
+            if let Some(dest) = app.destinations.iter().flatten().find(|d| d.uri.as_deref() == Some(location)) {
+                for rule in &dest.overrides {
+                    if rule.behavior == "public"
+                        && rule.path_pattern.starts_with('/')
+                        && (path == "/" || rule.path_pattern.starts_with(&format!("{}/", path.trim_end_matches('/'))))
+                    {
+                        add_match(&mut matches, rule.path_pattern.clone(), exact, Protection::PublicBypass);
+                    }
+                }
+            }
+        }
+    }
+    let root = matches.remove("/").map(|(_, status)| status);
+    let status = root.unwrap_or(if matches.is_empty() { Protection::NoApplication } else { Protection::PathScoped });
+    let public_paths = matches
+        .into_iter()
+        .filter_map(|(path, (_, status))| (status == Protection::PublicBypass).then_some(path))
+        .collect();
+    RouteStatus { status, public_paths }
+}
+
+fn add_match(matches: &mut BTreeMap<String, (bool, Protection)>, path: String, exact: bool, protection: Protection) {
+    use std::collections::btree_map::Entry;
+    match matches.entry(path) {
+        Entry::Vacant(e) => {
+            e.insert((exact, protection));
+        }
+        Entry::Occupied(mut e) => {
+            let (old_exact, old) = *e.get();
+            if exact && !old_exact {
+                e.insert((exact, protection));
+            } else if exact == old_exact && protection != old {
+                e.insert((exact, Protection::Unknown));
+            }
+        }
+    }
+}
+
+async fn inventory(ctx: &Ctx, config: &Config) -> Result<(String, Vec<Application>)> {
     let api = Api::new(ctx, config)?;
-    let account = match ctx.state(|s| s.tunnel.clone()).map(|t| t.account).filter(|a| !a.is_empty()) {
+    let account = match ctx.state(|s| s.tunnel.as_ref().map(|t| t.account.clone())).filter(|a| !a.is_empty()) {
         Some(a) => a,
         None => tunnel::account(&api, config).await?,
     };
-    let apps: Vec<App> = api
-        .get(&format!("/accounts/{account}/access/apps?per_page=1000"))
-        .await
-        .context("listing Access applications (the token needs Access: Apps and Policies Read)")?;
-    let aud: Vec<String> = apps
-        .into_iter()
-        .filter(|a| a.domain.iter().chain(&a.self_hosted_domains).any(|d| covers(d, domain)))
-        .filter_map(|a| a.aud)
-        .collect();
-    if aud.is_empty() {
-        return Ok(None);
+    let mut apps = Vec::new();
+    for page in 1..=100 {
+        let batch: Vec<Application> = api
+            .get(&format!("/accounts/{account}/access/apps?per_page=100&page={page}"))
+            .await
+            .context("listing Access applications (the token needs Access: Apps and Policies Read)")?;
+        let last = batch.len() < 100;
+        apps.extend(batch);
+        if last {
+            return Ok((account, apps));
+        }
     }
-    let org: Org = api.get(&format!("/accounts/{account}/access/organizations")).await.context(
+    bail!("the Access application inventory exceeded 100 pages")
+}
+
+async fn team(ctx: &Ctx, config: &Config, account: &str) -> Result<String> {
+    let org: Org = Api::new(ctx, config)?.get(&format!("/accounts/{account}/access/organizations")).await.context(
         "reading the Access team (the token needs Access: Organizations, Identity Providers, and Groups Read)",
     )?;
-    Ok(Some((org.auth_domain, aud)))
+    Ok(org.auth_domain)
 }
 
 /// Whether an Access application domain covers the dashboard at `/`. Path-scoped applications,
 /// like the bypass ones for path apps, do not.
 fn covers(app_domain: &str, domain: &str) -> bool {
-    let d = app_domain.trim_end_matches('/');
+    let d = app_domain.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
     d.eq_ignore_ascii_case(domain) || d.strip_suffix("/*").is_some_and(|d| d.eq_ignore_ascii_case(domain))
 }
 
@@ -250,6 +413,7 @@ async fn fetch_keys(ctx: &Ctx, team: &str) -> Result<Keys> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{Application, Protection, observe};
     use serde_json::json;
 
     #[test]
@@ -259,6 +423,23 @@ mod tests {
         assert!(covers("automata.example.com/*", "automata.example.com"));
         assert!(!covers("automata.example.com/a*", "automata.example.com"));
         assert!(!covers("other.example.com", "automata.example.com"));
+    }
+
+    #[test]
+    fn observing_a_protected_route_keeps_public_exceptions() {
+        let apps: Vec<Application> = serde_json::from_value(json!([
+            {"destinations":[{"uri":"usagi.example.org","overrides":[{"behavior":"public","path_pattern":"/icon.svg"}]}],
+             "domain":"stale.example.org","policies":[{"decision":"allow"}]},
+            {"domain":"usagi.example.org/api","policies":[{"decision":"bypass","include":[{"everyone":{}}]}]},
+            {"domain":"usagi.example.org/providers","policies":[{"decision":"bypass","include":[{"everyone":{}}]}]},
+            {"domain":"*.example.org","policies":[{"decision":"non_identity"}]},
+        ])).unwrap();
+        let result = observe(Some(&apps), "usagi.example.org");
+        assert_eq!(result.status, Protection::Protected);
+        assert_eq!(result.public_paths, ["/api", "/icon.svg", "/providers"]);
+        assert_eq!(observe(Some(&apps), "deep.a.example.org").status, Protection::NoApplication);
+        assert_eq!(observe(None, "usagi.example.org").status, Protection::Unknown);
+        assert_eq!(observe(Some(&apps), "another.example.org").status, Protection::Protected);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, snapshotMessage, status, statusHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
+import { openOperations } from "/api/dashboard/jobs.js";
 
-const views = ["overview", "logs", "task", "deployments", "backups"];
+const views = ["overview", "logs", "task", "deployments", "jobs", "activity", "backups"];
 const tabs = [...document.querySelectorAll("[data-view]")];
 const appApi = (name) => `/api/apps/${encodeURIComponent(name)}`;
 let view, current, activeView, panelKey, cleanupPanel, syncRequest;
@@ -106,6 +107,8 @@ function renderWorkspace(app, container) {
   if (activeView === "logs") renderLogContainers(app, container);
   $("snapshots").hidden = activeView !== "backups";
   $("deployments").hidden = activeView !== "deployments";
+  $("jobs").hidden = activeView !== "jobs";
+  $("activity").hidden = activeView !== "activity";
   $("rollback-hold").hidden = !app.rollback_hold;
   if (activeView === "overview") renderOverview(app, view);
   if (activeView === "backups") {
@@ -116,6 +119,7 @@ function renderWorkspace(app, container) {
 }
 
 function openPanel(app, tab, id, container) {
+  if (tab === "jobs" || tab === "activity") return openOperations(app, tab);
   if (tab === "deployments") {
     const request = new AbortController();
     loadDeployments(app, request.signal);

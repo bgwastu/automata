@@ -1,5 +1,6 @@
 //! The dashboard: one page, a JSON view of everything, live updates over SSE, and a few actions.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/style.css", get(|| async { asset("text/css", include_str!("../ui/style.css")) }))
         .route("/app.js", get(|| async { asset("text/javascript", include_str!("../ui/app.js")) }))
         .route("/api/dashboard/view.js", get(|| async { asset("text/javascript", include_str!("../ui/view.js")) }))
+        .route("/api/dashboard/jobs.js", get(|| async { asset("text/javascript", include_str!("../ui/jobs.js")) }))
         .route("/api/dashboard/logs.js", get(|| async { asset("text/javascript", include_str!("../ui/logs.js")) }))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
@@ -40,6 +42,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}/deployments", get(deployments))
         .route("/api/apps/{name}/deployments/{id}/logs", get(deployment_logs))
         .route("/api/apps/{name}/{action}", post(action))
+        .merge(crate::jobs_api::routes())
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
@@ -125,7 +128,10 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
             }
         },
     };
-    if req.method() == Method::POST && path != "/login" && !req.headers().contains_key("x-automata") {
+    if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+        && path != "/login"
+        && !req.headers().contains_key("x-automata")
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
     req.extensions_mut().insert(User(user));
@@ -208,6 +214,7 @@ struct AppView {
     source: Option<String>,
     /// Where the app is reachable, without the scheme.
     urls: Vec<String>,
+    route_access: BTreeMap<String, access::RouteStatus>,
     rev: Option<String>,
     commit: Option<String>,
     /// Infra repo commit the running release came from.
@@ -260,7 +267,8 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     };
     let mut apps: Vec<AppView> = vec![];
     for app in config.iter().flat_map(|c| &c.apps) {
-        let urls = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
+        let urls: Vec<_> = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
+        let route_access = urls.iter().map(|host| (host.clone(), ctx.access.route(host))).collect();
         let source = app.source.as_ref().map(|s| match &s.commit {
             Some(c) => format!("{}@{}", s.github, &c[..7]),
             None => format!("{}#{}", s.github, s.branch),
@@ -269,6 +277,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             name: app.name.clone(),
             source,
             urls,
+            route_access,
             rev: s.current.as_ref().map(|c| c.rev.clone()),
             commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
@@ -512,7 +521,20 @@ async fn action(
                 backup::backup(&ctx, &repo, &app).await;
                 Ok(())
             }
-            Task::Restore(repo, id) => backup::restore(&ctx, &repo, &name, &id).await,
+            Task::Restore(repo, id) => {
+                let result = backup::restore(&ctx, &repo, &name, &id).await;
+                backup::record_activity(
+                    &ctx,
+                    &name,
+                    "restore",
+                    &Outcome {
+                        at: crate::ctx::now_ms(),
+                        ok: result.is_ok(),
+                        message: result.as_ref().err().map(|e| format!("{e:#}")),
+                    },
+                );
+                result
+            }
             Task::Rollback(id) => history::rollback(&ctx, &name, &id).await,
             Task::Resume => {
                 ctx.app(&name, |s| {
