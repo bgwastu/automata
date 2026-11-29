@@ -72,7 +72,9 @@ function render() {
   if (systemStatus) renderSystemStatus(view);
   else if (!name) renderApps(apps, view);
   const pending = view.infra.requested > view.infra.completed || syncRequest > view.infra.completed;
-  $("sync").disabled = actionPending || pending;
+  $("demo-label").hidden = !view.demo;
+  $("sync").hidden = !!view.demo;
+  $("sync").disabled = view.demo || actionPending || pending;
   $("sync-preview").disabled = actionPending || pending;
   $("sync-label").textContent = pending ? "Syncing…" : (view.infra.access_blocked || view.infra.review_required) ? "Review sync" : "Sync";
   if (syncRequest !== undefined && view.infra.completed >= syncRequest) {
@@ -113,7 +115,8 @@ function renderWorkspace(app, container) {
   $("incident-detail").textContent = app.error || "";
   $("incident-output").hidden = !app.failed;
   $("incident-output").href = appLink(app.name, "activity");
-  $("restart").disabled = actionPending || !!app.busy || !app.rev;
+  $("app-actions").hidden = !!view.demo;
+  $("restart").disabled = view.demo || actionPending || !!app.busy || !app.rev;
   $("backup").hidden = !app.backup;
   $("backup").disabled = $("restart").disabled;
   for (const link of tabs) {
@@ -134,7 +137,7 @@ function renderWorkspace(app, container) {
   $("deployments").hidden = activeView !== "deployments";
   $("jobs").hidden = activeView !== "jobs";
   $("activity").hidden = activeView !== "activity";
-  $("rollback-hold").hidden = !app.rollback_hold;
+  $("rollback-hold").hidden = view.demo || !app.rollback_hold;
   if (activeView === "overview") renderOverview(app, view);
   if (activeView === "backups") {
     renderBackupSummary(app.backup);
@@ -144,7 +147,7 @@ function renderWorkspace(app, container) {
 }
 
 function openPanel(app, tab, id, container) {
-  if (tab === "jobs") return openOperations(app, tab);
+  if (tab === "jobs") return openOperations(app, tab, !view.demo);
   if (tab === "activity") {
     const details = $("task-output");
     details.open = false;
@@ -159,7 +162,7 @@ function openPanel(app, tab, id, container) {
       }
     };
     details.addEventListener("toggle", toggleOutput);
-    const closeActivity = openOperations(app, tab);
+    const closeActivity = openOperations(app, tab, !view.demo);
     return () => {
       details.removeEventListener("toggle", toggleOutput);
       stop?.();
@@ -201,7 +204,7 @@ async function loadDeployments(app, signal) {
     if (!response.ok) throw Error(await response.text() || response.statusText);
     const entries = await response.json();
     if (signal.aborted) return;
-    renderDeployments(entries, appApi(app.name));
+    renderDeployments(entries, appApi(app.name), !!view.demo);
     list.dataset.app = app.name;
     updateDeploymentActions();
   } catch (error) {
@@ -220,7 +223,7 @@ async function loadSnapshots(app, signal) {
     if (!response.ok) throw Error(await response.text() || response.statusText);
     const snapshots = await response.json();
     if (signal.aborted) return;
-    renderSnapshots(snapshots);
+    renderSnapshots(snapshots, !!view.demo);
     snapshotApp = app.name;
     for (const button of $("snapshot-list").querySelectorAll("button")) button.disabled = $("backup").disabled;
   } catch (error) {
@@ -234,6 +237,7 @@ async function loadSnapshots(app, signal) {
 const signIn = () => location.assign("/");
 
 async function post(path) {
+  if (view?.demo) return false;
   const response = await fetch(path, { method: "POST", headers: { "x-automata": "1" } });
   if (response.status === 401) {
     signIn();
@@ -292,13 +296,15 @@ async function previewSync() {
     }));
     renderAccessPreview(syncPlan.access || []);
     const hasChanges = syncPlan.changes.length || syncPlan.access_has_work;
-    note.textContent = syncPlan.access_blocked
+    note.textContent = view.demo
+      ? "This preview uses sample configuration."
+      : syncPlan.access_blocked
       ? "Resolve the Cloudflare Access blocks below before applying."
       : syncPlan.review_required
       ? "Review these changes before applying them."
       : hasChanges ? "Changes found in the latest config." : "No pending changes.";
     note.hidden = false;
-    apply.hidden = syncPlan.access_blocked || !hasChanges;
+    apply.hidden = view.demo || syncPlan.access_blocked || !hasChanges;
     apply.classList.toggle("danger", syncPlan.review_required);
   } catch (error) {
     note.textContent = error.message;
@@ -440,6 +446,10 @@ async function refresh() {
       if (response.status === 401) return signIn();
       if (!response.ok) throw Error(response.statusText);
       view = await response.json();
+      if (view.demo) {
+        events.close();
+        clearInterval(refreshTimer);
+      }
       if (stale) {
         stale = false;
         dismissToast("refresh-error");
@@ -464,5 +474,5 @@ events.addEventListener("change", refresh);
 events.addEventListener("error", refresh);
 updateHtml($("sync-review-loading"), skeleton("Checking for pending changes", 2));
 render();
+const refreshTimer = setInterval(refresh, 30000);
 refresh();
-setInterval(refresh, 30000);

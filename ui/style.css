@@ -108,6 +108,11 @@ code { font: .88em var(--mono); overflow-wrap: anywhere; }
 .masthead { border-bottom: 1px solid var(--line); background: var(--surface); }
 .mast-inner { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 60px; }
 .mast-nav { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 0 12px; }
+.demo-label { margin-right: auto; white-space: nowrap; }
+@media (max-width: 420px) {
+  .mast-inner:has(.demo-label:not([hidden])) { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+  .mast-inner:has(.demo-label:not([hidden])) .mast-nav { margin-left: auto; }
+}
 .brand, .home-link { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; text-decoration: none; }
 .brand { color: var(--ink); font-size: 1.05rem; font-weight: 750; letter-spacing: -.025em; }
 .brand-mark {

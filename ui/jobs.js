@@ -47,7 +47,7 @@ function renderJobs(data, api) {
   $("job-timezone").textContent = data.jobs.length ? data.timezone : "";
 }
 
-export function openOperations(app, view) {
+export function openOperations(app, view, live = true) {
   const controller = new AbortController();
   const { signal } = controller;
   const api = `/api/apps/${encodeURIComponent(app.name)}`;
@@ -86,7 +86,7 @@ export function openOperations(app, view) {
     }
   }
   load();
-  const timer = setInterval(load, jobs ? 2500 : 8000);
+  const timer = live ? setInterval(load, jobs ? 2500 : 8000) : undefined;
   return () => {
     controller.abort();
     clearInterval(timer);

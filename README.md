@@ -10,6 +10,8 @@
 
 Automata watches a GitHub repo and deploys Docker apps to your Linux server. The dashboard puts container logs, deploys, backups, and scheduled jobs in one place.
 
+**[Open the read-only demo](https://automata-demo.wastu.workers.dev)** to explore the dashboard with sample apps and logs.
+
 ![Automata dashboard showing a fictional Studio API deployment, its Cloudflare Access status, and its running containers](ui/dashboard-demo.png)
 
 ## Features

@@ -138,7 +138,7 @@ export function renderSystemStatus(view) {
     ]),
     card("Dashboard", [
       ["Hostname", view.domain ? code(view.domain) : '<span class="muted">Local only</span>'],
-      ["Sign-in", ({ access: "Cloudflare Access", password: "Password", open: "Open" })[auth.mode] || unknown],
+      ["Sign-in", ({ access: "Cloudflare Access", password: "Password", open: "Open", demo: "Public demo" })[auth.mode] || unknown],
       ["Cloudflare Access", statusHtml(access[auth.access] || { tone: "muted", label: "Checking" })],
       ["Cloudflare Tunnel", view.tunnel_error ? statusHtml({ tone: "bad", label: "Sync failed" })
         : (settings?.tunnel_name ? code(settings.tunnel_name) : unset)],
@@ -320,15 +320,15 @@ export function renderBackupSummary({ last, next, schedule }) {
   </div>`);
 }
 
-export function renderSnapshots(list) {
+export function renderSnapshots(list, readOnly = false) {
   const size = (bytes) => bytes == null ? "—" : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
   const rows = list.map((item) => `<tr role="row">
     <td class="snapshot-created" role="cell">${calendarTime(item.time)}</td>
     <td class="snapshot-tier" role="cell">${escape(item.id.split("/")[0])}</td>
     <td class="snapshot-size" role="cell">${size(item.size)}</td>
-    <td class="snapshot-action" role="cell"><button type="button" data-restore="${escape(item.id)}">Restore…</button></td></tr>`);
+    ${readOnly ? "" : `<td class="snapshot-action" role="cell"><button type="button" data-restore="${escape(item.id)}">Restore…</button></td>`}</tr>`);
   updateHtml($("snapshot-list"), rows.length ? `<table class="snapshot-table" role="table" aria-label="Backup snapshots">
-    <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th><th class="snapshot-action" scope="col">Action</th></tr></thead>
+    <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th>${readOnly ? "" : '<th class="snapshot-action" scope="col">Action</th>'}</tr></thead>
     <tbody role="rowgroup">${rows.join("")}</tbody></table>` :
     '<p class="muted">No snapshots yet.</p>');
 }
@@ -339,7 +339,7 @@ export function snapshotMessage(message, tone) {
 
 const deployKind = { imported: "Existing release", deploy: "Deploy", image_update: "Image update", rollback: "Rollback" };
 
-export function renderDeployments(entries, api) {
+export function renderDeployments(entries, api, readOnly = false) {
   const rows = entries.map((entry) => {
     const outcome = entry.active ? "Running" : entry.error ? "Failed" : "Succeeded";
     const tone = entry.error ? "bad" : entry.active ? "good" : "muted";
@@ -353,7 +353,7 @@ export function renderDeployments(entries, api) {
         </div>
         <div class="deployment-actions">
           ${entry.has_logs ? `<a href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">Deploy logs</a>` : ""}
-          ${entry.can_rollback ? `<button type="button" data-rollback="${escape(entry.id)}" data-rev="${escape(entry.rev)}">Roll back</button>` : ""}
+          ${entry.can_rollback && !readOnly ? `<button type="button" data-rollback="${escape(entry.id)}" data-rev="${escape(entry.rev)}">Roll back</button>` : ""}
         </div>
       </div>
       ${entry.error ? `<p class="bad deployment-error">${escape(entry.error)}</p>` : ""}
