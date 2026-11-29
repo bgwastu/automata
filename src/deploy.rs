@@ -13,6 +13,7 @@ use crate::config::App;
 use crate::ctx::{Ctx, Release, now_ms, write_private};
 use crate::docker::{self, docker};
 use crate::git;
+use crate::history::{self, Deployment, Kind};
 
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -28,6 +29,10 @@ pub const UP: &[&str] = &["up", "-d", "--build", "--wait", "--wait-timeout", "30
 /// A `docker compose` command for a release, with the app's secrets in its environment
 /// for `${VAR}` interpolation and nothing else from Automata's environment.
 pub fn compose(name: &str, r: &Release, args: &[&str]) -> Command {
+    compose_with(name, r, None, args)
+}
+
+pub fn compose_with(name: &str, r: &Release, extra: Option<&Path>, args: &[&str]) -> Command {
     let secrets: BTreeMap<String, String> = std::fs::read(r.dir.join("secrets.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -35,6 +40,9 @@ pub fn compose(name: &str, r: &Release, args: &[&str]) -> Command {
     let mut files = vec!["-f".into(), r.compose.display().to_string()];
     if r.dir.join("override.json").exists() {
         files.extend(["-f".into(), r.dir.join("override.json").display().to_string()]);
+    }
+    if let Some(extra) = extra {
+        files.extend(["-f".into(), extra.display().to_string()]);
     }
     let mut cmd = docker(
         ["compose", "-p", name].into_iter().map(String::from).chain(files).chain(args.iter().map(|a| a.to_string())),
@@ -51,14 +59,22 @@ pub fn compose(name: &str, r: &Release, args: &[&str]) -> Command {
 
 pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     let name = &app.name;
+    if ctx.app(name, |s| s.rollback_hold) {
+        return;
+    }
+    history::seed(ctx, name, None).await;
     ctx.log_clear(name);
-    let dir = ctx.builds(name).join(&target.rev);
+    let mut entry = Deployment::new(Kind::Deploy, target);
+    let dir = ctx.builds(name).join(format!("{}-{}", target.rev, entry.id));
     let current = ctx.app(name, |s| s.current.clone());
-    let live = current.as_ref().is_some_and(|c| c.dir == dir);
+    let prior = history::active(ctx, name).filter(|d| d.release.is_some());
     let mut touched = false;
     let result = async {
         ctx.log(name, format!("deploying {}", target.rev));
         let release = prepare(ctx, app, target, &dir).await?;
+        let mut pending = entry.clone();
+        pending.release = Some(release.clone());
+        history::begin(ctx, name, &pending).await?;
         touched = true;
         docker::must(compose(name, &release, UP), |l| ctx.log(name, l)).await?;
         settled(ctx, name).await?;
@@ -67,32 +83,39 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     .await;
 
     match result {
-        Ok(release) => {
+        Ok(mut release) => {
+            release.at = now_ms();
+            history::capture(ctx, name, &mut entry, &release).await;
             ctx.app(name, |s| {
-                s.current = Some(release);
                 s.failed = None;
                 s.error = None;
+                s.bad_images.clear();
             });
             ctx.log(name, "deployed");
-            prune(ctx, name).await;
+            history::finish(ctx, name, entry, Some(release), true).await;
         }
         Err(e) => {
-            let msg = format!("{e:#}");
-            ctx.log(name, format!("failed: {msg}"));
+            let mut message = format!("{e:#}");
+            ctx.log(name, format!("failed: {message}"));
+            if let Some(cur) = current.filter(|_| touched) {
+                ctx.log(name, format!("restoring {}", cur.rev));
+                let restored = match prior {
+                    Some(prior) => history::start(ctx, name, &prior).await,
+                    None => docker::must(compose(name, &cur, UP), |line| ctx.log(name, line)).await,
+                };
+                if let Err(error) = restored {
+                    message.push_str(&format!("\nRestoring the previous deployment failed: {error:#}"));
+                    ctx.log(name, format!("recovery failed: {error:#}"));
+                }
+            }
+            entry.error = Some(message.clone());
             ctx.app(name, |s| {
                 s.failed = Some(target.rev.clone());
-                s.error = Some(msg);
+                s.error = Some(message);
             });
-            if let Some(cur) = current.filter(|_| touched && !live) {
-                ctx.log(name, format!("restoring {}", cur.rev));
-                let _ = docker::run(compose(name, &cur, UP), |l| ctx.log(name, l)).await;
-            }
-            if !live {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
-            }
+            history::finish(ctx, name, entry, None, true).await;
         }
     }
-    ctx.save().await;
 }
 
 /// Fetch the source into the build folder and write the Compose override and secrets next to it.
@@ -129,6 +152,7 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
         dir: dir.into(),
         compose: file,
         at: now_ms(),
+        domains: Some(app.domains.clone()),
     };
 
     // Let Compose resolve includes, extends and interpolation, then add our settings on top.
@@ -343,17 +367,6 @@ fn normalize(p: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// Remove build folders other than the running one.
-async fn prune(ctx: &Ctx, name: &str) {
-    let keep = ctx.app(name, |s| s.current.as_ref().map(|c| c.dir.clone()));
-    let Ok(mut dirs) = tokio::fs::read_dir(ctx.builds(name)).await else { return };
-    while let Ok(Some(d)) = dirs.next_entry().await {
-        if Some(d.path()) != keep {
-            let _ = tokio::fs::remove_dir_all(d.path()).await;
-        }
-    }
 }
 
 #[cfg(test)]

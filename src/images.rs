@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ctx::{Ctx, Outcome, now_ms};
 use crate::deploy::{compose, settled};
 use crate::docker::{self, docker};
+use crate::history::{self, Deployment, Kind};
 
 /// True when `image` follows the latest tag, written or implied.
 pub fn is_latest(image: &str) -> bool {
@@ -21,7 +22,10 @@ pub fn is_latest(image: &str) -> bool {
 /// Pull new versions of the app's `:latest` images and recreate the services that use them.
 /// If a service fails to stay up on the new image, put the old image back.
 pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
-    let Some(cur) = ctx.app(name, |s| s.current.clone()) else { return Ok(()) };
+    let Some(mut cur) = ctx.app(name, |s| if s.rollback_hold { None } else { s.current.clone() }) else {
+        return Ok(());
+    };
+    history::seed(ctx, name, None).await;
     let resolved: Value =
         serde_json::from_str(&docker::output(compose(name, &cur, &["config", "--format", "json"])).await?)?;
     let images: BTreeMap<String, String> = resolved["services"]
@@ -57,45 +61,67 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
     }
 
     ctx.log_clear(name);
+    let mut entry = Deployment::from_release(Kind::ImageUpdate, &cur);
+    let previous = history::active(ctx, name).filter(|d| d.release.is_some());
     let list: Vec<String> = changed.iter().map(|(svc, image, ..)| format!("{svc} ({image})")).collect();
     ctx.log(name, format!("new image for {}", list.join(", ")));
     let svcs: Vec<&str> = changed.iter().map(|(svc, ..)| svc.as_str()).collect();
     let up: Vec<&str> =
         ["up", "-d", "--wait", "--wait-timeout", "300", "--no-build"].into_iter().chain(svcs.iter().copied()).collect();
+    if let Err(error) = history::begin(ctx, name, &entry).await {
+        entry.error = Some(format!("{error:#}"));
+        ctx.log(name, format!("failed: {error:#}"));
+        history::finish(ctx, name, entry, None, true).await;
+        return Err(error);
+    }
     let result = async {
         docker::must(compose(name, &cur, &up), |l| ctx.log(name, l)).await?;
         settled(ctx, name).await
     }
     .await;
 
-    let outcome = match result {
+    let (outcome, current) = match result {
         Ok(()) => {
+            cur.at = now_ms();
+            history::capture(ctx, name, &mut entry, &cur).await;
             ctx.log(name, "updated");
             ctx.app(name, |s| {
                 for (svc, ..) in &changed {
                     s.bad_images.remove(svc);
                 }
             });
-            Outcome { at: now_ms(), ok: true, message: Some(format!("updated {}", svcs.join(", "))) }
+            (Outcome { at: now_ms(), ok: true, message: Some(format!("updated {}", svcs.join(", "))) }, Some(cur))
         }
         Err(e) => {
-            let msg = format!("{e:#}");
+            let mut msg = format!("{e:#}");
             ctx.log(name, format!("failed: {msg}"));
             ctx.log(name, "putting the previous images back");
-            for (_, image, old, _) in &changed {
-                let _ = docker::output(docker(["tag", old.as_str(), image.as_str()])).await;
+            let restored = if let Some(previous) = previous {
+                history::start(ctx, name, &previous).await
+            } else {
+                async {
+                    for (_, image, old, _) in &changed {
+                        docker::output(docker(["tag", old.as_str(), image.as_str()])).await?;
+                    }
+                    docker::must(compose(name, &cur, &up), |line| ctx.log(name, line)).await
+                }
+                .await
+            };
+            if let Err(error) = restored {
+                msg.push_str(&format!("\nRestoring the previous deployment failed: {error:#}"));
+                ctx.log(name, format!("recovery failed: {error:#}"));
             }
-            let _ = docker::run(compose(name, &cur, &up), |l| ctx.log(name, l)).await;
             ctx.app(name, |s| {
                 for (svc, _, _, new) in &changed {
                     s.bad_images.insert(svc.clone(), new.clone());
                 }
             });
-            Outcome { at: now_ms(), ok: false, message: Some(msg) }
+            entry.error = Some(msg.clone());
+            (Outcome { at: now_ms(), ok: false, message: Some(msg) }, None)
         }
     };
     ctx.app(name, |s| s.images = Some(outcome));
-    ctx.save().await;
+    history::finish(ctx, name, entry, current, true).await;
     Ok(())
 }
 

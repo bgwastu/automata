@@ -45,11 +45,12 @@ const markup = new WeakMap();
 function updateHtml(node, html) {
   if (markup.get(node) === html) return;
   const active = document.activeElement;
-  const key = active && node.contains(active) && (active.getAttribute("href") || active.dataset.restore);
+  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback;
+  const key = active && node.contains(active) && focusKey(active);
   node.innerHTML = html;
   markup.set(node, html);
   if (key) {
-    const target = [...node.querySelectorAll("a, button")].find((item) => item.getAttribute("href") === key || item.dataset.restore === key);
+    const target = [...node.querySelectorAll("a, button")].find((item) => focusKey(item) === key);
     target?.focus({ preventScroll: true });
   }
 }
@@ -235,4 +236,39 @@ export function renderSnapshots(list) {
 
 export function snapshotMessage(message, tone) {
   updateHtml($("snapshot-list"), `<p class="${tone}">${escape(message)}</p>`);
+}
+
+const deployKind = { imported: "Existing release", deploy: "Deploy", image_update: "Image update", rollback: "Rollback" };
+
+export function renderDeployments(entries, api) {
+  const rows = entries.map((entry) => {
+    const outcome = entry.active ? "Running" : entry.error ? "Failed" : "Succeeded";
+    const tone = entry.error ? "bad" : entry.active ? "good" : "muted";
+    const images = Object.entries(entry.images).map(([service, id]) =>
+      `<dt>${escape(service)}</dt><dd><code>${escape(id)}</code></dd>`).join("");
+    return `<li class="deployment">
+      <div class="deployment-heading">
+        <div><strong>${escape(deployKind[entry.kind])}</strong> <code>${escape(entry.rev)}</code>
+          <span class="${tone}">${outcome}</span>
+          <div class="muted">${calendarTime(entry.at)}</div>
+        </div>
+        <div class="deployment-actions">
+          ${entry.has_logs ? `<a href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">Deploy logs</a>` : ""}
+          ${entry.can_rollback ? `<button type="button" data-rollback="${escape(entry.id)}" data-rev="${escape(entry.rev)}">Roll back</button>` : ""}
+        </div>
+      </div>
+      ${entry.error ? `<p class="bad deployment-error">${escape(entry.error)}</p>` : ""}
+      ${images || entry.commit || entry.infra_commit ? `<details>
+        <summary>Commits and images</summary>
+        <dl class="facts">
+          ${entry.commit ? `<dt>Source commit</dt><dd><code>${escape(entry.commit)}</code></dd>` : ""}
+          ${entry.infra_commit ? `<dt>Infra commit</dt><dd><code>${escape(entry.infra_commit)}</code></dd>` : ""}
+          ${images}
+        </dl>
+      </details>` : ""}
+    </li>`;
+  });
+  updateHtml($("deployment-list"), rows.length
+    ? `<ol class="deployments">${rows.join("")}</ol>`
+    : '<p class="muted">No deployments yet.</p>');
 }

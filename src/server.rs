@@ -20,7 +20,7 @@ use crate::config::Auth;
 use crate::ctx::{Ctx, LogEvent, Outcome};
 use crate::deploy::{self, compose};
 use crate::docker::{self, Container};
-use crate::{access, backup, session};
+use crate::{access, backup, history, session};
 
 type Ctxt = State<Arc<Ctx>>;
 
@@ -37,6 +37,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}/task", get(task))
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/snapshots", get(snapshots))
+        .route("/api/apps/{name}/deployments", get(deployments))
+        .route("/api/apps/{name}/deployments/{id}/logs", get(deployment_logs))
         .route("/api/apps/{name}/{action}", post(action))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -218,6 +220,8 @@ struct AppView {
     containers: Vec<ContainerView>,
     backup: Option<BackupView>,
     images: Option<Outcome>,
+    history_head: Option<String>,
+    rollback_hold: bool,
 }
 
 #[derive(Serialize)]
@@ -256,31 +260,33 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     };
     let mut apps: Vec<AppView> = vec![];
     for app in config.iter().flat_map(|c| &c.apps) {
-        let s = ctx.app(&app.name, |s| s.clone());
+        let urls = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
         let source = app.source.as_ref().map(|s| match &s.commit {
             Some(c) => format!("{}@{}", s.github, &c[..7]),
             None => format!("{}#{}", s.github, s.branch),
         });
-        apps.push(AppView {
+        apps.push(ctx.app(&app.name, |s| AppView {
             name: app.name.clone(),
             source,
-            urls: app.domains.iter().map(|d| d.host.clone()).collect(),
+            urls,
             rev: s.current.as_ref().map(|c| c.rev.clone()),
             commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
             image: app.image.clone(),
             deployed_at: s.current.as_ref().map(|c| c.at),
-            failed: s.failed,
-            error: problems.get(&app.name).cloned().or(s.error),
+            failed: s.failed.clone(),
+            error: problems.get(&app.name).cloned().or_else(|| s.error.clone()),
             busy: ctx.busy(&app.name),
             containers: containers.iter().filter(|c| c.app == app.name).map(view).collect(),
             backup: app.backup.as_ref().map(|b| BackupView {
                 schedule: b.schedule.clone(),
                 next: crate::sched::next(&b.schedule).map(|t| t.timestamp_millis()),
-                last: s.backup,
+                last: s.backup.clone(),
             }),
-            images: s.images,
-        });
+            images: s.images.clone(),
+            history_head: s.deployments.first().map(|d| d.id.clone()),
+            rollback_hold: s.rollback_hold,
+        }));
     }
     let invalid: Vec<Value> =
         config.iter().flat_map(|c| &c.invalid).map(|(name, error)| json!({ "name": name, "error": error })).collect();
@@ -420,46 +426,111 @@ async fn snapshots(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
     }
 }
 
+async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
+    ctx.state(|state| {
+        let Some(app) = state.apps.get(&name) else { return Json(json!([])).into_response() };
+        let entries: Vec<_> = app
+            .deployments
+            .iter()
+            .map(|d| {
+                json!({
+                    "id": d.id, "kind": d.kind, "at": d.at, "rev": d.rev, "commit": d.commit, "infra_commit": d.infra,
+                    "images": d.images, "error": d.error, "has_logs": !d.logs.is_empty(),
+                    "active": Some(&d.id) == app.active_deployment.as_ref(),
+                    "can_rollback": history::can_rollback(app, d),
+                })
+            })
+            .collect();
+        Json(entries).into_response()
+    })
+}
+
+async fn deployment_logs(State(ctx): Ctxt, Path((name, id)): Path<(String, String)>) -> Response {
+    let logs =
+        ctx.state(|state| state.apps.get(&name)?.deployments.iter().find(|d| d.id == id).map(|d| d.logs.join("\n")));
+    match logs {
+        Some(logs) => {
+            ([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], logs).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 #[derive(Deserialize)]
-struct RestoreQuery {
+struct ActionQuery {
     snapshot: Option<String>,
+    deployment: Option<String>,
 }
 
 /// Start a task in the background. Its output shows up on the task stream.
 async fn action(
     State(ctx): Ctxt,
     Path((name, action)): Path<(String, String)>,
-    Query(q): Query<RestoreQuery>,
+    Query(q): Query<ActionQuery>,
 ) -> Response {
     let config = ctx.config();
     let Some(app) = config.as_ref().and_then(|c| c.apps.iter().find(|a| a.name == name)).cloned() else {
         return (StatusCode::NOT_FOUND, "no such app").into_response();
     };
-    if let Some(b) = ctx.busy(&name) {
-        return (StatusCode::CONFLICT, b).into_response();
+    enum Task {
+        Restart,
+        Backup(crate::config::BackupRepo),
+        Restore(crate::config::BackupRepo, String),
+        Rollback(String),
+        Resume,
     }
     let repo = config.as_ref().and_then(|c| c.backup.clone());
-    let report = |ctx: &Ctx, name: &str, r: anyhow::Result<()>| {
-        if let Err(e) = r {
-            ctx.log(name, format!("failed: {e:#}"));
-        }
-    };
-    match (action.as_str(), repo) {
-        ("restart", _) => {
-            tokio::spawn(async move {
-                report(&ctx, &name, ctx.queue(&name, "restart", deploy::restart(&ctx, &name)).await)
-            });
-        }
-        ("backup", Some(repo)) if app.backup.is_some() => {
-            tokio::spawn(async move { ctx.queue(&name, "backup", backup::backup(&ctx, &repo, &app)).await });
-        }
+    let (label, task) = match (action.as_str(), repo) {
+        ("restart", _) => ("restart", Task::Restart),
+        ("backup", Some(repo)) if app.backup.is_some() => ("backup", Task::Backup(repo)),
         ("restore", Some(repo)) => {
             let Some(id) = q.snapshot else { return (StatusCode::BAD_REQUEST, "snapshot is required").into_response() };
-            tokio::spawn(async move {
-                report(&ctx, &name, ctx.queue(&name, "restore", backup::restore(&ctx, &repo, &name, &id)).await)
-            });
+            ("restore", Task::Restore(repo, id))
         }
+        ("rollback", _) => {
+            let Some(id) = q.deployment else {
+                return (StatusCode::BAD_REQUEST, "deployment is required").into_response();
+            };
+            let eligible =
+                ctx.app(&name, |s| s.deployments.iter().find(|d| d.id == id).map(|d| history::can_rollback(s, d)));
+            match eligible {
+                Some(true) => ("rollback", Task::Rollback(id)),
+                Some(false) => {
+                    return (StatusCode::CONFLICT, "that deployment is unavailable for rollback").into_response();
+                }
+                None => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        ("resume", _) if ctx.app(&name, |s| s.rollback_hold) => ("resuming deploys", Task::Resume),
+        ("resume", _) => return (StatusCode::CONFLICT, "deploys are already active").into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if !ctx.dispatch(name.clone(), label, move |ctx, name| async move {
+        let result = match task {
+            Task::Restart => deploy::restart(&ctx, &name).await,
+            Task::Backup(repo) => {
+                backup::backup(&ctx, &repo, &app).await;
+                Ok(())
+            }
+            Task::Restore(repo, id) => backup::restore(&ctx, &repo, &name, &id).await,
+            Task::Rollback(id) => history::rollback(&ctx, &name, &id).await,
+            Task::Resume => {
+                ctx.app(&name, |s| {
+                    s.rollback_hold = false;
+                    s.failed = None;
+                    s.error = None;
+                });
+                ctx.save().await;
+                ctx.reconcile();
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            ctx.log(&name, format!("failed: {e:#}"));
+        }
+    }) {
+        return (StatusCode::CONFLICT, ctx.busy(&name).unwrap_or_else(|| "app has a task queued".into()))
+            .into_response();
     }
     StatusCode::ACCEPTED.into_response()
 }

@@ -180,7 +180,7 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
   box-shadow: 0 6px 18px #0002;
 }
 .action-list button { justify-content: flex-start; border: 0; }
-.tabs { display: flex; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .tabs a {
   display: inline-flex;
   flex: 1 1 auto;
@@ -285,6 +285,18 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
 .backup-summary .backup-detail { color: var(--muted); font-size: .88rem; font-weight: 400; white-space: pre-wrap; }
 .snapshot-table .snapshot-action { text-align: right; }
 .snapshot-created time { font-variant-numeric: tabular-nums; }
+.rollback-hold, .deployment-heading, .deployment-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.rollback-hold { margin-bottom: 14px; }
+.rollback-hold[hidden] { display: none; }
+.rollback-hold p, .deployment-error { margin: 0; }
+.deployments { list-style: none; padding: 0; margin: 0; }
+.deployment { border-bottom: 1px solid var(--line); padding: 12px 0; }
+.deployment-heading { justify-content: space-between; }
+.deployment-heading span, .deployment-heading time, .deployment details { font-size: .875rem; }
+.deployment-heading span { margin-left: 5px; }
+.deployment details, .deployment-error { margin-top: 8px; }
+.deployment-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+.deployment dd { overflow-wrap: anywhere; }
 
 .login { min-height: 100dvh; display: grid; place-items: center; padding: 16px; }
 .login form, .notice {
@@ -321,11 +333,13 @@ tbody td, tbody th { border-top: 1px solid var(--line); }
 }
 
 @media (min-width: 480px) {
-  .tabs a { flex: 0 1 auto; min-width: 96px; padding-inline: 13px; }
-  .tabs .icon { display: block; }
   .backup-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 610px; }
   .backup-summary > div { padding: 6px 15px 6px 0; }
   .backup-summary > div + div { padding: 6px 0 6px 15px; border-top: 0; border-left: 1px solid var(--line); }
+}
+@media (min-width: 540px) {
+  .tabs a { flex: 0 1 auto; min-width: 96px; padding-inline: 13px; }
+  .tabs .icon { display: block; }
 }
 @media (min-width: 701px) {
   .shell { width: min(1120px, calc(100% - 64px)); }

@@ -173,6 +173,13 @@ pub async fn cleanup(ctx: &crate::ctx::Ctx) {
         ctx.log("automata", l);
     };
     ctx.log_clear("automata");
+    if !ctx.save_state().await {
+        log("skipping cleanup because the current rollback history could not be saved");
+        return;
+    }
+    if let Err(error) = crate::history::prune_guards(ctx).await {
+        log(&format!("removing expired rollback image guards failed: {error:#}"));
+    }
     let steps: [(&str, Vec<&str>); 3] = [
         ("pulling cloudflared", vec!["pull", "--quiet", crate::tunnel::IMAGE]),
         ("removing unused images", vec!["image", "prune", "-af", "--filter", UNUSED_FOR]),

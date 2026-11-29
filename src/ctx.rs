@@ -24,12 +24,18 @@ pub struct Release {
     pub dir: PathBuf,
     pub compose: PathBuf,
     pub at: i64,
+    #[serde(default)]
+    pub domains: Option<Vec<crate::config::Domain>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     pub current: Option<Release>,
+    pub deployments: Vec<crate::history::Deployment>,
+    pub active_deployment: Option<String>,
+    pub rollback_hold: bool,
+    pub pending_deployment: Option<crate::history::Deployment>,
     /// A rev that failed to deploy. Reconcile skips it until the rev changes or someone presses sync.
     pub failed: Option<String>,
     pub error: Option<String>,
@@ -109,6 +115,11 @@ struct Log {
     tx: broadcast::Sender<LogEvent>,
 }
 
+struct Busy {
+    count: usize,
+    label: String,
+}
+
 pub struct Ctx {
     pub env: Env,
     pub http: reqwest::Client,
@@ -124,7 +135,7 @@ pub struct Ctx {
     pub access: crate::access::Access,
     /// Problems that are not a failed deploy, like an unreachable source repo.
     pub problems: Mutex<HashMap<String, String>>,
-    busy: Mutex<HashMap<String, String>>,
+    busy: Mutex<HashMap<String, Busy>>,
     queue: tokio::sync::Mutex<()>,
     logs: Mutex<HashMap<String, Log>>,
     pub changed: watch::Sender<u64>,
@@ -187,6 +198,10 @@ impl Ctx {
     }
 
     pub async fn save(&self) {
+        self.save_state().await;
+    }
+
+    pub async fn save_state(&self) -> bool {
         let _w = self.write.lock().await;
         let json = self.state(|s| serde_json::to_vec_pretty(s)).expect("state serializes");
         let tmp = self.state_path.with_extension("json.tmp");
@@ -194,10 +209,12 @@ impl Ctx {
             write_private(&tmp, &json).await?;
             tokio::fs::rename(&tmp, &self.state_path).await
         };
-        if let Err(e) = res.await {
+        let res = res.await;
+        if let Err(e) = &res {
             tracing::error!("saving state: {e}");
         }
         self.changed();
+        res.is_ok()
     }
 
     /// Tell dashboards something changed.
@@ -210,26 +227,56 @@ impl Ctx {
     }
 
     pub fn busy(&self, name: &str) -> Option<String> {
-        self.busy.lock().unwrap().get(name).cloned()
+        self.busy.lock().unwrap().get(name).map(|busy| busy.label.clone())
     }
 
-    fn set_busy(&self, name: &str, label: Option<String>) {
+    fn reserve(&self, name: &str, label: &str, exclusive: bool) -> bool {
         let mut busy = self.busy.lock().unwrap();
-        match label {
-            Some(l) => busy.insert(name.into(), l),
-            None => busy.remove(name),
-        };
+        if exclusive && busy.contains_key(name) {
+            return false;
+        }
+        busy.entry(name.into()).or_insert_with(|| Busy { count: 0, label: format!("{label} queued") }).count += 1;
         drop(busy);
         self.changed();
+        true
     }
 
     /// Run tasks one at a time, so builds and backups never compete on a small host.
     pub async fn queue<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> T {
-        self.set_busy(name, Some(format!("{label} queued")));
+        self.reserve(name, label, false);
+        self.run_reserved(name, label, task).await
+    }
+
+    /// Reserve an app before returning an accepted response to a dashboard action.
+    pub fn dispatch<F, T>(self: &Arc<Self>, name: String, label: &'static str, task: F) -> bool
+    where
+        F: FnOnce(Arc<Self>, String) -> T,
+        T: Future<Output = ()> + Send + 'static,
+    {
+        if !self.reserve(&name, label, true) {
+            return false;
+        }
+        let task = task(self.clone(), name.clone());
+        let ctx = self.clone();
+        tokio::spawn(async move { ctx.run_reserved(&name, label, task).await });
+        true
+    }
+
+    async fn run_reserved<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> T {
         let _turn = self.queue.lock().await;
-        self.set_busy(name, Some(label.into()));
+        self.busy.lock().unwrap().get_mut(name).unwrap().label = label.into();
+        self.changed();
         let out = task.await;
-        self.set_busy(name, None);
+        let mut busy = self.busy.lock().unwrap();
+        let item = busy.get_mut(name).unwrap();
+        item.count -= 1;
+        if item.count == 0 {
+            busy.remove(name);
+        } else {
+            item.label = "task queued".into();
+        }
+        drop(busy);
+        self.changed();
         out
     }
 
@@ -256,6 +303,26 @@ impl Ctx {
         let mut logs = self.logs.lock().unwrap();
         let log = logs.entry(name.into()).or_insert_with(new_log);
         (log.lines.iter().cloned().collect(), log.tx.subscribe())
+    }
+
+    pub fn log_tail(&self, name: &str, max_bytes: usize) -> Vec<String> {
+        let logs = self.logs.lock().unwrap();
+        let Some(log) = logs.get(name) else { return Vec::new() };
+        let mut left = max_bytes;
+        let mut lines = Vec::new();
+        for line in log.lines.iter().rev() {
+            if left == 0 {
+                break;
+            }
+            let mut start = line.len().saturating_sub(left - 1);
+            while !line.is_char_boundary(start) {
+                start += 1;
+            }
+            lines.push(line[start..].to_string());
+            left -= line.len() - start + 1;
+        }
+        lines.reverse();
+        lines
     }
 
     pub fn builds(&self, name: &str) -> PathBuf {

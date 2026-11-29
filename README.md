@@ -81,9 +81,15 @@ backup:
 
 `mode: live` copies without pausing or a hook. Restoring from the dashboard first saves the app's current data as a new backup, and only replaces a volume once the snapshot has been fully downloaded and unpacked.
 
+### Deployment history
+
+Open an app's **Deployments** tab for source commits, image IDs, deployment results, and recent logs. Automata keeps the five most recent distinct releases it can restore, including the running release. Rollback reuses their saved Compose files and local images. App volumes keep their current data.
+
+After a rollback, choose **Resume automatic deploys** to follow Git and image updates again. Run a backup before rolling back an app if its newer version changed the data format.
+
 ### Housekeeping
 
-Every Sunday at 04:00 Automata deletes images and build cache unused for three days, and pulls a newer cloudflared. Change it with `cleanup: "<cron>"` or turn it off with `cleanup: false`.
+Every Sunday at 04:00 Automata deletes images and build cache unused for three days, preserves images retained for rollback, and pulls a newer cloudflared. Change it with `cleanup: "<cron>"` or turn it off with `cleanup: false`.
 
 Automata updates itself to the latest release, and only installs releases signed with the project's release key. Set `self_update: false` to stop that.
 

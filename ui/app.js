@@ -1,8 +1,8 @@
-import { $, appLink, renderApps, renderBackupSummary, renderHeader, renderLogContainers, renderOverview, renderSnapshots, snapshotMessage, status, statusHtml } from "/api/dashboard/view.js";
+import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, snapshotMessage, status, statusHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
 
-const views = ["overview", "logs", "task", "backups"];
+const views = ["overview", "logs", "task", "deployments", "backups"];
 const tabs = [...document.querySelectorAll("[data-view]")];
 const appApi = (name) => `/api/apps/${encodeURIComponent(name)}`;
 let view, current, activeView, panelKey, cleanupPanel, syncRequest;
@@ -73,6 +73,7 @@ function render() {
   const key = current && JSON.stringify([
     current.name, activeView, id,
     activeView === "logs" ? (id ? selected?.state : current.rev) : activeView === "backups" ? current.backup.last : null,
+    activeView === "deployments" ? current.history_head : null,
   ]);
   if (key !== panelKey) {
     cleanupPanel?.();
@@ -104,14 +105,22 @@ function renderWorkspace(app, container) {
   $("log-container-label").hidden = activeView !== "logs";
   if (activeView === "logs") renderLogContainers(app, container);
   $("snapshots").hidden = activeView !== "backups";
+  $("deployments").hidden = activeView !== "deployments";
+  $("rollback-hold").hidden = !app.rollback_hold;
   if (activeView === "overview") renderOverview(app, view);
   if (activeView === "backups") {
     renderBackupSummary(app.backup);
     for (const button of $("snapshot-list").querySelectorAll("button")) button.disabled = $("backup").disabled;
   }
+  if (activeView === "deployments") updateDeploymentActions();
 }
 
 function openPanel(app, tab, id, container) {
+  if (tab === "deployments") {
+    const request = new AbortController();
+    loadDeployments(app, request.signal);
+    return () => request.abort();
+  }
   if (tab === "backups") {
     const request = new AbortController();
     loadSnapshots(app, request.signal);
@@ -125,6 +134,29 @@ function openPanel(app, tab, id, container) {
       source: container?.name,
       unavailable: id ? "This container is unavailable. Choose another container or view all app containers." : "This app has not been deployed.",
     });
+  }
+}
+
+function updateDeploymentActions() {
+  const disabled = actionPending || !!current.busy;
+  $("resume-deploys").disabled = disabled;
+  for (const button of $("deployment-list").querySelectorAll("button")) button.disabled = disabled;
+}
+
+async function loadDeployments(app, signal) {
+  const list = $("deployment-list");
+  if (list.dataset.app !== app.name) list.textContent = "Loading deployments…";
+  list.dataset.app = app.name;
+  try {
+    const response = await fetch(`${appApi(app.name)}/deployments`, { cache: "no-store", signal });
+    if (response.status === 401) return signIn();
+    if (!response.ok) throw Error(await response.text() || response.statusText);
+    const entries = await response.json();
+    if (signal.aborted) return;
+    renderDeployments(entries, appApi(app.name));
+    updateDeploymentActions();
+  } catch (error) {
+    if (!signal.aborted) list.textContent = `Could not load deployments. ${error.message}`;
   }
 }
 
@@ -210,6 +242,16 @@ function appAction(kind, label, query = "") {
 $("sync").addEventListener("click", sync);
 $("restart").addEventListener("click", () => appAction("restart", "Restart requested."));
 $("backup").addEventListener("click", () => appAction("backup", "Backup requested."));
+$("resume-deploys").addEventListener("click", () => {
+  if (current?.rollback_hold) action(`${appApi(current.name)}/resume`, "Resuming automatic deploys.");
+});
+$("deployment-list").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-rollback]");
+  if (!button || !current || button.disabled) return;
+  if (confirm(`Roll back ${current.name} to ${button.dataset.rev}? Stored volumes will stay intact. Automatic deploys will pause.`)) {
+    appAction("rollback", "Rollback requested.", `?${new URLSearchParams({ deployment: button.dataset.rollback })}`);
+  }
+});
 $("log-container").addEventListener("change", (event) => {
   if (current && activeView === "logs") navigate(appLink(current.name, "logs", event.target.value));
 });

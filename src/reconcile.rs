@@ -12,7 +12,7 @@ use crate::deploy::{self, Target};
 use crate::docker::{self, docker};
 use crate::sched::Job;
 use crate::tunnel::{self, Route};
-use crate::{git, selfupdate};
+use crate::{git, history, selfupdate};
 
 pub const NETWORK: &str = "automata";
 /// How often to check the infra repo and app branches.
@@ -120,11 +120,21 @@ async fn once(ctx: &Ctx) -> bool {
                 continue;
             }
         };
-        let (rev, failed) = ctx.app(&app.name, |s| (s.current.as_ref().map(|c| c.rev.clone()), s.failed.clone()));
+        let (rev, failed, held, needs_history) = ctx.app(&app.name, |s| {
+            (
+                s.current.as_ref().map(|c| c.rev.clone()),
+                s.failed.clone(),
+                s.rollback_hold,
+                s.active_deployment.is_none(),
+            )
+        });
         if rev.as_ref() == Some(&target.rev) {
+            if needs_history && ctx.busy(&app.name).is_none() {
+                ctx.queue(&app.name, "recording deployment", history::seed(ctx, &app.name, Some(&app.domains))).await;
+            }
             continue;
         }
-        if failed.as_ref() == Some(&target.rev) || ctx.busy(&app.name).is_some() {
+        if held || failed.as_ref() == Some(&target.rev) || ctx.busy(&app.name).is_some() {
             applied = false;
             continue;
         }
@@ -198,7 +208,8 @@ fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
     // An app whose automata.yml stopped parsing keeps the routes it had.
     let kept = previous.into_iter().flat_map(|p| &p.apps).filter(|a| config.invalid.contains_key(&a.name));
     for app in config.apps.iter().chain(kept) {
-        for d in &app.domains {
+        let domains = history::domains(ctx, app);
+        for d in &domains {
             let alias = config::alias(&app.name, d.service.as_deref());
             out.push(Route { hostname: d.host.clone(), service: format!("http://{alias}:{}", d.port), dns: true });
         }

@@ -5,6 +5,7 @@ mod ctx;
 mod deploy;
 mod docker;
 mod git;
+mod history;
 mod images;
 mod reconcile;
 mod sched;
@@ -79,6 +80,7 @@ async fn serve() -> Result<()> {
 
     // A backup that was cut off mid-copy may have left containers paused.
     docker::unpause_all().await;
+    history::recover(&ctx).await;
     tokio::spawn(sched::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
     let check = ctx.clone();

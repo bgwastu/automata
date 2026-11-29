@@ -88,6 +88,7 @@
           <a data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
           <a data-view="logs"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Logs</a>
           <a data-view="task"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg>Last task</a>
+          <a data-view="deployments"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Deployments</a>
           <a data-view="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups</a>
         </nav>
         <div id="overview" class="overview" hidden></div>
@@ -112,6 +113,13 @@
         <section id="snapshots" class="snapshots" aria-label="Backups" hidden>
           <dl id="backup-summary" class="backup-summary"></dl>
           <div id="snapshot-list"></div>
+        </section>
+        <section id="deployments" class="snapshots" aria-label="Deployments" hidden>
+          <div id="rollback-hold" class="rollback-hold" hidden>
+            <p>Automatic deploys and image updates are paused for this app.</p>
+            <button id="resume-deploys" type="button">Resume automatic deploys</button>
+          </div>
+          <div id="deployment-list"></div>
         </section>
       </section>
       <p id="unavailable" class="unavailable" tabindex="-1" hidden></p>
