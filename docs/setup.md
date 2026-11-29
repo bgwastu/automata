@@ -45,7 +45,22 @@ Run `automata check` in the infra checkout, push to GitHub, then start the servi
 sudo systemctl start automata
 ```
 
-Open the dashboard to see the first sync. **Preview changes** shows pending deployments and route changes. Applying the preview is required for removals. Find Cloudflare Access status and any public paths under **App → Overview**.
+Open the dashboard to see the first sync. **Preview changes** shows pending deployments and route changes. Applying the preview is required for removals. Configure app Access policies in Cloudflare Zero Trust and review them under **App → Overview → Routes**. Open **Status** to view Automata’s active sign-in mode, sync state, and schedules.
+
+### Preview Access policies
+
+Use a test infra checkout to preview an Access policy on an exact hostname:
+
+```yaml
+domains:
+  - host: app.example.com
+    access:
+      allow_emails: [owner@example.com]
+      protect: ["/"]
+      public_paths: ["/api", "/api/*"]
+```
+
+`protect: ["/"]` covers the entire hostname. List individual sections such as `/admin` to scope protection. The separate `/api` and `/api/*` exceptions cover the endpoint and its subpaths. Add `application_id` to compare an existing self-hosted Cloudflare Access application. **Preview changes** reads Access using the existing token and shows a policy comparison. A config containing an Access proposal stays in preview until you remove the `access` block. Keep these proposals on a test checkout while preview is the only supported operation.
 
 ## Back up and restore
 

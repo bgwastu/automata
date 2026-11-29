@@ -1,4 +1,4 @@
-import { $ } from "/api/dashboard/view.js";
+import { $, icon } from "/api/dashboard/view.js";
 
 const visible = new Map();
 const duration = 5000;
@@ -22,7 +22,7 @@ export function toast(message, { tone = "good", key = Symbol() } = {}) {
   copy.textContent = message;
   const close = document.createElement("button");
   close.type = "button";
-  close.textContent = "×";
+  close.innerHTML = icon("x");
   close.setAttribute("aria-label", "Dismiss notification");
   close.addEventListener("click", () => dismissToast(key));
   node.append(copy, close);

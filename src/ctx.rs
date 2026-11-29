@@ -98,6 +98,7 @@ pub struct Infra {
     pub completed: u64,
     pub result: Option<bool>,
     pub review_required: bool,
+    pub access_preview_only: bool,
     #[serde(skip)]
     pub approval: Option<String>,
 }

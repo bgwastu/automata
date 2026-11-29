@@ -68,6 +68,8 @@ pub struct Preview {
     commit: Option<String>,
     changes: Vec<Change>,
     pub review_required: bool,
+    pub access_preview_only: bool,
+    access: Vec<crate::access::AccessPreview>,
 }
 
 #[derive(Serialize)]
@@ -100,13 +102,14 @@ async fn restore_last_config(ctx: &Ctx) {
 
 pub async fn preview(ctx: &Ctx) -> Result<Preview> {
     let _lock = ctx.plan_gate.try_lock().context("Sync is running. Try preview again when it finishes.")?;
-    Ok(plan(ctx).await?.preview)
+    Ok(plan(ctx, true).await?.preview)
 }
 
-async fn plan(ctx: &Ctx) -> Result<Plan> {
+async fn plan(ctx: &Ctx, compare_access: bool) -> Result<Plan> {
     let previous = ctx.config();
     let (dir, commit) = sync_infra(ctx).await?;
     let config = Arc::new(config::load(&dir)?);
+    let access_preview_only = config.apps.iter().any(|app| !app.access.is_empty());
     let routes = routes(ctx, &config, previous.as_deref());
     let mut targets = BTreeMap::new();
     let mut changes = Vec::new();
@@ -158,13 +161,14 @@ async fn plan(ctx: &Ctx) -> Result<Plan> {
     };
     review_required |= append_route_changes(&mut changes, &previous_routes, &routes);
     let id = hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required))?));
+    let access = if compare_access { crate::access::preview(ctx, &config).await } else { Vec::new() };
     Ok(Plan {
         config,
         previous,
         routes,
         targets,
         gone: gone.into_iter().map(|(name, _)| name).collect(),
-        preview: Preview { id, commit, changes, review_required },
+        preview: Preview { id, commit, changes, review_required, access_preview_only, access },
     })
 }
 
@@ -193,7 +197,7 @@ fn append_route_changes(changes: &mut Vec<Change>, old: &[Route], new: &[Route])
 
 async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
     let _lock = ctx.plan_gate.lock().await;
-    let Plan { config, previous, routes, mut targets, gone, preview } = match plan(ctx).await {
+    let Plan { config, previous, routes, mut targets, gone, preview } = match plan(ctx, false).await {
         Ok(plan) => plan,
         Err(error) => {
             ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
@@ -206,8 +210,14 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
         infra.error = None;
         infra.commit = preview.commit.clone();
         infra.review_required = needs_review;
+        infra.access_preview_only = preview.access_preview_only;
     }
-    if needs_review {
+    if preview.access_preview_only {
+        ctx.infra.lock().unwrap().error = Some(
+            "This config proposes Cloudflare Access changes. Remove the access blocks to sync in this version.".into(),
+        );
+    }
+    if needs_review || preview.access_preview_only {
         // Local checkouts may lack a previous on-disk infra commit.
         if previous.is_none() {
             *ctx.config.write().unwrap() = Some(config.clone());

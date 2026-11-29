@@ -131,6 +131,8 @@ pub struct App {
     pub volumes: Vec<String>,
     /// Hostnames routed through the tunnel to the app. Automata keeps their DNS records.
     pub domains: Vec<Domain>,
+    /// Proposed Access settings by hostname. These are independent of deployment history.
+    pub access: BTreeMap<String, AccessSpec>,
     /// The main service: gets `env`, and is the default for routes and backup hooks.
     pub service: Option<String>,
     /// Environment for the main service.
@@ -146,6 +148,18 @@ pub struct Domain {
     pub port: u16,
     /// Defaults to the main service.
     pub service: Option<String>,
+}
+
+/// Cloudflare Access configuration for preview.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccessSpec {
+    pub allow_emails: Vec<String>,
+    pub protect: Vec<String>,
+    #[serde(default)]
+    pub public_paths: Vec<String>,
+    /// Existing Cloudflare Access application to compare for adoption.
+    pub application_id: Option<String>,
 }
 
 /// The name a routed service answers to on the shared network: the app's name for the main
@@ -299,6 +313,7 @@ struct RawDomainFull {
     host: String,
     port: Option<u16>,
     service: Option<String>,
+    access: Option<AccessSpec>,
 }
 
 #[derive(JsonSchema, Deserialize)]
@@ -518,12 +533,21 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
     }
     let port = raw.port.unwrap_or(3000);
     let mut domains = vec![];
+    let mut access = BTreeMap::new();
     for d in raw.domains {
-        let (host, dport, service) = match d {
-            RawDomain::Short(h) => (h, None, None),
-            RawDomain::Full(f) => (f.host, f.port, f.service),
+        let (host, dport, service, policy) = match d {
+            RawDomain::Short(h) => (h, None, None, None),
+            RawDomain::Full(f) => (f.host, f.port, f.service, f.access),
         };
         check_host(&host, true).context("domains")?;
+        if domains.iter().any(|d: &Domain| d.host == host) {
+            bail!("duplicate domain {host}");
+        }
+        if let Some(mut policy) = policy {
+            check_host(&host, false).context("Access requires an exact hostname")?;
+            validate_access(&mut policy).with_context(|| format!("{host} access"))?;
+            access.insert(host.clone(), policy);
+        }
         domains.push(Domain { host, port: dport.unwrap_or(port), service });
     }
     let mut env = decrypt_all(&raw.encrypted_env)?;
@@ -544,11 +568,69 @@ fn load_app(dir: &Path, name: &str, config: &Config) -> Result<App> {
         image: raw.image,
         volumes,
         domains,
+        access,
         service: raw.service,
         env: Vars(env),
         backup,
         hash: hash_dir(dir)?,
     })
+}
+
+fn validate_access(policy: &mut AccessSpec) -> Result<()> {
+    if policy.allow_emails.is_empty()
+        || !policy.allow_emails.iter().all(|email| {
+            let Some((local, domain)) = email.split_once('@') else { return false };
+            !local.is_empty()
+                && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+                && check_host(domain, false).is_ok()
+        })
+    {
+        bail!("allow_emails must list at least one individual email address");
+    }
+    if policy.application_id.as_ref().is_some_and(|id| {
+        id.len() != 36
+            || !id
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+    }) {
+        bail!("application_id must be a Cloudflare Access application UUID");
+    }
+    let valid_path = |path: &str| {
+        path == "/"
+            || (path.len() <= 512
+                && path.strip_prefix('/').is_some_and(|tail| {
+                    tail.split('/').all(|part| {
+                        !part.is_empty()
+                            && part != "."
+                            && part != ".."
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    })
+                }))
+    };
+    if policy.protect.is_empty() || !policy.protect.iter().all(|path| valid_path(path)) {
+        bail!("protect must list hostname paths such as / or /admin");
+    }
+    for paths in [&mut policy.allow_emails, &mut policy.protect, &mut policy.public_paths] {
+        paths.sort();
+        if paths.windows(2).any(|pair| pair[0] == pair[1]) {
+            bail!("Access lists must not contain duplicates");
+        }
+    }
+    let within = |path: &str, parent: &str| {
+        (parent == "/" && path != "/") || path.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
+    };
+    if policy.protect.iter().any(|path| policy.protect.iter().any(|parent| within(path, parent))) {
+        bail!("protect must not contain overlapping paths");
+    }
+    if !policy.public_paths.iter().all(|path| {
+        path.len() <= 512
+            && valid_path(path.strip_suffix("/*").unwrap_or(path))
+            && policy.protect.iter().any(|parent| within(path, parent))
+    }) {
+        bail!("public_paths must list paths within protect, with an optional trailing /*");
+    }
+    Ok(())
 }
 
 /// A lowercase hostname with at least two labels, or `*.` and one when `wildcard` is allowed.
@@ -683,6 +765,30 @@ mod tests {
         ]);
         assert_eq!(c.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
         assert_eq!(c.invalid.len(), 5, "{:?}", c.invalid);
+    }
+
+    #[test]
+    fn access_preview_config_validates_scope() {
+        let policy = |host, protect, public_paths| {
+            format!(
+                "domains:\n  - host: {host}\n    access:\n      allow_emails: [owner@example.com]\n      protect: {protect}\n      public_paths: {public_paths}\n"
+            )
+        };
+        let root = "dashboard: {domain: automata.example.com, auth: open}\n";
+        let good = policy("app.example.com", "[/]", "[/api/*, /api]");
+        let (_d, config) = infra(&[("automata.yml", root), ("apps/web/automata.yml", &good)]);
+        assert_eq!(config.apps[0].access["app.example.com"].public_paths, ["/api", "/api/*"]);
+        for bad in [
+            policy("'*.example.com'", "[/]", "[]"),
+            policy("automata.example.com", "[/]", "[]"),
+            policy("app.example.com", "[/admin]", "[/api]"),
+            policy("app.example.com", "[/admin, /admin/settings]", "[]"),
+            policy("app.example.com", "[/]", "[/api/../admin]"),
+            policy("app.example.com", "[/]", "[/api, /api]"),
+        ] {
+            let (_d, config) = infra(&[("automata.yml", root), ("apps/web/automata.yml", &bad)]);
+            assert!(config.invalid.contains_key("web"), "{bad}");
+        }
     }
 
     #[test]

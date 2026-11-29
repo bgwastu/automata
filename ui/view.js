@@ -60,21 +60,38 @@ export function updateHtml(node, html) {
   }
 }
 
+function syncStatus(infra) {
+  if (infra.syncing) return { tone: "busy", label: "Syncing" };
+  if (infra.requested > infra.completed) return { tone: "busy", label: "Sync queued" };
+  if (infra.access_preview_only) return { tone: "busy", label: "Access preview only" };
+  if (infra.review_required) return { tone: "busy", label: "Review required" };
+  if (infra.result === false) return { tone: "bad", label: "Sync incomplete" };
+  if (infra.result === true) return { tone: "good", label: "Synced" };
+  return { tone: "muted", label: "Waiting for first sync" };
+}
+
+export function renderAccessPreview(entries) {
+  $("sync-review-access").hidden = !entries.length;
+  updateHtml($("sync-access-list"), entries.map(entry => `<li>
+    <strong>${escape(entry.hostname)}</strong> <span class="pill">${escape(entry.status)}</span>
+    <dl>
+      <dt>Protect</dt><dd>${entry.protect[0] === "/" ? "Whole hostname" : entry.protect.map(p => `<code>${escape(p)}</code>`).join(", ")}</dd>
+      <dt>Public paths</dt><dd>${entry.public_paths.map(p => `<code>${escape(p)}</code>`).join(", ") || "None"}</dd>
+      <dt>Allowed emails</dt><dd>${escape(entry.allowed_count)}</dd>
+    </dl>
+    <p>${escape(entry.detail)}</p>
+  </li>`).join(""));
+}
+
 export function renderHeader(view) {
   const { infra, auth } = view;
   const repo = infra.repo.split("#")[0];
   const applied = infra.applied?.commit;
   const fetched = infra.commit && infra.commit !== applied;
   updateHtml($("infra"), `${github(repo)}${applied ? `<span class="commit-ref" title="Last applied commit">${github(repo, applied, "@" + applied.slice(0, 7))}</span>` : ""}`);
-  const syncPending = infra.requested > infra.completed;
-  const sync = infra.syncing ? { tone: "busy", label: "Syncing" } :
-    syncPending ? { tone: "busy", label: "Sync queued" } :
-    infra.review_required ? { tone: "busy", label: "Review required" } :
-    infra.result === false ? { tone: "bad", label: "Sync incomplete" } :
-    infra.result === true ? null : { tone: "muted", label: "Waiting for first sync" };
-  updateHtml($("sync-state"), sync
-    ? statusHtml(sync) + (fetched ? `<span class="muted">Fetched ${github(repo, infra.commit)}</span>` : "")
-    : "");
+  const sync = syncStatus(infra);
+  updateHtml($("sync-state"), sync.tone === "good" ? ""
+    : statusHtml(sync) + (fetched ? `<span class="muted">Fetched ${github(repo, infra.commit)}</span>` : ""));
   const synced = $("synced");
   synced.textContent = infra.synced_at ? `${infra.result ? "Synced" : "Checked"} ${age(infra.synced_at).toLowerCase()}` : "";
   synced.title = infra.synced_at ? time(infra.synced_at) : "";
@@ -93,6 +110,56 @@ export function renderHeader(view) {
   ].filter(Boolean);
   $("alerts").hidden = !alerts.length;
   updateHtml($("alerts"), alerts.map((message) => `<li>${escape(message)}</li>`).join(""));
+}
+
+export function renderSystemStatus(view) {
+  const { auth, infra, settings } = view;
+  const [repo, branch] = infra.repo.split("#", 2);
+  const unknown = '<span class="muted">Unknown</span>';
+  const disabled = '<span class="muted">Disabled</span>';
+  const unset = '<span class="muted">Not configured</span>';
+  const code = value => `<code>${escape(value)}</code>`;
+  const card = (title, items) => `<section><h2>${title}</h2><dl class="facts">${items.map(([label, value]) =>
+    `<dt>${label}</dt><dd>${value}</dd>`).join("")}</dl></section>`;
+  const access = {
+    on: { tone: "good", label: "Application detected" },
+    off: { tone: "muted", label: "No Access application detected" },
+    failed: { tone: "bad", label: "Access check failed" },
+  };
+  const backup = settings?.backup;
+  const applied = infra.applied?.commit;
+  const cards = [
+    card("Runtime", [
+      ["Version", code(view.version)],
+      ...(view.latest ? [["Latest release", code(view.latest)]] : []),
+      ["Docker", statusHtml(view.runtime_error ? { tone: "bad", label: "Unavailable" } : { tone: "good", label: "Reachable" })],
+      ["Automatic updates", settings ? (settings.automatic_updates ? "Enabled" : disabled) : unknown],
+      ...(view.busy ? [["Current task", escape(view.busy)]] : []),
+    ]),
+    card("Dashboard", [
+      ["Hostname", view.domain ? code(view.domain) : '<span class="muted">Local only</span>'],
+      ["Sign-in", ({ access: "Cloudflare Access", password: "Password", open: "Open" })[auth.mode] || unknown],
+      ["Cloudflare Access", statusHtml(access[auth.access] || { tone: "muted", label: "Checking" })],
+      ["Cloudflare Tunnel", view.tunnel_error ? statusHtml({ tone: "bad", label: "Sync failed" })
+        : (settings?.tunnel_name ? code(settings.tunnel_name) : unset)],
+    ]),
+    card("Infra sync", [
+      ["Source", github(repo)],
+      ...(/^[\w.-]+\/[\w.-]+$/.test(repo) ? [["Branch", code(branch || "main")]] : []),
+      ["Status", statusHtml(syncStatus(infra))],
+      ...(infra.applied ? [["Last applied", applied ? github(repo, applied) : calendarTime(infra.applied.at, new Date())]] : []),
+      ...(infra.commit && infra.commit !== applied ? [["Fetched commit", github(repo, infra.commit)]] : []),
+      ...(infra.synced_at ? [["Last checked", calendarTime(infra.synced_at, new Date())]] : []),
+    ]),
+    card("Schedules", [
+      ["Server time zone", settings ? escape(settings.timezone) : unknown],
+      ["Image updates", settings ? code(settings.image_check_schedule) : unknown],
+      ["Cleanup", settings ? (settings.cleanup_schedule ? code(settings.cleanup_schedule) : disabled) : unknown],
+      ["R2 backups", backup ? code(backup.bucket + (backup.prefix ? "/" + backup.prefix : "")) : unset],
+      ...(backup ? [["Default backup", code(backup.schedule)]] : []),
+    ]),
+  ];
+  updateHtml($("status-content"), `<div class="system-grid">${cards.join("")}</div>`);
 }
 
 const routeLink = (url) => url.startsWith("*.") ? escape(url) :

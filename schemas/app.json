@@ -75,6 +75,43 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "AccessSpec": {
+      "description": "Cloudflare Access configuration for preview.",
+      "type": "object",
+      "properties": {
+        "allow_emails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "application_id": {
+          "description": "Existing Cloudflare Access application to compare for adoption.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protect": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "public_paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allow_emails",
+        "protect"
+      ]
+    },
     "BackupMode": {
       "description": "How to get a consistent copy of the volumes.",
       "oneOf": [
@@ -153,6 +190,16 @@
     "RawDomainFull": {
       "type": "object",
       "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccessSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "host": {
           "type": "string"
         },

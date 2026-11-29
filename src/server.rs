@@ -307,8 +307,21 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     let invalid: Vec<Value> =
         config.iter().flat_map(|c| &c.invalid).map(|(name, error)| json!({ "name": name, "error": error })).collect();
     let infra = ctx.infra.lock().unwrap().clone();
-    let applied = ctx.state(|s| s.infra_applied.clone());
+    let (applied, tunnel_name) = ctx.state(|s| (s.infra_applied.clone(), s.tunnel.as_ref().map(|t| t.name.clone())));
     let me = ctx.self_status.lock().unwrap().clone();
+    // Expose only the effective settings needed by the dashboard.
+    let settings = config.as_ref().map(|c| {
+        json!({
+            "automatic_updates": c.self_update,
+            "image_check_schedule": c.image_check,
+            "cleanup_schedule": c.cleanup,
+            "timezone": chrono::Local::now().format("%Z").to_string(),
+            "tunnel_name": tunnel_name,
+            "backup": c.backup.as_ref().map(|backup| json!({
+                "bucket": backup.bucket, "prefix": backup.prefix, "schedule": backup.schedule,
+            })),
+        })
+    });
     Json(json!({
         "version": me.version,
         "latest": me.latest,
@@ -317,8 +330,10 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
             "result": infra.result, "applied": applied, "review_required": infra.review_required,
+            "access_preview_only": infra.access_preview_only,
         },
         "runtime_error": runtime_error,
+        "settings": settings,
         "domain": config.as_ref().and_then(|c| c.dashboard.domain.clone()),
         "auth": {
             "mode": config.as_ref().map(|c| c.dashboard.auth),

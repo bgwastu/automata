@@ -20,7 +20,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{AccessSpec, Config};
 use crate::ctx::Ctx;
 use crate::session;
 use crate::tunnel::{self, Api};
@@ -129,6 +129,9 @@ struct Org {
 
 #[derive(Deserialize)]
 struct Application {
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     aud: Option<String>,
     domain: Option<String>,
     #[serde(default)]
@@ -136,6 +139,153 @@ struct Application {
     destinations: Option<Vec<Destination>>,
     #[serde(default)]
     policies: Vec<Policy>,
+}
+
+#[derive(Serialize)]
+pub struct AccessPreview {
+    hostname: String,
+    protect: Vec<String>,
+    public_paths: Vec<String>,
+    allowed_count: usize,
+    status: &'static str,
+    detail: String,
+}
+
+pub async fn preview(ctx: &Ctx, config: &Config) -> Vec<AccessPreview> {
+    let policies = config.apps.iter().flat_map(|app| app.access.iter());
+    if policies.clone().next().is_none() {
+        return Vec::new();
+    }
+    let inventory = inventory(ctx, config).await;
+    policies
+        .map(|(host, policy)| {
+            let (status, detail) = match &inventory {
+                Ok((_, apps)) => compare_policy(host, policy, apps),
+                Err(error) => ("Unavailable", format!("{error:#}")),
+            };
+            AccessPreview {
+                hostname: host.clone(),
+                protect: policy.protect.clone(),
+                public_paths: policy.public_paths.clone(),
+                allowed_count: policy.allow_emails.len(),
+                status,
+                detail,
+            }
+        })
+        .collect()
+}
+
+fn location_parts(location: &str) -> (&str, &str) {
+    let uri = location.trim_start_matches("https://").trim_start_matches("http://");
+    uri.split_once('/').unwrap_or((uri, ""))
+}
+
+fn overlaps(pattern: &str, host: &str) -> bool {
+    let mut pattern = pattern.split('.');
+    let mut host = host.split('.');
+    loop {
+        match (pattern.next(), host.next()) {
+            (None, None) => return true,
+            (Some(pattern), Some(host)) => {
+                let pattern = pattern.to_ascii_lowercase();
+                let Some((prefix, suffix)) = pattern.split_once('*') else {
+                    if pattern == host {
+                        continue;
+                    }
+                    return false;
+                };
+                if host.strip_prefix(prefix).is_none_or(|tail| !tail.ends_with(suffix)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'static str, String) {
+    let found: Vec<_> =
+        apps.iter().filter(|app| app.locations().any(|location| overlaps(location_parts(location).0, host))).collect();
+    let Some(id) = &spec.application_id else {
+        return match found.as_slice() {
+            [] => ("Proposed application", "No existing Cloudflare application covers this hostname.".into()),
+            [app] if app.id.is_some() => (
+                "Existing application",
+                format!("Set application_id to {} to preview adoption.", app.id.as_deref().unwrap_or_default()),
+            ),
+            _ => ("Conflict", "Overlapping Cloudflare applications need to be resolved before adoption.".into()),
+        };
+    };
+    let [app] = found.as_slice() else {
+        return (
+            "Conflict",
+            "The specified application must be the only Cloudflare application covering this hostname.".into(),
+        );
+    };
+    if app.id.as_ref() != Some(id)
+        || app.kind.as_deref() != Some("self_hosted")
+        || app.locations().any(|location| !location_parts(location).0.eq_ignore_ascii_case(host))
+    {
+        return (
+            "Conflict",
+            "The application ID must refer to a self-hosted application dedicated to this hostname.".into(),
+        );
+    }
+    let [rule] = app.policies.as_slice() else {
+        return ("Needs review", "The existing application needs a single email Allow policy for comparison.".into());
+    };
+    let emails: Option<Vec<_>> = rule
+        .include
+        .iter()
+        .map(|entry| {
+            if entry.as_object()?.len() != 1 {
+                return None;
+            }
+            entry.get("email")?.get("email")?.as_str()
+        })
+        .collect();
+    let Some(mut emails) = emails.filter(|emails| {
+        !emails.is_empty()
+            && rule.decision.as_deref() == Some("allow")
+            && rule.require.is_empty()
+            && rule.exclude.is_empty()
+    }) else {
+        return ("Needs review", "The existing application uses rules beyond an email allowlist.".into());
+    };
+    emails.sort_unstable();
+    let mut protect: Vec<_> = app
+        .locations()
+        .map(|location| match location_parts(location).1 {
+            "" | "*" => "/".to_string(),
+            path => format!("/{path}"),
+        })
+        .collect();
+    protect.sort();
+    protect.dedup();
+    let mut public_paths: Vec<_> = app
+        .destinations
+        .iter()
+        .flatten()
+        .flat_map(|dest| dest.overrides.iter())
+        .filter(|rule| rule.behavior == "public")
+        .map(|rule| rule.path_pattern.as_str())
+        .collect();
+    public_paths.sort_unstable();
+    public_paths.dedup();
+    if protect == spec.protect && public_paths == spec.public_paths && emails == spec.allow_emails {
+        ("Rules match", "The observed paths and email allowlist match this proposal.".into())
+    } else {
+        let added = spec.allow_emails.iter().filter(|email| !emails.contains(&email.as_str())).count();
+        let removed = emails.iter().filter(|email| !spec.allow_emails.iter().any(|allowed| allowed == **email)).count();
+        (
+            "Rules differ",
+            format!(
+                "Cloudflare currently protects {}. Public paths: {}. Email allowlist: {added} added, {removed} removed.",
+                protect.join(", "),
+                if public_paths.is_empty() { "none".into() } else { public_paths.join(", ") },
+            ),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,8 +377,7 @@ fn observe(apps: Option<&[Application]>, host: &str) -> RouteStatus {
     let mut matches = BTreeMap::new();
     for app in apps {
         for location in app.locations() {
-            let uri = location.trim_start_matches("https://").trim_start_matches("http://");
-            let (pattern, path) = uri.split_once('/').unwrap_or((uri, ""));
+            let (pattern, path) = location_parts(location);
             let Some(exact) = host_specificity(pattern, host) else { continue };
             let path = match path {
                 "" | "*" => "/".to_string(),
@@ -440,6 +589,34 @@ mod tests {
         assert_eq!(observe(Some(&apps), "deep.a.example.org").status, Protection::NoApplication);
         assert_eq!(observe(None, "usagi.example.org").status, Protection::Unknown);
         assert_eq!(observe(Some(&apps), "another.example.org").status, Protection::Protected);
+    }
+
+    #[test]
+    fn preview_requires_an_explicit_id_and_flags_overlapping_apps() {
+        let id = "12f3c9a0-3333-4444-5555-000000000001";
+        let mut proposal = AccessSpec {
+            allow_emails: vec!["owner@example.org".into()],
+            protect: vec!["/".into()],
+            public_paths: vec!["/api".into(), "/api/*".into()],
+            application_id: None,
+        };
+        let apps: Vec<Application> = serde_json::from_value(json!([
+            {"id":id,"type":"self_hosted","destinations":[{"uri":"usagi.example.org",
+                "overrides":[{"behavior":"public","path_pattern":"/api/*"},{"behavior":"public","path_pattern":"/api"}]}],
+             "policies":[{"decision":"allow","include":[{"email":{"email":"owner@example.org"}}]}]},
+            {"domain":"u*.example.org/admin","policies":[{"decision":"allow"}]}
+        ])).unwrap();
+        assert_eq!(compare_policy("usagi.example.org", &proposal, &[]).0, "Proposed application");
+        assert_eq!(compare_policy("usagi.example.org", &proposal, &apps[..1]).0, "Existing application");
+        assert_eq!(compare_policy("usagi.example.org", &proposal, &apps).0, "Conflict");
+        proposal.application_id = Some(id.into());
+        assert_eq!(compare_policy("usagi.example.org", &proposal, &apps[..1]).0, "Rules match");
+        proposal.public_paths.pop();
+        let (status, detail) = compare_policy("usagi.example.org", &proposal, &apps[..1]);
+        assert_eq!(status, "Rules differ");
+        assert!(detail.contains("/api/*"));
+        proposal.application_id = Some("12f3c9a0-3333-4444-5555-000000000002".into());
+        assert_eq!(compare_policy("usagi.example.org", &proposal, &apps[..1]).0, "Conflict");
     }
 
     #[test]

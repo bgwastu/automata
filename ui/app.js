@@ -1,4 +1,4 @@
-import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
+import { $, appLink, renderAccessPreview, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, renderSystemStatus, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
 import { dismissToast, toast } from "/api/dashboard/toast.js";
@@ -17,7 +17,7 @@ let stale = false;
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const tab = hash.get("view");
-  return { name: hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container") };
+  return { name: hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container"), systemStatus: location.hash === "#status" };
 }
 
 function navigate(hash, focus = false) {
@@ -25,7 +25,8 @@ function navigate(hash, focus = false) {
   if (location.hash !== hash) history.pushState(null, "", hash || location.pathname + location.search);
   render();
   if (focus) {
-    const target = route().name ? (current ? $("app-name") : $("unavailable")) : $("apps-title");
+    const { name, systemStatus } = route();
+    const target = systemStatus ? $("status-title") : name ? (current ? $("app-name") : $("unavailable")) : $("apps-title");
     target.focus();
     window.scrollTo(0, 0);
   }
@@ -46,12 +47,16 @@ function orderedApps() {
 }
 
 function render() {
-  const { name, tab, container } = route();
+  const { name, tab, container, systemStatus } = route();
+  $("system-status").hidden = !systemStatus;
+  $("inventory").hidden = !!name || systemStatus;
+  $("home-link").hidden = !name && !systemStatus;
+  if (systemStatus) $("status-link").setAttribute("aria-current", "page");
+  else $("status-link").removeAttribute("aria-current");
   if (!view) {
-    $("inventory").hidden = !!name;
     $("workspace-loading").hidden = !name;
-    $("home-link").hidden = !name;
     if (name) updateHtml($("workspace-loading"), stale ? '<p class="empty">Could not load the app. Retrying…</p>' : skeleton("Loading app details"));
+    if (systemStatus) updateHtml($("status-content"), stale ? '<p class="empty">Could not load status. Retrying…</p>' : skeleton("Loading system status"));
     $("inventory-loading").hidden = stale;
     $("empty").hidden = !stale;
     $("empty").textContent = stale ? "Could not load apps. Retrying…" : "";
@@ -64,12 +69,12 @@ function render() {
   activeView = views.includes(tab) && (tab !== "backups" || current?.backup) ? tab : "overview";
 
   renderHeader(view);
-  if (!name) renderApps(apps, view);
-  $("inventory").hidden = !!name;
+  if (systemStatus) renderSystemStatus(view);
+  else if (!name) renderApps(apps, view);
   const pending = view.infra.requested > view.infra.completed || syncRequest > view.infra.completed;
   $("sync").disabled = actionPending || pending;
   $("sync-preview").disabled = actionPending || pending;
-  $("sync-label").textContent = pending ? "Syncing…" : "Sync";
+  $("sync-label").textContent = pending ? "Syncing…" : view.infra.access_preview_only ? "Review sync" : "Sync";
   if (syncRequest !== undefined && view.infra.completed >= syncRequest) {
     syncRequest = undefined;
     const applied = view.infra.applied?.commit?.slice(0, 7);
@@ -83,7 +88,6 @@ function render() {
   }
   $("workspace").hidden = !current;
   $("unavailable").hidden = !name || !!current;
-  $("home-link").hidden = !name;
   if (name && !current) $("unavailable").textContent = `App “${name}” is unavailable.`;
 
   const id = activeView === "logs" ? container : null;
@@ -269,6 +273,7 @@ async function previewSync() {
   apply.hidden = true;
   note.hidden = true;
   changes.replaceChildren();
+  renderAccessPreview([]);
   $("sync-review-loading").hidden = false;
   dialog.showModal();
   try {
@@ -285,11 +290,14 @@ async function previewSync() {
       li.textContent = `${labels[change.operation] || change.operation} · ${change.subject} · ${change.detail}`;
       return li;
     }));
-    note.textContent = syncPlan.review_required
+    renderAccessPreview(syncPlan.access || []);
+    note.textContent = syncPlan.access_preview_only
+      ? "This version can preview Access policies. Remove the proposed access settings to sync this config."
+      : syncPlan.review_required
       ? "Applying this sync will remove the apps or routes listed below."
       : syncPlan.changes.length ? "Changes found in the latest config." : "No pending changes.";
     note.hidden = false;
-    apply.hidden = !syncPlan.changes.length;
+    apply.hidden = syncPlan.access_preview_only || !syncPlan.changes.length;
     apply.classList.toggle("danger", syncPlan.review_required);
   } catch (error) {
     note.textContent = error.message;
@@ -303,7 +311,7 @@ async function previewSync() {
 
 async function sync(approved) {
   if ($("sync").disabled) return;
-  if (view.infra.review_required && !approved) return previewSync();
+  if (view.infra.access_preview_only || (view.infra.review_required && !approved)) return previewSync();
   actionPending = true;
   render();
   try {
@@ -332,7 +340,7 @@ $("sync").addEventListener("click", () => sync());
 $("sync-preview").addEventListener("click", previewSync);
 $("sync-review-close").addEventListener("click", () => $("sync-review").close());
 $("sync-review-apply").addEventListener("click", () => {
-  if (!syncPlan?.changes.length) return;
+  if (!syncPlan?.changes.length || syncPlan.access_preview_only) return;
   $("sync-review").close();
   sync(syncPlan.id);
 });
@@ -402,7 +410,9 @@ document.addEventListener("keydown", (event) => {
     $("app-actions").querySelector("summary").focus();
     return;
   }
-  if (key === "Escape" && route().name) navigate("", true);
+  const { name, systemStatus } = route();
+  if (key === "Escape" && (name || systemStatus)) return navigate("", true);
+  if (systemStatus) return;
   if (key === "s") sync();
   if (key === "r") appAction("restart", "Restart requested.");
   if (key === "b" && current?.backup) appAction("backup", "Backup requested.");
