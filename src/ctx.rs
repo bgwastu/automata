@@ -37,7 +37,7 @@ pub struct AppState {
     pub rollback_hold: bool,
     pub pending_deployment: Option<crate::history::Deployment>,
     pub pending_restore: Option<crate::backup::PendingRestore>,
-    /// A rev that failed to deploy. Reconcile skips it until the rev changes or someone presses sync.
+    /// A rev that failed to deploy. Reconcile skips it until the rev changes or an operator requests a sync.
     pub failed: Option<String>,
     pub error: Option<String>,
     pub backup: Option<Outcome>,

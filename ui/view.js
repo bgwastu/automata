@@ -48,7 +48,7 @@ const markup = new WeakMap();
 export function updateHtml(node, html) {
   if (markup.get(node) === html) return;
   const active = document.activeElement;
-  const focusKey = (item) => item.getAttribute("href") || item.dataset.restore || item.dataset.rollback || item.parentElement?.dataset.event;
+  const focusKey = (item) => item.getAttribute("href") || item.parentElement?.dataset.event;
   const key = active && node.contains(active) && focusKey(active);
   const expanded = new Set([...node.querySelectorAll("details[data-event][open]")].map((item) => item.dataset.event));
   node.innerHTML = html;
@@ -68,19 +68,6 @@ function syncStatus(infra) {
   if (infra.result === false) return { tone: "bad", label: "Sync incomplete" };
   if (infra.result === true) return { tone: "good", label: "Synced" };
   return { tone: "muted", label: "Waiting for first sync" };
-}
-
-export function renderAccessPreview(entries) {
-  $("sync-review-access").hidden = !entries.length;
-  updateHtml($("sync-access-list"), entries.map(entry => `<li>
-    <strong>${escape(entry.hostname)}</strong> <span class="pill">${escape(entry.status)}</span>
-    <dl>
-      <dt>Protect</dt><dd>${entry.protect[0] === "/" ? "Whole hostname" : entry.protect.map(p => `<code>${escape(p)}</code>`).join(", ")}</dd>
-      <dt>Public paths</dt><dd>${entry.public_paths.map(p => `<code>${escape(p)}</code>`).join(", ") || "None"}</dd>
-      <dt>Allowed emails</dt><dd>${escape(entry.allowed_count)}</dd>
-    </dl>
-    <p>${escape(entry.detail)}</p>
-  </li>`).join(""));
 }
 
 export function renderHeader(view) {
@@ -150,6 +137,7 @@ export function renderSystemStatus(view) {
       ["Source", github(repo)],
       ...(/^[\w.-]+\/[\w.-]+$/.test(repo) ? [["Branch", code(branch || "main")]] : []),
       ["Status", statusHtml(syncStatus(infra))],
+      ...(infra.review_required && !infra.access_blocked ? [["Next step", "Review and approve the pending sync on the server."]] : []),
       ...(infra.applied ? [["Last applied", applied ? github(repo, applied) : calendarTime(infra.applied.at, new Date())]] : []),
       ...(infra.commit && infra.commit !== applied ? [["Fetched commit", github(repo, infra.commit)]] : []),
       ...(infra.synced_at ? [["Last checked", calendarTime(infra.synced_at, new Date())]] : []),
@@ -213,12 +201,19 @@ export function renderApps(apps, view) {
   });
   for (const row of existing.values()) row.remove();
   if (list.contains(focus) && document.activeElement !== focus) focus.focus({ preventScroll: true });
-  $("app-summary").textContent = attention ? `${attention} need attention` : "";
+  const summary = [
+    apps.length && apps.length < view.apps.length ? `${apps.length} of ${view.apps.length} apps` : "",
+    attention ? `${attention} need attention` : "",
+  ].filter(Boolean).join(" · ");
+  const appSummary = $("app-summary");
+  if (appSummary.textContent !== summary) appSummary.textContent = summary;
   $("inventory-loading").hidden = true;
   $("infra-strip").hidden = false;
   $("app-table").hidden = !apps.length;
-  $("empty").hidden = !!apps.length;
-  $("empty").textContent = "No apps yet. Add an app under apps/ in the infra repository.";
+  const empty = $("empty");
+  const message = view.apps.length ? "No apps match your search." : "No apps yet. Add an app under apps/ in the infra repository.";
+  if (empty.textContent !== message) empty.textContent = message;
+  empty.hidden = !!apps.length;
 }
 
 export function renderLogContainers(app, selected) {
@@ -320,15 +315,14 @@ export function renderBackupSummary({ last, next, schedule }) {
   </div>`);
 }
 
-export function renderSnapshots(list, readOnly = false) {
+export function renderSnapshots(list) {
   const size = (bytes) => bytes == null ? "—" : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
   const rows = list.map((item) => `<tr role="row">
     <td class="snapshot-created" role="cell">${calendarTime(item.time)}</td>
     <td class="snapshot-tier" role="cell">${escape(item.id.split("/")[0])}</td>
-    <td class="snapshot-size" role="cell">${size(item.size)}</td>
-    ${readOnly ? "" : `<td class="snapshot-action" role="cell"><button type="button" data-restore="${escape(item.id)}">Restore…</button></td>`}</tr>`);
+    <td class="snapshot-size" role="cell">${size(item.size)}</td></tr>`);
   updateHtml($("snapshot-list"), rows.length ? `<table class="snapshot-table" role="table" aria-label="Backup snapshots">
-    <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th>${readOnly ? "" : '<th class="snapshot-action" scope="col">Action</th>'}</tr></thead>
+    <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th></tr></thead>
     <tbody role="rowgroup">${rows.join("")}</tbody></table>` :
     '<p class="muted">No snapshots yet.</p>');
 }
@@ -339,7 +333,7 @@ export function snapshotMessage(message, tone) {
 
 const deployKind = { imported: "Existing release", deploy: "Deploy", image_update: "Image update", rollback: "Rollback" };
 
-export function renderDeployments(entries, api, readOnly = false) {
+export function renderDeployments(entries, api) {
   const rows = entries.map((entry) => {
     const outcome = entry.active ? "Running" : entry.error ? "Failed" : "Succeeded";
     const tone = entry.error ? "bad" : entry.active ? "good" : "muted";
@@ -351,10 +345,7 @@ export function renderDeployments(entries, api, readOnly = false) {
           <span class="${tone}">${outcome}</span>
           <div class="muted">${calendarTime(entry.at)}</div>
         </div>
-        <div class="deployment-actions">
-          ${entry.has_logs ? `<a href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">Deploy logs</a>` : ""}
-          ${entry.can_rollback && !readOnly ? `<button type="button" data-rollback="${escape(entry.id)}" data-rev="${escape(entry.rev)}">Roll back</button>` : ""}
-        </div>
+        ${entry.has_logs ? `<a href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">Deploy logs</a>` : ""}
       </div>
       ${entry.error ? `<p class="bad deployment-error">${escape(entry.error)}</p>` : ""}
       ${images || entry.commit || entry.infra_commit ? `<details>

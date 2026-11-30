@@ -52,7 +52,6 @@ SOFTWARE.
     <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="sprite" aria-hidden="true">
       <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /> <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /> <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
       <symbol id="i-git" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" /> <circle cx="18" cy="6" r="3" /> <circle cx="6" cy="18" r="3" /> <path d="M18 9a9 9 0 0 1-9 9" /></symbol>
-      <symbol id="i-sync" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /> <path d="M21 3v5h-5" /> <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /> <path d="M8 16H3v5" /></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
       <symbol id="i-warning" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /> <path d="M12 9v4" /> <path d="M12 17h.01" /></symbol>
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <polyline points="12 6 12 12 16 14" /></symbol>
@@ -91,12 +90,12 @@ SOFTWARE.
         <header class="page-heading">
           <div>
             <h1 id="apps-title" tabindex="-1">Apps</h1>
-            <p id="app-summary" class="subheading"></p>
+            <p id="app-summary" class="subheading" role="status"></p>
           </div>
-          <div class="button-group">
-            <button id="sync-preview" type="button" disabled>Preview changes</button>
-            <button id="sync" class="primary" type="button" disabled><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg><span id="sync-label">Sync</span></button>
-          </div>
+          <label class="app-search" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+            <input id="app-search" type="search" placeholder="Search apps" aria-label="Search apps by name or hostname" />
+          </label>
         </header>
         <div id="infra-strip" class="infra-strip" hidden>
           <div class="repo-line"><svg class="icon" aria-hidden="true"><use href="#i-git"/></svg><span id="infra"></span></div>
@@ -161,13 +160,6 @@ SOFTWARE.
             <h1 id="app-name" tabindex="-1"></h1>
             <div id="app-status" class="subheading"></div>
           </div>
-          <details id="app-actions" class="app-actions">
-            <summary>Actions<svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
-            <div class="action-list">
-              <button id="restart" type="button"><svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>Restart</button>
-              <button id="backup" type="button"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Back up now</button>
-            </div>
-          </details>
         </header>
         <section id="app-error" class="incident" aria-labelledby="incident-title" hidden>
           <strong id="incident-title"></strong>
@@ -207,10 +199,7 @@ SOFTWARE.
           <div id="snapshot-list"></div>
         </section>
         <section id="deployments" class="snapshots" aria-label="Deployments" hidden>
-          <div id="rollback-hold" class="rollback-hold" hidden>
-            <p>Automatic deploys and image updates are paused for this app.</p>
-            <button id="resume-deploys" type="button">Resume automatic deploys</button>
-          </div>
+          <p id="rollback-hold" class="rollback-hold" hidden>Automatic deploys and image updates are paused for this app.</p>
           <div id="deployment-list"></div>
         </section>
         <section id="jobs" class="snapshots" aria-label="Jobs" hidden>
@@ -225,31 +214,7 @@ SOFTWARE.
           </details>
           <div id="activity-list"></div>
         </section>
-        <dialog id="snapshot-choices" aria-labelledby="snapshot-choice-title">
-          <h2 id="snapshot-choice-title">Restore snapshot</h2>
-          <p id="snapshot-choice-id"></p>
-          <p>Test a disposable copy, or stop the app and restore its volumes.</p>
-          <div class="button-group">
-            <button id="snapshot-choice-close" type="button">Close</button>
-            <button id="snapshot-test" type="button">Test restore</button>
-            <button id="snapshot-apply" class="danger" type="button">Restore to app</button>
-          </div>
-        </dialog>
       </section>
-      <dialog id="sync-review" aria-labelledby="sync-review-title">
-        <h2 id="sync-review-title">Preview sync</h2>
-        <div id="sync-review-loading" hidden></div>
-        <p id="sync-review-note"></p>
-        <ul id="sync-review-list"></ul>
-        <section id="sync-review-access" aria-labelledby="sync-access-title" hidden>
-          <h3 id="sync-access-title">Cloudflare Access preview</h3>
-          <ul id="sync-access-list" class="access-preview-list"></ul>
-        </section>
-        <div class="button-group">
-          <button id="sync-review-close" type="button">Close</button>
-          <button id="sync-review-apply" class="primary" type="button" hidden>Apply sync</button>
-        </div>
-      </dialog>
       <p id="unavailable" class="unavailable" tabindex="-1" hidden></p>
     </main>
     <footer class="shell footer">

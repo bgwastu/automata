@@ -84,7 +84,7 @@ To publish the dashboard, add `dashboard.domain` to the root YAML. Keep `auth: p
 
 To publish the sample app, add `domains: [whoami.example.com]` to its YAML. Routes use the main service by default. Specify another with `{ host: api.example.com, service: api, port: 8080 }`.
 
-Use **Preview changes** to check the deployment and route changes. Restart the service if you changed `/etc/automata/env` so it reads the new settings.
+Check the dashboard’s **Status** page for sync progress and the app’s **Overview** for its published routes. Restart the service if you changed `/etc/automata/env` so it reads the new settings.
 
 ## Encrypt secrets
 
@@ -120,27 +120,72 @@ domains:
 
 `protect: ["/"]` covers the entire hostname. List sections such as `/admin` to scope protection. Specify both `/api` and `/api/*` for the endpoint and its subpaths. Routes without `access` can still use policies managed in Cloudflare.
 
-Grant the account-scoped **Access Apps and Policies Write** permission to the existing `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. **Preview changes** shows what Git proposes, and **Apply sync** confirms policy creation, adoption, edits, and retirement. Automata verifies the policy before publishing a newly protected route.
+Grant the account-scoped **Access Apps and Policies Write** permission to the existing `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. Policy creation, adoption, edits, and retirement require [approval on the server](#approve-an-infra-sync). Automata verifies the policy before publishing a newly protected route.
 
 To adopt an existing application, set `application_id` to its Cloudflare ID. It must cover only this hostname and already match the proposed paths and inline email allowlist. Resolve overlapping applications in Cloudflare before adopting. Automata keeps its own dashboard’s Access application outside this feature.
 
 Automata checks managed policies during sync and repairs drift against the last approved policy. **App → Overview → Routes** shows ownership, and **Status** and **Activity** show checks and repairs. If Automata detects lost protection and cannot repair it, it attempts to pause the affected route through the tunnel. Cloudflare API outages can delay verification, repairs, and route pauses. To pause policy writes while keeping reads and tunnel management, remove the Access write permission from the token.
 
-Remove a managed route and approve the sync to retire management. The Cloudflare Access application remains in place. Include `DATA_DIR/state.json` in host backups to preserve ownership records alongside the Git config.
+Remove a managed route and approve the sync on the server to retire management. The Cloudflare Access application remains in place. Include `DATA_DIR/state.json` in host backups to preserve ownership records alongside the Git config.
 
 ## Back up and restore
 
 Set `backup: { bucket: my-backups }` in the root file and `backup: true` in each app you want backed up. Automata pauses the app while copying its volumes. The default schedule is 03:00 in the host’s time zone. Customize it with `backup.schedule`, `backup.prefix`, and `backup.keep` in the root file. Apps that need a database dump can use a `backup.before` hook with `backup.service`.
 
-In **Backups → Restore…**, choose **Test restore** to extract and check a disposable copy. **Restore to app** stages the backup, saves an undo copy, and checks app health after applying it. Automata attempts recovery from the undo copy if the restore fails or is interrupted.
+The **Backups** tab shows snapshots and backup status. From the server, use `test-restore` to extract and check a disposable copy. Use `restore` to stage the backup, save an undo copy, and check app health after applying it. Automata attempts recovery from the undo copy if the restore fails or is interrupted. Both actions use the [host-only API](#operate-apps).
 
 ## Operate apps
 
-- **Deployments** shows release history and rollback. Automata retains up to five distinct releases. Choose **Resume automatic deploys** after a rollback when you’re ready to follow Git again.
-- **Jobs** shows schedules, run history, and logs. Manage schedules through the authenticated `/api/apps/<app>/jobs` API. Jobs run in one-off containers using a deployed service’s image and volumes.
+The dashboard is read-only. Search the Apps list by app name or hostname.
+
+- **Deployments** shows up to five retained releases and their logs.
+- **Jobs** shows schedules, run history, and logs. Jobs run in one-off containers using a deployed service’s image and volumes.
 - **Activity** shows recent deploys, backups, restores, and job runs. Expand **Task output** to follow the live stream.
 - **Host backups** should include `DATA_DIR/operations.sqlite` for job definitions and run history. Use SQLite’s backup command or copy the database while Automata is stopped.
 - **Updates** use signed releases and are enabled by default. Set `self_update: false` to disable them. The weekly cleanup schedule is configurable through `cleanup`.
+
+Run manual operations on the server over the Unix socket in `DATA_DIR`. The socket is accessible to the service user and root. If your scripts previously sent writes to the dashboard URL, point them at this socket. Run the following in your server shell, adjusting the socket path if you set a custom `DATA_DIR`:
+
+```sh
+operator() {
+  sudo curl -fsS --unix-socket /var/lib/automata/operator.sock "$@"
+}
+
+operator -X POST http://localhost/api/apps/whoami/restart
+```
+
+| Method and path | Operation |
+| --- | --- |
+| `POST /api/sync` | Sync now and retry failed deploys |
+| `POST /api/apps/<app>/restart` | Restart the app |
+| `POST /api/apps/<app>/backup` | Back up the app now |
+| `POST /api/apps/<app>/test-restore?snapshot=<id>` | Test a snapshot from `GET /api/apps/<app>/snapshots` |
+| `POST /api/apps/<app>/restore?snapshot=<id>` | Restore the snapshot to the app |
+| `POST /api/apps/<app>/rollback?deployment=<id>` | Roll back to an eligible release from `GET /api/apps/<app>/deployments` |
+| `POST /api/apps/<app>/resume` | Resume automatic deploys after a rollback |
+| `POST /api/apps/<app>/jobs` | Create a scheduled job |
+| `PATCH /api/apps/<app>/jobs/<id>` | Replace a job’s settings |
+| `DELETE /api/apps/<app>/jobs/<id>` | Delete a scheduled job |
+| `POST /api/apps/<app>/jobs/<id>/run` | Queue a run now |
+| `POST /api/apps/<app>/job-runs/<id>/cancel` | Cancel a run |
+
+Send `Content-Type: application/json` when creating or updating a job. The body includes `name`, `service`, `schedule` (cron), and `command` (an array of arguments). Get job and run IDs from `GET /api/apps/<app>/jobs`. Follow manual app tasks in the dashboard’s **Activity** tab.
+
+### Approve an infra sync
+
+When **Status** shows **Review required**, fetch the plan using the `operator` shell function above:
+
+```sh
+operator http://localhost/api/sync/preview
+```
+
+Review the listed app, route, and Access changes. If `access_blocked` is `true`, resolve the issues in the plan first. To approve the plan you reviewed, substitute its `id` in the following command:
+
+```sh
+operator -X POST 'http://localhost/api/sync?approved=PLAN_ID'
+```
+
+The sync runs in the background. Approval applies to the plan with that ID. If it changes before the sync runs, fetch and review the new plan. Check the dashboard’s **Status** page for the result.
 
 ## Configuration reference
 

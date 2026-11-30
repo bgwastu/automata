@@ -124,15 +124,6 @@ function activity(sample, now) {
   return entries.sort((a, b) => b.at - a.at);
 }
 
-const preview = {
-  id: "demo-preview", commit: nextCommit, review_required: true, access_has_work: true, access_blocked: false,
-  changes: [{ operation: "deploy", subject: "studio-api", detail: "f32b6a1" }],
-  access: [{
-    hostname: "api.studio.example", protect: ["/"], public_paths: ["/health", "/webhooks", "/webhooks/*", "/status"],
-    allowed_count: 2, status: "Update policy", detail: "The sample change adds a public status endpoint.",
-  }],
-};
-
 const text = (body, status = 200) => new Response(body, {
   status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
 });
@@ -162,7 +153,6 @@ export default {
     const url = new URL(request.url);
     const now = Date.now();
     if (url.pathname === "/api/state") return json(status(now));
-    if (url.pathname === "/api/sync/preview") return json(preview);
     if (url.pathname === "/api/events") return new Response(null, { status: 204 });
     const route = /^\/api\/apps\/([a-z0-9-]+)\/(.+)$/.exec(url.pathname);
     const sample = route && samples.find(item => item.name === route[1]);

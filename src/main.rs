@@ -107,6 +107,11 @@ async fn serve() -> Result<()> {
     jobs::recover(&ctx).await?;
     backup::recover(&ctx).await;
     history::recover(&ctx).await;
+    let socket = ctx.data().join("operator.sock");
+    let listener =
+        server::operator_listener(&socket).await.with_context(|| format!("listening on {}", socket.display()))?;
+    let operator = server::operator_router(ctx.clone());
+    tokio::spawn(async move { axum::serve(listener, operator).await });
     tokio::spawn(jobs::run(ctx.clone()));
     tokio::spawn(sched::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));

@@ -1,7 +1,10 @@
-//! The dashboard: one page, a JSON view of everything, live updates over SSE, and a few actions.
+//! The read-only dashboard and the host-only operations API.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileTypeExt;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +18,7 @@ use axum::routing::{get, post};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::config::Auth;
@@ -36,15 +40,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/dashboard/logs.js", get(|| async { asset("text/javascript", include_str!("../ui/logs.js")) }))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
-        .route("/api/sync", post(sync))
-        .route("/api/sync/preview", get(sync_preview))
-        .route("/api/apps/{name}/task", get(task))
-        .route("/api/apps/{name}/logs", get(logs))
-        .route("/api/apps/{name}/snapshots", get(snapshots))
-        .route("/api/apps/{name}/deployments", get(deployments))
-        .route("/api/apps/{name}/deployments/{id}/logs", get(deployment_logs))
-        .route("/api/apps/{name}/{action}", post(action))
-        .merge(crate::jobs_api::routes())
+        .merge(app_reads())
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
@@ -53,6 +49,42 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
             get(|| async { asset("image/png", include_bytes!("../ui/automata-icon.png").as_slice()) }),
         )
         .with_state(ctx)
+}
+
+pub fn operator_router(ctx: Arc<Ctx>) -> Router {
+    app_reads()
+        .route("/api/state", get(state))
+        .route("/api/sync", post(sync))
+        .route("/api/sync/preview", get(sync_preview))
+        .route("/api/apps/{name}/{action}", post(action))
+        .merge(crate::jobs_api::write_routes())
+        .with_state(ctx)
+}
+
+fn app_reads() -> Router<Arc<Ctx>> {
+    Router::new()
+        .route("/api/apps/{name}/task", get(task))
+        .route("/api/apps/{name}/logs", get(logs))
+        .route("/api/apps/{name}/snapshots", get(snapshots))
+        .route("/api/apps/{name}/deployments", get(deployments))
+        .route("/api/apps/{name}/deployments/{id}/logs", get(deployment_logs))
+        .merge(crate::jobs_api::read_routes())
+}
+
+/// Bind inside DATA_DIR, which Ctx makes accessible only to the service user.
+pub async fn operator_listener(path: &FsPath) -> io::Result<UnixListener> {
+    let error = match UnixListener::bind(path) {
+        Err(error) if error.kind() == ErrorKind::AddrInUse => error,
+        result => return result,
+    };
+    // An unclean shutdown can leave the socket file behind.
+    if std::fs::symlink_metadata(path)?.file_type().is_socket()
+        && UnixStream::connect(path).await.is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+    {
+        std::fs::remove_file(path)?;
+        return UnixListener::bind(path);
+    }
+    Err(error)
 }
 
 fn asset(kind: &'static str, body: impl IntoResponse) -> Response {
@@ -70,7 +102,7 @@ struct User(Option<String>);
 /// - `password`: everything but the login page needs a session from DASHBOARD_PASSWORD.
 /// - `open`: anyone who can reach the dashboard. Only on purpose.
 ///
-/// Writes also need a header a cross-site form cannot send.
+/// Signing out needs a header a cross-site form cannot send.
 async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
     // Until the infra repo is read there is no way to know what is required.
     let Some(config) = ctx.config() else {
@@ -134,10 +166,7 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
             }
         },
     };
-    if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
-        && path != "/login"
-        && !req.headers().contains_key("x-automata")
-    {
+    if path == "/logout" && req.method() == Method::POST && !req.headers().contains_key("x-automata") {
         return StatusCode::FORBIDDEN.into_response();
     }
     req.extensions_mut().insert(User(user));
@@ -599,4 +628,98 @@ async fn action(
             .into_response();
     }
     StatusCode::ACCEPTED.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config::{self, Env};
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_reads_and_host_only_writes() {
+        let dir = TestDir(std::env::temp_dir().join(format!("automata-http-{}", std::process::id())));
+        fs::create_dir(&dir.0).unwrap();
+        fs::create_dir_all(dir.0.join("apps/sample")).unwrap();
+        fs::write(dir.0.join("automata.yml"), "dashboard: { auth: open }\n").unwrap();
+        fs::write(dir.0.join("apps/sample/automata.yml"), "image: traefik/whoami:latest\nport: 80\n").unwrap();
+        let ctx = Ctx::new(Env {
+            data: dir.0.join("data"),
+            infra: dir.0.display().to_string(),
+            port: 0,
+            github_token: None,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(config::load(&dir.0).unwrap()));
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", tcp.local_addr().unwrap());
+        let dashboard = router(ctx.clone());
+        let web_task = tokio::spawn(async move { axum::serve(tcp, dashboard).await.unwrap() });
+        let web = reqwest::Client::builder().no_proxy().build().unwrap();
+        let jobs = "/api/apps/sample/jobs";
+        assert_eq!(web.get(format!("{origin}{jobs}")).send().await.unwrap().status(), StatusCode::OK);
+
+        for (method, path) in [
+            (Method::GET, "/api/sync/preview"),
+            (Method::POST, "/api/sync"),
+            (Method::POST, "/api/apps/sample/restart"),
+            (Method::POST, "/api/apps/sample/backup"),
+            (Method::POST, "/api/apps/sample/restore?snapshot=example"),
+            (Method::POST, "/api/apps/sample/test-restore?snapshot=example"),
+            (Method::POST, "/api/apps/sample/rollback?deployment=example"),
+            (Method::POST, "/api/apps/sample/resume"),
+            (Method::POST, jobs),
+            (Method::PATCH, "/api/apps/sample/jobs/1"),
+            (Method::DELETE, "/api/apps/sample/jobs/1"),
+            (Method::POST, "/api/apps/sample/jobs/1/run"),
+            (Method::POST, "/api/apps/sample/job-runs/1/cancel"),
+        ] {
+            let response =
+                web.request(method, format!("{origin}{path}")).header("x-automata", "1").send().await.unwrap();
+            assert!(matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{path}");
+        }
+        assert_eq!(ctx.infra.lock().unwrap().requested, 0);
+
+        let socket = ctx.data().join("operator.sock");
+        drop(operator_listener(&socket).await.unwrap());
+        let unix = operator_listener(&socket).await.unwrap();
+        assert_eq!(operator_listener(&socket).await.unwrap_err().kind(), ErrorKind::AddrInUse);
+        let operator = operator_router(ctx.clone());
+        let operator_task = tokio::spawn(async move { axum::serve(unix, operator).await.unwrap() });
+        let host = reqwest::Client::builder().unix_socket(socket).build().unwrap();
+        let preview: Value = host
+            .get("http://localhost/api/sync/preview")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let plan = preview["id"].as_str().unwrap();
+        let sync = host.post(format!("http://localhost/api/sync?approved={plan}")).send().await.unwrap();
+        assert_eq!(sync.status(), StatusCode::ACCEPTED);
+        assert_eq!(ctx.infra.lock().unwrap().approval.as_deref(), Some(plan));
+
+        let spec = json!({ "name": "sample job", "service": "web", "schedule": "0 * * * *", "command": ["true"] });
+        let create = host.post(format!("http://localhost{jobs}")).json(&spec).send().await.unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        assert_eq!(ctx.operations.jobs("sample").unwrap().len(), 1);
+
+        operator_task.abort();
+        web_task.abort();
+    }
 }

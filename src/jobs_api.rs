@@ -1,4 +1,4 @@
-//! Dashboard jobs and activity endpoints. They use the dashboard's existing authentication.
+//! Job and activity endpoints for the dashboard and host operator API.
 
 use std::sync::Arc;
 
@@ -16,14 +16,19 @@ use crate::operations::{Activity, Edit, JobSpec};
 
 type Ctxt = State<Arc<Ctx>>;
 
-pub fn routes() -> Router<Arc<Ctx>> {
+pub fn read_routes() -> Router<Arc<Ctx>> {
     Router::new()
         .route("/api/apps/{app}/activity", get(activity))
-        .route("/api/apps/{app}/jobs", get(list).post(create))
+        .route("/api/apps/{app}/jobs", get(list))
+        .route("/api/apps/{app}/job-runs/{id}/logs", get(logs))
+}
+
+pub fn write_routes() -> Router<Arc<Ctx>> {
+    Router::new()
+        .route("/api/apps/{app}/jobs", post(create))
         .route("/api/apps/{app}/jobs/{id}", patch(update).delete(delete))
         .route("/api/apps/{app}/jobs/{id}/run", post(run))
         .route("/api/apps/{app}/job-runs/{id}/cancel", post(cancel))
-        .route("/api/apps/{app}/job-runs/{id}/logs", get(logs))
 }
 
 #[derive(Debug)]
