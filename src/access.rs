@@ -159,18 +159,6 @@ struct Application {
     same_site_cookie_attribute: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct AccessPreview {
-    hostname: String,
-    protect: Vec<String>,
-    public_paths: Vec<String>,
-    allowed_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    shared_policy: Option<String>,
-    status: &'static str,
-    detail: String,
-}
-
 fn location_parts(location: &str) -> (&str, &str) {
     let uri = location.trim_start_matches("https://").trim_start_matches("http://");
     uri.split_once('/').unwrap_or((uri, ""))
@@ -207,7 +195,7 @@ fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'sta
             [] => ("Proposed application", "No existing Cloudflare application covers this hostname.".into()),
             [app] if app.id.is_some() => (
                 "Existing application",
-                format!("Set application_id to {} to preview adoption.", app.id.as_deref().unwrap_or_default()),
+                format!("Set application_id to {} to adopt it.", app.id.as_deref().unwrap_or_default()),
             ),
             _ => ("Conflict", "Overlapping Cloudflare applications need to be resolved before adoption.".into()),
         };

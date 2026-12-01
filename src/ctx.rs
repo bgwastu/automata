@@ -98,10 +98,7 @@ pub struct Infra {
     pub requested: u64,
     pub completed: u64,
     pub result: Option<bool>,
-    pub review_required: bool,
     pub access_blocked: bool,
-    #[serde(skip)]
-    pub approval: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -137,7 +134,6 @@ pub struct Ctx {
     write: tokio::sync::Mutex<()>,
     pub config: RwLock<Option<Arc<Config>>>,
     pub infra: Mutex<Infra>,
-    pub plan_gate: tokio::sync::Mutex<()>,
     pub tunnel_error: Mutex<Option<String>>,
     /// S3 credentials for R2, derived from the Cloudflare token it was made from.
     pub r2: tokio::sync::Mutex<Option<(String, crate::tunnel::R2)>>,
@@ -186,7 +182,6 @@ impl Ctx {
             write: tokio::sync::Mutex::new(()),
             config: RwLock::new(None),
             infra: Mutex::default(),
-            plan_gate: tokio::sync::Mutex::default(),
             tunnel_error: Mutex::default(),
             r2: tokio::sync::Mutex::default(),
             self_status: Mutex::new(SelfStatus { version: env!("CARGO_PKG_VERSION"), ..Default::default() }),

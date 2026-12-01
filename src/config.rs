@@ -400,6 +400,8 @@ fn service_secrets() -> Secrets {
 }
 
 fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Result<Config> {
+    let metadata = std::fs::metadata(root).with_context(|| format!("reading infra directory {}", root.display()))?;
+    anyhow::ensure!(metadata.is_dir(), "{} is not an infra directory", root.display());
     let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
     for (name, id) in &raw.access_policies {
         anyhow::ensure!(access_uuid(id), "access_policies.{name} must be a Cloudflare Access policy UUID");
@@ -463,14 +465,20 @@ fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Re
         invalid: BTreeMap::new(),
     };
 
-    let mut names: Vec<String> = match std::fs::read_dir(root.join("apps")) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect(),
-        Err(_) => vec![],
-    };
+    let mut names = Vec::new();
+    let apps = root.join("apps");
+    match std::fs::read_dir(&apps) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.with_context(|| format!("reading {}", apps.display()))?;
+                if entry.file_type().with_context(|| format!("reading {}", entry.path().display()))?.is_dir() {
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("reading {}", apps.display())),
+    }
     names.sort();
 
     let mut owners: HashMap<String, String> = HashMap::new();

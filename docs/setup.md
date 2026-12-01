@@ -86,7 +86,7 @@ Use `allow_emails: [owner@example.com]` in place of `policy` for a dedicated all
 
 Edit shared policy membership in Cloudflare. Automata applies the configured policies and paths during sync. It verifies protection before publishing and attempts to pause routes if it cannot repair lost protection. Review changes to public paths in Git.
 
-To adopt a dedicated Cloudflare Access application, set its UUID as `application_id` under `access`. Its paths and policy must already match. Attach a shared policy to Automata’s own dashboard application in Cloudflare. Removing a managed route and approving the sync leaves its Cloudflare Access application in place.
+To adopt a dedicated Cloudflare Access application, set its UUID as `application_id` under `access`. Its paths and policy must already match. Attach a shared policy to Automata’s own dashboard application in Cloudflare. When a managed hostname is removed, its Cloudflare Access application stays in place.
 
 ## Store secrets
 
@@ -137,24 +137,12 @@ If `DATA_DIR` is customized, use the socket in that directory.
 
 List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, `/jobs`, or `/job-runs`. For a job create or update, send JSON with `name`, `service`, `schedule`, and `command`.
 
-### Approve app and hostname removals
+### Remove an app or hostname
 
-Removing a running app or an existing hostname requires approval. When **Status** shows **Review required**, fetch the preview on the server:
-
-```sh
-operator http://localhost/api/sync/preview
-```
-
-Review the app, route, and Access changes. Resolve any `access_blocked` issue before approving. Use the preview’s `id`:
-
-```sh
-operator -X POST 'http://localhost/api/sync?approved=PLAN_ID'
-```
-
-Check **Status** for the result. If the plan changed, fetch a new preview.
+Remove the app folder or hostname from the infra repo and push. Automata applies the change on the next sync. Removing an app stops its containers and preserves its Docker volumes.
 
 ## Updates and schemas
 
-Automata installs signed updates automatically unless `self_update: false` is set. Validate an infra directory with `automata check /path/to/infra`. Add `--require-secrets` in the service environment to check required secrets.
+Automata installs signed updates automatically unless `self_update: false` is set. Run `automata check /path/to/infra` before pushing to validate Automata YAML, hostnames, and Access policy references. The command runs locally. Add `--require-secrets` in the service environment to check required secrets.
 
 See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for configuration options.

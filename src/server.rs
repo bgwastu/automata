@@ -55,7 +55,6 @@ pub fn operator_router(ctx: Arc<Ctx>) -> Router {
     app_reads()
         .route("/api/state", get(state))
         .route("/api/sync", post(sync))
-        .route("/api/sync/preview", get(sync_preview))
         .route("/api/apps/{name}/{action}", post(action))
         .merge(crate::jobs_api::write_routes())
         .with_state(ctx)
@@ -365,7 +364,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         "infra": {
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
-            "result": infra.result, "applied": applied, "review_required": infra.review_required,
+            "result": infra.result, "applied": applied,
             "access_blocked": infra.access_blocked,
             "access_management": ctx.access.management.lock().unwrap().clone(),
         },
@@ -405,24 +404,11 @@ async fn events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infall
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn sync_preview(State(ctx): Ctxt) -> Response {
-    match crate::reconcile::preview(&ctx).await {
-        Ok(plan) => Json(plan).into_response(),
-        Err(error) => (StatusCode::CONFLICT, format!("{error:#}")).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct SyncQuery {
-    approved: Option<String>,
-}
-
 /// Pull now, and retry deploys that failed.
-async fn sync(State(ctx): Ctxt, Query(q): Query<SyncQuery>) -> (StatusCode, Json<Value>) {
+async fn sync(State(ctx): Ctxt) -> (StatusCode, Json<Value>) {
     let request = {
         let mut infra = ctx.infra.lock().unwrap();
         infra.requested += 1;
-        infra.approval = q.approved;
         infra.requested
     };
     ctx.reconcile();
@@ -699,20 +685,11 @@ mod tests {
         let operator = operator_router(ctx.clone());
         let operator_task = tokio::spawn(async move { axum::serve(unix, operator).await.unwrap() });
         let host = reqwest::Client::builder().unix_socket(socket).build().unwrap();
-        let preview: Value = host
-            .get("http://localhost/api/sync/preview")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let plan = preview["id"].as_str().unwrap();
-        let sync = host.post(format!("http://localhost/api/sync?approved={plan}")).send().await.unwrap();
+        let removed = host.get("http://localhost/api/sync/preview").send().await.unwrap();
+        assert_eq!(removed.status(), StatusCode::NOT_FOUND);
+        let sync = host.post("http://localhost/api/sync").send().await.unwrap();
         assert_eq!(sync.status(), StatusCode::ACCEPTED);
-        assert_eq!(ctx.infra.lock().unwrap().approval.as_deref(), Some(plan));
+        assert_eq!(ctx.infra.lock().unwrap().requested, 1);
 
         let spec = json!({ "name": "sample job", "service": "web", "schedule": "0 * * * *", "command": ["true"] });
         let create = host.post(format!("http://localhost{jobs}")).json(&spec).send().await.unwrap();

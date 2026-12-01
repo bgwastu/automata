@@ -64,7 +64,6 @@ function syncStatus(infra) {
   if (infra.syncing) return { tone: "busy", label: "Syncing" };
   if (infra.requested > infra.completed) return { tone: "busy", label: "Sync queued" };
   if (infra.access_blocked) return { tone: "bad", label: "Access blocked" };
-  if (infra.review_required) return { tone: "busy", label: "Review required" };
   if (infra.result === false) return { tone: "bad", label: "Sync incomplete" };
   if (infra.result === true) return { tone: "good", label: "Synced" };
   return { tone: "muted", label: "Waiting for first sync" };
@@ -137,7 +136,6 @@ export function renderSystemStatus(view) {
       ["Source", github(repo)],
       ...(/^[\w.-]+\/[\w.-]+$/.test(repo) ? [["Branch", code(branch || "main")]] : []),
       ["Status", statusHtml(syncStatus(infra))],
-      ...(infra.review_required && !infra.access_blocked ? [["Next step", "Review and approve the pending removals on the server."]] : []),
       ...(infra.applied ? [["Last applied", applied ? github(repo, applied) : calendarTime(infra.applied.at, new Date())]] : []),
       ...(infra.commit && infra.commit !== applied ? [["Fetched commit", github(repo, infra.commit)]] : []),
       ...(infra.synced_at ? [["Last checked", calendarTime(infra.synced_at, new Date())]] : []),

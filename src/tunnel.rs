@@ -201,23 +201,6 @@ pub async fn ensure(ctx: &Ctx, api: &Api<'_>, config: &Config, gateway: &str) ->
 }
 
 /// Reconstruct the route baseline written by older Automata versions.
-pub async fn current_routes(ctx: &Ctx, config: &Config) -> Result<Vec<Route>> {
-    let Some(tunnel) = ctx.state(|s| s.tunnel.clone()) else { return Ok(Vec::new()) };
-    let api = Api::new(ctx, config)?;
-    let account = if tunnel.account.is_empty() { account(&api, config).await? } else { tunnel.account };
-    let path = format!("/accounts/{account}/cfd_tunnel/{}/configurations", tunnel.id);
-    let result: Value = api.get(&path).await.context("reading the current tunnel routes for sync review")?;
-    let ingress = result["config"]["ingress"].as_array().context("tunnel configuration has no ingress list")?;
-    ingress
-        .iter()
-        .filter_map(|r| r["hostname"].as_str().map(|host| (host, r)))
-        .map(|(host, r)| {
-            let service = r["service"].as_str().context("tunnel route has no service")?;
-            Ok(Route { hostname: host.into(), service: service.into(), dns: true })
-        })
-        .collect()
-}
-
 /// Point the tunnel at `routes`, and keep a CNAME to it for the routes that ask for one.
 pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     let Tunnel { id, account, .. } = ctx.state(|s| s.tunnel.clone()).context("no tunnel")?;
@@ -254,7 +237,12 @@ pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
         ctx.state(|s| s.dns.iter().filter(|d| !wanted.contains(d.name.as_str())).cloned().collect());
     for d in stale {
         let path = format!("/zones/{}/dns_records/{}", d.zone, d.id);
-        let _ = api.call::<Value>(reqwest::Method::DELETE, &path, None).await;
+        if let Err(error) = api.call::<Value>(reqwest::Method::DELETE, &path, None).await
+            && !error.downcast_ref::<ApiError>().is_some_and(|err| err.status == reqwest::StatusCode::NOT_FOUND)
+        {
+            errors.push(format!("{error:#}"));
+            continue;
+        }
         ctx.state(|s| s.dns.retain(|x| *x != d));
     }
     if errors.is_empty() {
