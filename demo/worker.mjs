@@ -45,8 +45,8 @@ function appState(sample, now) {
   return {
     name: sample.name, source: sample.repository ? sample.repository + "#main" : null,
     urls: Object.keys(sample.routes), route_access: sample.routes, managed_access: sample.managed || [],
-    rev: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), commit: sample.commit || null,
-    infra_commit: infraCommit, image: sample.image || null, containers, deployed_at: deployed,
+    revision: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), source_commit: sample.commit || null,
+    deployed_infra_commit: infraCommit, image: sample.image || null, containers, deployed_at: deployed,
     failed: sample.failure ? nextCommit : null, error: sample.failure || null, busy: null,
     backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true } } : null,
     history_head: "current", rollback_hold: false,
@@ -58,7 +58,7 @@ function status(now) {
     demo: true, version: "0.6.0", latest: null,
     domain: "automata-demo.wastu.workers.dev", auth: { mode: "demo", access: "off", password: false },
     infra: {
-      repo: "example/studio-infra", commit: infraCommit, requested: 0, completed: 0, syncing: false,
+      repo: "example/studio-infra", desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
       result: true, synced_at: now - 2 * minute, applied: { commit: infraCommit, at: now - 3 * hour },
       access_management: { checked_at: now - 2 * minute, problem: null },
     },
@@ -74,8 +74,8 @@ function status(now) {
 function deployments(sample, now) {
   const app = appState(sample, now);
   const current = {
-    id: "current", kind: "deploy", active: true, rev: app.rev, at: app.deployed_at,
-    commit: app.commit, infra_commit: infraCommit, images: sample.services, has_logs: true,
+    id: "current", kind: "deploy", active: true, rev: app.revision, at: app.deployed_at,
+    commit: app.source_commit, infra_commit: infraCommit, images: sample.services, has_logs: true,
   };
   const previous = {
     ...current, id: "previous", active: false, rev: "8fd652a", at: current.at - 3 * day, can_rollback: true,

@@ -52,6 +52,21 @@ pub async fn run(ctx: Arc<Ctx>) {
             infra.completed = request;
             infra.synced_at = Some(at);
         }
+        if request != 0 {
+            let message = if applied {
+                "infra sync applied".to_string()
+            } else {
+                ctx.infra
+                    .lock()
+                    .unwrap()
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "infra sync did not fully apply; see app state".into())
+            };
+            if let Err(error) = ctx.operations.finish_sync_operations(request, applied, &message) {
+                tracing::error!("recording sync operation: {error:#}");
+            }
+        }
         ctx.changed();
         tokio::select! {
             _ = ctx.wake.notified() => {}
@@ -254,7 +269,7 @@ async fn sync_infra(ctx: &Ctx) -> Result<(PathBuf, Option<String>)> {
 }
 
 /// What should be running: the infra folder's hash, plus the source commit when the app has one.
-async fn target(ctx: &Ctx, app: &App, infra: Option<String>) -> Result<Target> {
+pub(crate) async fn target(ctx: &Ctx, app: &App, infra: Option<String>) -> Result<Target> {
     let Some(source) = &app.source else {
         return Ok(Target { rev: app.hash[..12].into(), commit: None, infra });
     };
@@ -388,6 +403,7 @@ mod tests {
                     port: 3000,
                     service: Some("web".into()),
                 }]),
+                encrypted_environment: false,
             });
         });
         assert_eq!(
@@ -419,6 +435,7 @@ mod tests {
                 compose: path.join("compose.yaml"),
                 at: 0,
                 domains: None,
+                encrypted_environment: false,
             });
         });
         std::fs::write(path.join("apps"), "").unwrap();

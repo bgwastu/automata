@@ -30,7 +30,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
     };
     history::seed(ctx, name, None).await;
     let resolved: Value =
-        serde_json::from_str(&docker::output(compose(name, &cur, &["config", "--format", "json"])).await?)?;
+        serde_json::from_str(&docker::output(compose(name, &cur, &["config", "--format", "json"])?).await?)?;
     let images: BTreeMap<String, String> = resolved["services"]
         .as_object()
         .into_iter()
@@ -45,7 +45,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
 
     let services: Vec<&str> = images.keys().map(String::as_str).collect();
     let pull: Vec<&str> = ["pull", "--quiet"].into_iter().chain(services.iter().copied()).collect();
-    docker::must(compose(name, &cur, &pull), |_| {}).await?;
+    docker::must(compose(name, &cur, &pull)?, |_| {}).await?;
 
     let running = running_images(name).await?;
     let bad = ctx.app(name, |s| s.bad_images.clone());
@@ -78,7 +78,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
         return Err(error);
     }
     let result = async {
-        docker::must(compose(name, &cur, &up), |l| ctx.log(name, l)).await?;
+        docker::must(compose(name, &cur, &up)?, |l| ctx.log(name, l)).await?;
         settled(ctx, name).await
     }
     .await;
@@ -106,7 +106,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
                     for (_, image, old, _) in &changed {
                         docker::output(docker(["tag", old.as_str(), image.as_str()])).await?;
                     }
-                    docker::must(compose(name, &cur, &up), |line| ctx.log(name, line)).await
+                    docker::must(compose(name, &cur, &up)?, |line| ctx.log(name, line)).await
                 }
                 .await
             };

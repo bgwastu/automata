@@ -20,12 +20,14 @@ pub struct Release {
     /// Infra repo commit the release was deployed from.
     #[serde(default)]
     pub infra: Option<String>,
-    /// Build folder with the source, `override.json` and `secrets.json`.
+    /// Build folder with the source, Compose overrides and the encrypted environment.
     pub dir: PathBuf,
     pub compose: PathBuf,
     pub at: i64,
     #[serde(default)]
     pub domains: Option<Vec<crate::config::Domain>>,
+    #[serde(default)]
+    pub encrypted_environment: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -271,18 +273,47 @@ impl Ctx {
     }
 
     /// Reserve an app before returning an accepted response to a dashboard action.
-    pub fn dispatch<F, T>(self: &Arc<Self>, name: String, label: &'static str, task: F) -> bool
+    pub fn dispatch<F, T>(
+        self: &Arc<Self>,
+        name: String,
+        kind: &str,
+        label: &'static str,
+        task: F,
+    ) -> Result<Option<i64>>
     where
         F: FnOnce(Arc<Self>, String) -> T,
-        T: Future<Output = ()> + Send + 'static,
+        T: Future<Output = Result<()>> + Send + 'static,
     {
         if !self.reserve(&name, label, true) {
-            return false;
+            return Ok(None);
         }
+        let id = match self.operations.start_operation(kind, Some(&name), None) {
+            Ok(id) => id,
+            Err(error) => {
+                self.release_reservation(&name);
+                return Err(error);
+            }
+        };
         let task = task(self.clone(), name.clone());
         let ctx = self.clone();
-        tokio::spawn(async move { ctx.run_reserved(&name, label, true, task).await });
-        true
+        tokio::spawn(async move {
+            ctx.run_reserved(&name, label, true, async {
+                ctx.log_clear(&name);
+                if let Err(error) = ctx.operations.mark_operation_running(id) {
+                    tracing::error!("recording operation {id}: {error:#}");
+                }
+                let result = task.await;
+                if let Err(error) = &result {
+                    ctx.log(&name, format!("failed: {error:#}"));
+                }
+                let logs = ctx.log_tail(&name, 48 * 1024).join("\n");
+                if let Err(error) = ctx.operations.finish_operation(id, result.is_ok(), &logs) {
+                    tracing::error!("recording operation {id}: {error:#}");
+                }
+            })
+            .await
+        });
+        Ok(Some(id))
     }
 
     pub async fn try_queue<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> Option<T> {
@@ -311,6 +342,14 @@ impl Ctx {
         self.busy.lock().unwrap().get_mut(name).unwrap().label = label.into();
         self.changed();
         let out = task.await;
+        self.release_reservation(name);
+        if !heavy {
+            self.reconcile();
+        }
+        out
+    }
+
+    fn release_reservation(&self, name: &str) {
         let mut busy = self.busy.lock().unwrap();
         let item = busy.get_mut(name).unwrap();
         item.count -= 1;
@@ -321,10 +360,6 @@ impl Ctx {
         }
         drop(busy);
         self.changed();
-        if !heavy {
-            self.reconcile();
-        }
-        out
     }
 
     pub fn log(&self, name: &str, line: impl Into<String>) {

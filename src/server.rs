@@ -55,6 +55,8 @@ pub fn operator_router(ctx: Arc<Ctx>) -> Router {
     app_reads()
         .route("/api/state", get(state))
         .route("/api/sync", post(sync))
+        .route("/api/operations/{id}", get(operation))
+        .route("/api/operations/{id}/logs", get(operation_logs))
         .route("/api/apps/{name}/{action}", post(action))
         .merge(crate::jobs_api::write_routes())
         .with_state(ctx)
@@ -250,10 +252,13 @@ struct AppView {
     urls: Vec<String>,
     route_access: BTreeMap<String, access::RouteStatus>,
     managed_access: Vec<String>,
+    revision: Option<String>,
+    source_commit: Option<String>,
     rev: Option<String>,
     commit: Option<String>,
     /// Infra repo commit the running release came from.
     infra_commit: Option<String>,
+    deployed_infra_commit: Option<String>,
     image: Option<String>,
     deployed_at: Option<i64>,
     failed: Option<String>,
@@ -319,6 +324,9 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             urls,
             route_access,
             managed_access: managed,
+            revision: s.current.as_ref().map(|c| c.rev.clone()),
+            source_commit: s.current.as_ref().and_then(|c| c.commit.clone()),
+            deployed_infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
             rev: s.current.as_ref().map(|c| c.rev.clone()),
             commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
@@ -362,6 +370,8 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         "latest": me.latest,
         "self_error": me.error,
         "infra": {
+            "desired_commit": infra.commit,
+            "applied_commit": applied.as_ref().and_then(|a| a.commit.as_ref()),
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
             "result": infra.result, "applied": applied,
@@ -405,15 +415,54 @@ async fn events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infall
 }
 
 /// Pull now, and retry deploys that failed.
-async fn sync(State(ctx): Ctxt) -> (StatusCode, Json<Value>) {
-    let request = {
+async fn sync(State(ctx): Ctxt) -> Response {
+    let (request, id) = {
         let mut infra = ctx.infra.lock().unwrap();
-        infra.requested += 1;
-        infra.requested
+        let request = infra.requested + 1;
+        let id = match ctx.operations.start_operation("sync", None, Some(request as i64)) {
+            Ok(id) => id,
+            Err(error) => return operation_error(error),
+        };
+        infra.requested = request;
+        (request, id)
     };
     ctx.reconcile();
     ctx.changed();
-    (StatusCode::ACCEPTED, Json(json!({ "request": request })))
+    accepted_operation(id, json!({ "request": request }))
+}
+
+pub(crate) fn accepted_operation(id: i64, mut body: Value) -> Response {
+    body["operation_id"] = json!(id);
+    (StatusCode::ACCEPTED, [(header::LOCATION, format!("/api/operations/{id}"))], Json(body)).into_response()
+}
+
+fn operation_error(error: anyhow::Error) -> Response {
+    tracing::error!("operator operation: {error:#}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "could not read or record the operation").into_response()
+}
+
+async fn operation(State(ctx): Ctxt, Path(id): Path<i64>) -> Response {
+    match ctx.operations.operation(id) {
+        Ok(Some(operation)) => Json(operation).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => operation_error(error),
+    }
+}
+
+async fn operation_logs(State(ctx): Ctxt, Path(id): Path<i64>) -> Response {
+    match ctx.operations.operation(id) {
+        Ok(Some(operation)) => {
+            let logs = match (operation.status.as_str(), operation.kind.as_str(), operation.app) {
+                ("running", kind, Some(app)) if kind != "job_run" && kind != "job_cancel" => {
+                    ctx.log_tail(&app, 48 * 1024).join("\n")
+                }
+                _ => operation.logs,
+            };
+            ([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], logs).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => operation_error(error),
+    }
 }
 
 /// Output of the app's last or current task, then new lines as they come.
@@ -448,7 +497,10 @@ async fn logs(State(ctx): Ctxt, Path(name): Path<String>, Query(query): Query<Lo
             return (StatusCode::NOT_FOUND, "not deployed").into_response();
         };
         let format = if query.details { "--timestamps" } else { "--no-log-prefix" };
-        compose(&name, &cur, &["logs", "-f", "--tail", "300", "--no-color", format])
+        match compose(&name, &cur, &["logs", "-f", "--tail", "300", "--no-color", format]) {
+            Ok(cmd) => cmd,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "release environment is unavailable").into_response(),
+        }
     };
     let stream = async_stream::stream! {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -573,12 +625,18 @@ async fn action(
         ("resume", _) => return (StatusCode::CONFLICT, "deploys are already active").into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    if !ctx.dispatch(name.clone(), label, move |ctx, name| async move {
-        let result = match task {
+    let dispatch = ctx.dispatch(name.clone(), &action, label, move |ctx, name| async move {
+        match task {
             Task::Restart => deploy::restart(&ctx, &name).await,
             Task::Backup(repo) => {
                 backup::backup(&ctx, &repo, &app).await;
-                Ok(())
+                match ctx.app(&name, |state| state.backup.clone()) {
+                    Some(outcome) if outcome.ok => Ok(()),
+                    Some(outcome) => {
+                        Err(anyhow::anyhow!("{}", outcome.message.unwrap_or_else(|| "backup failed".into())))
+                    }
+                    None => Err(anyhow::anyhow!("backup did not run")),
+                }
             }
             Task::Restore(repo, id, test) => {
                 let result = backup::restore(&ctx, &repo, &name, &id, test).await;
@@ -605,15 +663,15 @@ async fn action(
                 ctx.reconcile();
                 Ok(())
             }
-        };
-        if let Err(e) = result {
-            ctx.log(&name, format!("failed: {e:#}"));
         }
-    }) {
-        return (StatusCode::CONFLICT, ctx.busy(&name).unwrap_or_else(|| "app has a task queued".into()))
-            .into_response();
+    });
+    match dispatch {
+        Ok(Some(id)) => accepted_operation(id, json!({})),
+        Ok(None) => {
+            (StatusCode::CONFLICT, ctx.busy(&name).unwrap_or_else(|| "app has a task queued".into())).into_response()
+        }
+        Err(error) => operation_error(error),
     }
-    StatusCode::ACCEPTED.into_response()
 }
 
 #[cfg(test)]
@@ -689,7 +747,20 @@ mod tests {
         assert_eq!(removed.status(), StatusCode::NOT_FOUND);
         let sync = host.post("http://localhost/api/sync").send().await.unwrap();
         assert_eq!(sync.status(), StatusCode::ACCEPTED);
+        let location = sync.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        let accepted: Value = sync.json().await.unwrap();
+        let id = accepted["operation_id"].as_i64().unwrap();
+        assert_eq!(location, format!("/api/operations/{id}"));
         assert_eq!(ctx.infra.lock().unwrap().requested, 1);
+        let url = format!("http://localhost{location}");
+        let pending: Value = host.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(pending["status"], "queued");
+        ctx.operations.finish_sync_operations(1, true, "synced").unwrap();
+        let completed: Value = host.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(completed["status"], "succeeded");
+        let logs = host.get(format!("{url}/logs")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(logs, "synced");
+        assert_eq!(web.get(format!("{origin}{location}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
 
         let spec = json!({ "name": "sample job", "service": "web", "schedule": "0 * * * *", "command": ["true"] });
         let create = host.post(format!("http://localhost{jobs}")).json(&spec).send().await.unwrap();

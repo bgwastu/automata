@@ -428,8 +428,8 @@ done"#;
 }
 
 async fn start_healthy(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
-    docker::must(compose(name, release, &["start"]), |l| ctx.log(name, l)).await?;
-    let ids = docker::output(compose(name, release, &["ps", "--all", "--quiet"])).await?;
+    docker::must(compose(name, release, &["start"])?, |l| ctx.log(name, l)).await?;
+    let ids = docker::output(compose(name, release, &["ps", "--all", "--quiet"])?).await?;
     let ids: Vec<_> = ids.split_whitespace().collect();
     if ids.is_empty() {
         bail!("no containers found after starting the app");
@@ -474,7 +474,7 @@ async fn apply_restore(ctx: &Ctx, r2: &R2, repo: &BackupRepo, name: &str, pendin
         bail!("could not save the restore recovery record");
     }
     let result = async {
-        docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await?;
+        docker::must(compose(name, &pending.release, &["stop"])?, |l| ctx.log(name, l)).await?;
         ctx.log(name, "saving the original volumes");
         archive(ctx, name, &pending.volumes, &undo, false).await?;
         tokio::fs::File::open(&undo).await?.sync_all().await?;
@@ -501,7 +501,7 @@ async fn apply_restore(ctx: &Ctx, r2: &R2, repo: &BackupRepo, name: &str, pendin
                 Ok(()) => bail!("{error:#}; original volumes restored"),
                 Err(recovery) => {
                     // If the health check of the rewind also failed, keep the app stopped for recovery.
-                    let stop = docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await;
+                    let stop = docker::must(compose(name, &pending.release, &["stop"])?, |l| ctx.log(name, l)).await;
                     let stop = stop.err().map(|e| format!("; stopping the app failed: {e:#}")).unwrap_or_default();
                     let message = format!("Restore recovery required: {recovery:#}{stop}");
                     ctx.app(name, |s| s.error = Some(message.clone()));
@@ -538,7 +538,7 @@ async fn recover_one(ctx: &Ctx, name: &str) -> Result<()> {
         if !id.trim().is_empty() {
             docker::must(docker(["rm", "-f", id.trim()]), |l| ctx.log(name, l)).await?;
         }
-        docker::must(compose(name, &pending.release, &["stop"]), |l| ctx.log(name, l)).await?;
+        docker::must(compose(name, &pending.release, &["stop"])?, |l| ctx.log(name, l)).await?;
         docker::must(docker(["volume", "create", &pending.stage]), |_| {}).await?;
         stage_snapshot(ctx, name, &pending, &undo_file(ctx, name)?, true).await?;
         replace_staged(ctx, name, &pending).await?;
@@ -638,18 +638,19 @@ mod tests {
             compose: compose_path,
             at: 0,
             domains: None,
+            encrypted_environment: false,
         };
         let muted = |_: &str| {};
         let stage = format!("{name}-stage");
         let result: Result<()> = async {
             let ctx = Ctx::new(env())?;
-            docker::must(compose(&name, &release, &["up", "-d"]), muted).await?;
+            docker::must(compose(&name, &release, &["up", "-d"])?, muted).await?;
             docker::must(
                 compose(
                     &name,
                     &release,
                     &["exec", "-T", "app", "sh", "-c", "touch /data/healthy; echo original >/data/value"],
-                ),
+                )?,
                 muted,
             )
             .await?;
@@ -675,9 +676,9 @@ mod tests {
             tar.into_inner()?.finish()?;
             stage_snapshot(&ctx, &name, &pending, &snapshot, false).await?;
             let current =
-                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])).await?;
+                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])?).await?;
             assert_eq!(current.trim(), "original");
-            docker::must(compose(&name, &release, &["stop"]), muted).await?;
+            docker::must(compose(&name, &release, &["stop"])?, muted).await?;
             archive(&ctx, &name, &volumes, &undo_file(&ctx, &name)?, false).await?;
             ctx.app(&name, |s| s.pending_restore = Some(pending.clone()));
             assert!(ctx.save_state().await);
@@ -691,12 +692,14 @@ mod tests {
             recover_one(&ctx, &name).await?;
             assert!(!ctx.restore_pending(&name));
             let current =
-                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])).await?;
+                docker::output(compose(&name, &release, &["exec", "-T", "app", "cat", "/data/value"])?).await?;
             assert_eq!(current.trim(), "original");
             Ok(())
         }
         .await;
-        let _ = docker::output(compose(&name, &release, &["down", "--volumes"])).await;
+        if let Ok(command) = compose(&name, &release, &["down", "--volumes"]) {
+            let _ = docker::output(command).await;
+        }
         let _ = docker::output(docker(["volume", "rm", &stage])).await;
         let _ = std::fs::remove_dir_all(root);
         result.unwrap();

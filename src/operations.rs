@@ -120,6 +120,26 @@ pub enum Edit<T> {
 }
 
 #[derive(Serialize)]
+pub struct OperatorOperation {
+    id: i64,
+    pub kind: String,
+    pub app: Option<String>,
+    pub status: String,
+    created_at: i64,
+    finished_at: Option<i64>,
+    #[serde(skip)]
+    pub logs: String,
+}
+
+fn insert_operation(conn: &Connection, kind: &str, app: Option<&str>, reference: Option<i64>) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO operator_operations(kind,app,reference,status,created_at) VALUES(?,?,?,'queued',?)",
+        params![kind, app, reference, now_ms()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+#[derive(Serialize)]
 pub struct Activity {
     pub at: i64,
     pub kind: &'static str,
@@ -167,6 +187,10 @@ impl Operations {
                 ok INTEGER NOT NULL, message TEXT
              );
              CREATE INDEX IF NOT EXISTS backup_activity_app ON backup_activity(app, id);
+             CREATE TABLE IF NOT EXISTS operator_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, app TEXT, reference INTEGER,
+                status TEXT NOT NULL, created_at INTEGER NOT NULL, finished_at INTEGER, logs TEXT NOT NULL DEFAULT ''
+             );
              COMMIT;",
         )?;
         let managed: bool =
@@ -254,9 +278,10 @@ impl Operations {
         Ok(())
     }
 
-    pub fn enqueue(&self, app: &str, id: i64) -> Result<Edit<i64>> {
-        let conn = self.0.lock().unwrap();
-        let found: bool = conn.query_row(
+    pub fn enqueue(&self, app: &str, id: i64) -> Result<Edit<(i64, i64)>> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let found: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE app=? AND id=? AND deleted_at IS NULL)",
             params![app, id],
             |r| r.get(0),
@@ -264,10 +289,76 @@ impl Operations {
         if !found {
             return Ok(Edit::Missing);
         }
-        Ok(match insert_run(&conn, id, None)? {
-            Some(id) => Edit::Done(id),
+        Ok(match insert_run(&tx, id, None)? {
+            Some(id) => {
+                let operation = insert_operation(&tx, "job_run", Some(app), Some(id))?;
+                tx.commit()?;
+                Edit::Done((id, operation))
+            }
             None => Edit::Conflict("this job already has a queued or running run"),
         })
+    }
+
+    pub fn start_operation(&self, kind: &str, app: Option<&str>, reference: Option<i64>) -> Result<i64> {
+        let conn = self.0.lock().unwrap();
+        insert_operation(&conn, kind, app, reference)
+    }
+
+    pub fn mark_operation_running(&self, id: i64) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute("UPDATE operator_operations SET status='running' WHERE id=? AND status='queued'", [id])?;
+        Ok(())
+    }
+
+    pub fn finish_operation(&self, id: i64, ok: bool, logs: &str) -> Result<()> {
+        let status = if ok { "succeeded" } else { "failed" };
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE operator_operations SET status=?, finished_at=?, logs=? WHERE id=?",
+            params![status, now_ms(), logs, id],
+        )?;
+        Self::trim_operations(&conn)
+    }
+
+    pub fn finish_sync_operations(&self, reference: u64, ok: bool, logs: &str) -> Result<()> {
+        let status = if ok { "succeeded" } else { "failed" };
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE operator_operations SET status=?, finished_at=?, logs=? WHERE kind='sync' AND status='queued' AND reference<=?",
+            params![status, now_ms(), logs, reference],
+        )?;
+        Self::trim_operations(&conn)
+    }
+
+    pub fn recover_operator_operations(&self) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "UPDATE operator_operations SET status='interrupted', finished_at=?, logs='Automata was restarted' WHERE kind NOT IN ('job_run','job_cancel') AND status IN ('queued','running')",
+            [now_ms()],
+        )?;
+        Self::trim_operations(&conn)
+    }
+
+    fn trim_operations(conn: &Connection) -> Result<()> {
+        conn.execute("DELETE FROM operator_operations WHERE finished_at IS NOT NULL AND id NOT IN (SELECT id FROM operator_operations ORDER BY id DESC LIMIT 500)", [])?;
+        Ok(())
+    }
+
+    pub fn operation(&self, id: i64) -> Result<Option<OperatorOperation>> {
+        let conn = self.0.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT o.id,o.kind,o.app,CASE WHEN o.kind IN ('job_run','job_cancel') THEN COALESCE(r.status,o.status) ELSE o.status END,
+                    o.created_at,COALESCE(r.finished_at,o.finished_at),COALESCE(r.logs,o.logs)
+             FROM operator_operations o LEFT JOIN job_runs r ON o.kind IN ('job_run','job_cancel') AND r.app=o.app AND r.id=o.reference
+             WHERE o.id=?",
+            [id],
+            |row| Ok(OperatorOperation {
+                id: row.get(0)?, kind: row.get(1)?, app: row.get(2)?, status: row.get(3)?,
+                created_at: row.get(4)?, finished_at: row.get(5)?, logs: row.get(6)?,
+            }),
+        ).optional()?)
     }
 
     /// Advance schedules atomically with enqueueing their latest due occurrence.
@@ -321,7 +412,7 @@ impl Operations {
         Ok(spec)
     }
 
-    pub fn cancel(&self, app: &str, id: i64) -> Result<Edit<()>> {
+    pub fn cancel(&self, app: &str, id: i64) -> Result<Edit<i64>> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         let status: Option<String> = tx
@@ -338,8 +429,10 @@ impl Operations {
             }
             _ => return Ok(Edit::Conflict("this run has already finished")),
         }
+        let op = insert_operation(&tx, "job_cancel", Some(app), Some(id))?;
+        trim_runs(&tx, app)?;
         tx.commit()?;
-        Ok(Edit::Done(()))
+        Ok(Edit::Done(op))
     }
 
     pub fn cancelling(&self, id: i64) -> Result<bool> {
@@ -438,6 +531,14 @@ impl Operations {
 
 fn trim_runs(conn: &Connection, app: &str) -> Result<()> {
     conn.execute(
+        "UPDATE operator_operations SET (status,finished_at,logs) =
+             (SELECT r.status,r.finished_at,r.logs FROM job_runs r WHERE r.id=operator_operations.reference)
+         WHERE app=? AND kind IN ('job_run','job_cancel') AND finished_at IS NULL
+           AND reference IN (SELECT id FROM job_runs WHERE app=? AND finished_at IS NOT NULL)",
+        [app, app],
+    )?;
+    Operations::trim_operations(conn)?;
+    conn.execute(
         "DELETE FROM job_runs WHERE app=?1 AND finished_at IS NOT NULL AND id NOT IN
          (SELECT id FROM job_runs WHERE app=?1 AND finished_at IS NOT NULL ORDER BY id DESC LIMIT ?2)",
         params![app, HISTORY_LIMIT],
@@ -504,7 +605,7 @@ mod tests {
         assert_eq!((jobs[0].id, jobs[0].next_at), (id, Some(next)));
 
         assert!(matches!(db.enqueue("other", id).unwrap(), Edit::Missing));
-        let Edit::Done(run) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
+        let Edit::Done((run, _)) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
         assert!(db.claim(run).unwrap().is_some());
         db.reconcile_jobs("demo", None).unwrap();
         assert!(db.jobs("demo").unwrap().is_empty());
@@ -512,7 +613,7 @@ mod tests {
         assert_eq!(db.jobs("demo").unwrap()[0].id, id);
         assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Conflict(_)));
         db.finish("demo", run, "succeeded", None, "output").unwrap();
-        let Edit::Done(queued) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
+        let Edit::Done((queued, _)) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
         db.reconcile_jobs("demo", Some(&[])).unwrap();
         assert!(db.claim(queued).unwrap().is_none());
         assert_eq!(db.runs("demo").unwrap().len(), 2);

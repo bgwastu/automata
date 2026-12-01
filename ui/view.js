@@ -35,7 +35,7 @@ export function status(app, runtimeError) {
   if (app.containers.some((container) => container.health === "starting")) return { tone: "busy", label: "Starting" };
   if (running === total && total > 0) return { tone: "good", label: "Running" };
   if (running) return { tone: "busy", label: `${running} of ${total} running` };
-  return app.rev ? { tone: "bad", label: "Stopped" } : { tone: "muted", label: "Not deployed" };
+  return app.revision ? { tone: "bad", label: "Stopped" } : { tone: "muted", label: "Not deployed" };
 }
 
 export const statusHtml = ({ tone, label }) =>
@@ -72,12 +72,12 @@ function syncStatus(infra) {
 export function renderHeader(view) {
   const { infra, auth } = view;
   const repo = infra.repo.split("#")[0];
-  const applied = infra.applied?.commit;
-  const fetched = infra.commit && infra.commit !== applied;
+  const applied = infra.applied_commit;
+  const fetched = infra.desired_commit && infra.desired_commit !== applied;
   updateHtml($("infra"), `${github(repo)}${applied ? `<span class="commit-ref" title="Last applied commit">${github(repo, applied, "@" + applied.slice(0, 7))}</span>` : ""}`);
   const sync = syncStatus(infra);
   updateHtml($("sync-state"), sync.tone === "good" ? ""
-    : statusHtml(sync) + (fetched ? `<span class="muted">Fetched ${github(repo, infra.commit)}</span>` : ""));
+    : statusHtml(sync) + (fetched ? `<span class="muted">Fetched ${github(repo, infra.desired_commit)}</span>` : ""));
   const synced = $("synced");
   synced.textContent = infra.synced_at ? `${infra.result ? "Synced" : "Checked"} ${age(infra.synced_at).toLowerCase()}` : "";
   synced.title = infra.synced_at ? time(infra.synced_at) : "";
@@ -113,7 +113,7 @@ export function renderSystemStatus(view) {
     failed: { tone: "bad", label: "Access check failed" },
   };
   const backup = settings?.backup;
-  const applied = infra.applied?.commit;
+  const applied = infra.applied_commit;
   const cards = [
     card("Runtime", [
       ["Version", code(view.version)],
@@ -137,7 +137,7 @@ export function renderSystemStatus(view) {
       ...(/^[\w.-]+\/[\w.-]+$/.test(repo) ? [["Branch", code(branch || "main")]] : []),
       ["Status", statusHtml(syncStatus(infra))],
       ...(infra.applied ? [["Last applied", applied ? github(repo, applied) : calendarTime(infra.applied.at, new Date())]] : []),
-      ...(infra.commit && infra.commit !== applied ? [["Fetched commit", github(repo, infra.commit)]] : []),
+      ...(infra.desired_commit && infra.desired_commit !== applied ? [["Fetched commit", github(repo, infra.desired_commit)]] : []),
       ...(infra.synced_at ? [["Last checked", calendarTime(infra.synced_at, new Date())]] : []),
     ]),
     card("Schedules", [
@@ -157,8 +157,8 @@ const routesList = (urls) => `<ul class="routes">${urls.map((url) => `<li>${rout
 
 function deployCell(app, repo) {
   const link = appLink(app.name, "activity");
-  const last = app.commit || app.infra_commit;
-  const deployed = last ? github(app.commit ? app.source?.split(/[#@]/)[0] || "" : repo, last) : "";
+  const last = app.source_commit || app.deployed_infra_commit;
+  const deployed = last ? github(app.source_commit ? app.source?.split(/[#@]/)[0] || "" : repo, last) : "";
   const at = app.deployed_at ? when(app.deployed_at) : "";
   const successful = [deployed, at].filter(Boolean).join(" ");
   if (app.busy?.startsWith("deploy")) {
@@ -170,7 +170,7 @@ function deployCell(app, repo) {
     return `<a class="status bad" href="${app.failed ? link : appLink(app.name)}">${icon("warning")}${label}</a>` +
       (successful ? `<span class="cell-meta">Last success ${successful}</span>` : "");
   }
-  if (!app.rev) return '<span class="muted">No deploy yet</span>';
+  if (!app.revision) return '<span class="muted">No deploy yet</span>';
   return `<span class="deploy-ok">${at ? `<span><span class="deploy-label">Deployed </span>${at}</span>` : ""}${deployed || (at ? "" : "Deployed")}</span>`;
 }
 
@@ -261,9 +261,9 @@ function routeCard(host, access, managed) {
 export function renderOverview(app, view) {
   const sourceRepo = app.source?.split(/[#@]/)[0];
   const release = [
-    sourceRepo && app.commit && `<span>Source ${github(sourceRepo, app.commit)}</span>`,
-    app.infra_commit && `<span>Infra ${github(view.infra.repo.split("#")[0], app.infra_commit)}</span>`,
-    app.rev && !app.infra_commit && !app.commit && `<span>Revision <code>${escape(app.rev)}</code></span>`,
+    sourceRepo && app.source_commit && `<span>Source ${github(sourceRepo, app.source_commit)}</span>`,
+    app.deployed_infra_commit && `<span>Infra ${github(view.infra.repo.split("#")[0], app.deployed_infra_commit)}</span>`,
+    app.revision && !app.deployed_infra_commit && !app.source_commit && `<span>Revision <code>${escape(app.revision)}</code></span>`,
     app.deployed_at && `<span class="release-time">${calendarTime(app.deployed_at, new Date())}</span>`,
   ].filter(Boolean);
   const routes = app.urls.map((host) => routeCard(host, app.route_access?.[host], app.managed_access?.includes(host))).join("");

@@ -119,8 +119,10 @@ async fn start_and_wait(ctx: &Ctx, run: &Pending, spec: &JobSpec) -> Result<(&'s
         &spec.service,
     ];
     args.extend(spec.command.iter().skip(1).map(String::as_str));
-    let start =
-        timeout(DOCKER_TIMEOUT, docker::output(deploy::compose_with(&run.app, compose, Some(&file), &args))).await;
+    let start = timeout(DOCKER_TIMEOUT, async {
+        docker::output(deploy::compose_with(&run.app, compose, Some(&file), &args)?).await
+    })
+    .await;
     let _ = tokio::fs::remove_file(&file).await;
     start.context("creating job container timed out")??;
     let id = owned(run).await?.context("job container could not be found")?;

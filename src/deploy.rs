@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
-use crate::config::App;
+use crate::config::{App, Environment};
 use crate::ctx::{Ctx, Release, now_ms, write_private};
 use crate::docker::{self, docker};
 use crate::git;
@@ -28,16 +28,27 @@ pub const UP: &[&str] = &["up", "-d", "--build", "--wait", "--wait-timeout", "30
 
 /// A `docker compose` command for a release, with the app's secrets in its environment
 /// for `${VAR}` interpolation and nothing else from Automata's environment.
-pub fn compose(name: &str, r: &Release, args: &[&str]) -> Command {
+pub fn compose(name: &str, r: &Release, args: &[&str]) -> Result<Command> {
     compose_with(name, r, None, args)
 }
 
-pub fn compose_with(name: &str, r: &Release, extra: Option<&Path>, args: &[&str]) -> Command {
-    let secrets: BTreeMap<String, String> = std::fs::read(r.dir.join("secrets.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+pub fn compose_with(name: &str, r: &Release, extra: Option<&Path>, args: &[&str]) -> Result<Command> {
+    let variables = if r.encrypted_environment {
+        let bytes = std::fs::read(r.dir.join("environment.json")).context("reading release environment")?;
+        serde_json::from_slice::<Environment>(&bytes).context("invalid release environment")?.resolve()?
+    } else {
+        // Existing deployments and their rollback history remain readable during the upgrade.
+        match std::fs::read(r.dir.join("secrets.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid legacy release environment")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e).context("reading legacy release environment"),
+        }
+    };
     let mut files = vec!["-f".into(), r.compose.display().to_string()];
+    let overlay = r.dir.join("compose.override.yaml");
+    if overlay.is_file() {
+        files.extend(["-f".into(), overlay.display().to_string()]);
+    }
     if r.dir.join("override.json").exists() {
         files.extend(["-f".into(), r.dir.join("override.json").display().to_string()]);
     }
@@ -53,8 +64,8 @@ pub fn compose_with(name: &str, r: &Release, extra: Option<&Path>, args: &[&str]
             cmd.env(k, v);
         }
     }
-    cmd.envs(secrets);
-    cmd
+    cmd.envs(variables);
+    Ok(cmd)
 }
 
 pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
@@ -76,7 +87,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
         pending.release = Some(release.clone());
         history::begin(ctx, name, &pending).await?;
         touched = true;
-        docker::must(compose(name, &release, UP), |l| ctx.log(name, l)).await?;
+        docker::must(compose(name, &release, UP)?, |l| ctx.log(name, l)).await?;
         settled(ctx, name).await?;
         Ok::<_, anyhow::Error>(release)
     }
@@ -101,7 +112,10 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
                 ctx.log(name, format!("restoring {}", cur.rev));
                 let restored = match prior {
                     Some(prior) => history::start(ctx, name, &prior).await,
-                    None => docker::must(compose(name, &cur, UP), |line| ctx.log(name, line)).await,
+                    None => match compose(name, &cur, UP) {
+                        Ok(cmd) => docker::must(cmd, |line| ctx.log(name, line)).await,
+                        Err(error) => Err(error),
+                    },
                 };
                 if let Err(error) = restored {
                     message.push_str(&format!("\nRestoring the previous deployment failed: {error:#}"));
@@ -119,7 +133,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
 }
 
 /// Fetch the source into the build folder and write the Compose override and secrets next to it.
-async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Release> {
+pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Release> {
     let src = dir.join("src");
     tokio::fs::create_dir_all(dir).await?;
     for d in [ctx.data().join("builds"), ctx.builds(&app.name), dir.to_path_buf()] {
@@ -142,9 +156,13 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
         }
     };
 
-    let file = compose_file(&context, app).await?;
+    let (file, generated) = compose_file(&context, app).await?;
+    let overlay = app.dir.join("compose.override.yaml");
+    if overlay.is_file() {
+        anyhow::ensure!(!generated, "compose.override.yaml requires an authored compose file");
+        tokio::fs::copy(overlay, dir.join("compose.override.yaml")).await?;
+    }
     let order = service_order(&file)?;
-    let secrets = app.env.0.clone();
     let release = Release {
         rev: target.rev.clone(),
         commit: target.commit.clone(),
@@ -153,13 +171,17 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
         compose: file,
         at: now_ms(),
         domains: Some(app.domains.clone()),
+        encrypted_environment: true,
     };
 
     // Let Compose resolve includes, extends and interpolation, then add our settings on top.
-    write_private(&dir.join("secrets.json"), &serde_json::to_vec(&secrets)?).await?;
+    write_private(&dir.join("environment.json"), &serde_json::to_vec(&app.env.snapshot()?)?).await?;
     let _ = tokio::fs::remove_file(dir.join("override.json")).await;
-    let resolved: Value =
-        serde_json::from_str(&docker::output(compose(&app.name, &release, &["config", "--format", "json"])).await?)?;
+    let resolved: Value = serde_json::from_str(
+        &docker::output(compose(&app.name, &release, &["config", "--format", "json"])?).await.map_err(|_| {
+            anyhow::anyhow!("Compose configuration could not be resolved; check syntax and required variables")
+        })?,
+    )?;
     let services = resolved["services"].as_object().context("compose file has no services")?;
     let main = app
         .service
@@ -177,8 +199,23 @@ async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Re
         }
         routed.insert(svc.to_string());
     }
-    let o = override_for(&app.name, services, &main, &secrets, &routed);
-    // The override holds the app's private environment too.
+    if let Some(service) = app.backup.as_ref().filter(|b| b.before.is_some()).and_then(|b| b.service.as_ref()) {
+        anyhow::ensure!(services.contains_key(service), "backup hook service {service:?} is not in the compose file");
+    }
+    for job in app.jobs.iter().flatten() {
+        anyhow::ensure!(
+            services.contains_key(&job.service),
+            "job {:?} service {:?} is not in the compose file",
+            job.name,
+            job.service
+        );
+    }
+    let injected = if generated || app.legacy_compose_env {
+        app.env.keys().map(|key| (key.clone(), json!(format!("${{{key}?required}}")))).collect()
+    } else {
+        Map::new()
+    };
+    let o = override_for(&app.name, services, &main, &injected, &routed);
     write_private(&dir.join("override.json"), &serde_json::to_vec_pretty(&o)?).await?;
     Ok(release)
 }
@@ -229,13 +266,13 @@ async fn restarts(name: &str) -> Result<BTreeMap<String, u64>> {
 pub async fn restart(ctx: &Ctx, name: &str) -> Result<()> {
     let cur = ctx.app(name, |s| s.current.clone()).context("not deployed")?;
     ctx.log_clear(name);
-    docker::must(compose(name, &cur, &["restart"]), |l| ctx.log(name, l)).await
+    docker::must(compose(name, &cur, &["restart"])?, |l| ctx.log(name, l)).await
 }
 
 /// Stop and delete an app's containers. Volumes stay, so re-adding the app brings its data back.
 pub async fn remove(ctx: &Ctx, name: &str) -> Result<()> {
     if let Some(cur) = ctx.state(|s| s.apps.get(name).and_then(|a| a.current.clone())) {
-        docker::must(compose(name, &cur, &["down", "--remove-orphans"]), |_| {}).await?;
+        docker::must(compose(name, &cur, &["down", "--remove-orphans"])?, |_| {}).await?;
     }
     let _ = tokio::fs::remove_dir_all(ctx.builds(name)).await;
     ctx.state(|s| s.apps.remove(name));
@@ -243,15 +280,15 @@ pub async fn remove(ctx: &Ctx, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn compose_file(dir: &Path, app: &App) -> Result<PathBuf> {
+async fn compose_file(dir: &Path, app: &App) -> Result<(PathBuf, bool)> {
     if let Some(image) = &app.image {
         let file = dir.join("automata.compose.json");
         tokio::fs::write(&file, image_compose(image, &app.volumes).to_string()).await?;
-        return Ok(file);
+        return Ok((file, true));
     }
     for f in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
         if tokio::fs::try_exists(dir.join(f)).await? {
-            return Ok(dir.join(f));
+            return Ok((dir.join(f), false));
         }
     }
     if !tokio::fs::try_exists(dir.join("Dockerfile")).await? {
@@ -261,7 +298,7 @@ async fn compose_file(dir: &Path, app: &App) -> Result<PathBuf> {
     let generated =
         json!({ "services": { "app": { "build": ".", "volumes": ["data:/data"] } }, "volumes": { "data": {} } });
     tokio::fs::write(&file, generated.to_string()).await?;
-    Ok(file)
+    Ok((file, true))
 }
 
 /// A one-service compose file for `image:` apps. Named volumes are declared so Compose creates them
@@ -300,7 +337,7 @@ fn override_for(
     name: &str,
     services: &Map<String, Value>,
     main: &str,
-    secrets: &BTreeMap<String, String>,
+    injected: &Map<String, Value>,
     routed: &std::collections::BTreeSet<String>,
 ) -> Value {
     let mut out = Map::new();
@@ -312,11 +349,8 @@ fn override_for(
         if def.get("logging").is_none() {
             o["logging"] = json!({ "driver": "json-file", "options": { "max-size": "10m", "max-file": "3" } });
         }
-        if svc == main {
-            // Compose interpolates the override too, so a literal "$" must be written "$$".
-            let env: Map<String, Value> =
-                secrets.iter().map(|(k, v)| (k.clone(), json!(v.replace('$', "$$")))).collect();
-            o["environment"] = Value::Object(env);
+        if svc == main && !injected.is_empty() {
+            o["environment"] = json!(injected);
         }
         if (svc == main || routed.contains(svc)) && def.get("network_mode").is_none() {
             let mut nets: Map<String, Value> = def
@@ -378,11 +412,11 @@ mod image_tests {
         let services =
             json!({ "web": {}, "api": { "networks": { "back": null } }, "db": {}, "host": { "network_mode": "host" } });
         let routed = ["api".to_string(), "host".to_string()].into();
-        let secrets = [("K".to_string(), "a$b".to_string())].into();
-        let o = override_for("shop", services.as_object().unwrap(), "web", &secrets, &routed);
+        let secrets = json!({"K": "${K?required}"});
+        let o = override_for("shop", services.as_object().unwrap(), "web", secrets.as_object().unwrap(), &routed);
         let s = &o["services"];
         assert_eq!(s["web"]["networks"]["automata"]["aliases"], json!(["shop", "web.shop"]));
-        assert_eq!(s["web"]["environment"], json!({ "K": "a$$b" }));
+        assert_eq!(s["web"]["environment"], json!({ "K": "${K?required}" }));
         assert_eq!(s["api"]["networks"], json!({ "back": {}, "automata": { "aliases": ["api.shop"] } }));
         assert!(s["api"].get("environment").is_none());
         assert!(s["db"].get("networks").is_none());

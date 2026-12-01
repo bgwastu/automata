@@ -114,7 +114,7 @@ function render() {
   if (current) renderWorkspace(current, id);
   const key = current && JSON.stringify([
     current.name, activeView, id,
-    activeView === "logs" ? (id ? selected?.state : current.rev) : activeView === "backups" ? current.backup.last : null,
+    activeView === "logs" ? (id ? selected?.state : current.revision) : activeView === "backups" ? current.backup.last : null,
     activeView === "deployments" ? current.history_head : null,
   ]);
   if (key !== panelKey) {
@@ -190,7 +190,7 @@ function openPanel(app, tab, id, container) {
   }
   if (tab === "logs") {
     const query = new URLSearchParams({ details: "true", ...(id && { container: id }) });
-    const url = (id ? container : app.rev) ? `${appApi(app.name)}/logs?${query}` : null;
+    const url = (id ? container : app.revision) ? `${appApi(app.name)}/logs?${query}` : null;
     return followOutput(url, tab, refresh, {
       source: container?.name,
       unavailable: id ? "This container is unavailable. Choose another container or view all app containers." : "This app has not been deployed.",

@@ -56,6 +56,15 @@
         "null"
       ]
     },
+    "schema_version": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint8",
+      "maximum": 2,
+      "minimum": 1
+    },
     "self_update": {
       "type": [
         "boolean",
@@ -168,6 +177,12 @@
       "type": "object",
       "properties": {
         "CLOUDFLARE_API_TOKEN": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "DASHBOARD_PASSWORD": {
           "type": [
             "string",
             "null"

@@ -19,24 +19,26 @@ Create a directory for the infra config with these two files:
 
 ```yaml
 # automata.yml
+schema_version: 2
 dashboard:
   auth: password
+encrypted_env:
+  DASHBOARD_PASSWORD: "<ciphertext from automata encrypt>"
 ```
 
 ```yaml
 # apps/whoami/automata.yml
 image: traefik/whoami:latest
-port: 80
 ```
 
-In `/etc/automata/env`, set `INFRA_REPO` to the absolute path of the infra directory and set `DASHBOARD_PASSWORD`. Keep the file readable only by root.
+Set `INFRA_REPO` and `AUTOMATA_PASSWORD` in the root-only `/etc/automata/env`. Use the passphrase to encrypt the dashboard password before saving the YAML.
 
 From the infra directory, check the config with the service environment and start Automata:
 
 ```sh
 sudo systemd-run --wait --pipe --collect \
   --property=EnvironmentFile=/etc/automata/env \
-  /usr/local/bin/automata check "$PWD" --require-secrets &&
+  /usr/local/bin/automata check "$PWD" --deploy &&
 sudo systemctl start automata
 ```
 
@@ -73,9 +75,9 @@ Use names that are unique within the app. Set `paused: true` to suspend the sche
 
 ## Publish with Cloudflare
 
-Set `CLOUDFLARE_API_TOKEN` in `/etc/automata/env` or encrypt it in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
+Encrypt `CLOUDFLARE_API_TOKEN` under `encrypted_env` in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
 
-Add `domains: [whoami.example.com]` to the app config. A route uses the main service by default. Set a different target with `{ host: api.example.com, service: api, port: 8080 }`.
+Add `routes: [{host: whoami.example.com, service: app, port: 80}]` to the app config. Each route names its Compose service. Image-only and Dockerfile-only apps use the generated service `app`.
 
 To publish Automata itself, set `dashboard.domain` in the root config. Create an Access application for that hostname before setting `dashboard.auth: access`. If you use password login, keep `dashboard.auth: password`.
 
@@ -91,8 +93,10 @@ access_policies:
 Opt in on each hostname:
 
 ```yaml
-domains:
+routes:
   - host: app.example.com
+    service: web
+    port: 3000
     access:
       policy: staff
       protect: ["/"]
@@ -113,13 +117,53 @@ Set `AUTOMATA_PASSWORD` on the server and where you encrypt secrets. Keep a priv
 automata encrypt < /path/to/secret
 ```
 
-Put the ciphertext under `encrypted_env` in the app config. The root config accepts `encrypted_env.CLOUDFLARE_API_TOKEN`. The command preserves the input exactly, including any trailing newline.
+Put the ciphertext under `encrypted_env` in the app config. The root config also
+accepts encrypted `DASHBOARD_PASSWORD` and `CLOUDFLARE_API_TOKEN`. The command
+preserves the input exactly, including a trailing newline. Use `env` for plain
+application settings shared through Compose interpolation.
 
-For host-local secrets, list variable names under `secret_env`. Store `NAME=value` entries in `/etc/automata/secrets/<app>.env`. Keep the directory at `0700` and files at `0600`.
+```yaml
+# apps/example/automata.yml
+env:
+  LOG_LEVEL: info
+encrypted_env:
+  API_TOKEN: "<ciphertext from automata encrypt>"
+```
+
+Set container environment variables in Compose using references to the app
+config. Generated single-service apps receive the app variables automatically.
+For an app with a remote `source`, an infra-side `compose.override.yaml` can wire
+the published Compose services without modifying the source repository.
+
+```yaml
+# apps/example/compose.yaml
+services:
+  api:
+    image: ghcr.io/example/api:latest
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL}
+      API_TOKEN: ${API_TOKEN:?required}
+```
+
+### Upgrade a schema 1 repository
+
+1. Install the new Automata release. Repositories without `schema_version` keep
+   their legacy config behavior during this step.
+2. On a separate config revision, convert all app hostnames to `routes`.
+   Replace implicit Compose variable injection with explicit service mappings.
+   Convert `backup: true` to `backup: {}` and convert old backup commands to
+   `backup: {mode: hook, hook: {service: db, command: ...}}`. Adopt existing scheduled
+   jobs in app YAML before migrating. An omitted `jobs` list now removes the app's jobs.
+3. Encrypt values declared through `secret_env` and remove that field. Set
+   `schema_version: 2` in the root config. Run `automata check --deploy` using
+   the service environment before pushing.
+4. Verify the new app deployments and a rollback. Some retained schema 1
+   deployments still need their original Compose files and host-local inputs.
+   Retire those files after the corresponding deployments expire.
 
 ## Back up apps
 
-Grant **Workers R2 Storage Edit**, then set `backup: { bucket: my-backups }` in the root config and `backup: true` on each app to back up. The default mode pauses the app during the copy. Set `backup.schedule` in the root config to change the default 03:00 host-local schedule. Use `backup.before` with `backup.service` when an app needs a database dump first.
+Grant **Workers R2 Storage Edit**, then set `backup: { bucket: my-backups }` in the root config and `backup: {}` on each app to back up. The default mode pauses the app during the copy. Set `backup.schedule` in the root config to change the default 03:00 host-local schedule. Use `backup.mode: hook` with `backup.hook.service` and `backup.hook.command` when an app needs a database dump first.
 
 Use **Backups** to find snapshots and use the host API to test or restore one. Include `DATA_DIR/state.json` and `DATA_DIR/operations.sqlite` in host backups. Use SQLite’s backup command or stop Automata before copying the database.
 
@@ -149,9 +193,13 @@ If `DATA_DIR` is customized, use the socket in that directory.
 | `POST /api/apps/<app>/jobs/<id>/run` | Run a job |
 | `POST /api/apps/<app>/job-runs/<id>/cancel` | Cancel a run |
 
-List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, or `/jobs`. The jobs response includes recent runs.
+Every accepted action returns an `operation_id` and a `Location` header. On the
+operator socket, read `GET /api/operations/<id>` for status and
+`GET /api/operations/<id>/logs` for output. App task and job history remain
+available. List snapshot, deployment, and job IDs using
+`GET /api/apps/<app>/snapshots`, `/deployments`, or `/jobs`.
 
-To migrate existing API jobs, export their definitions and add them to the app’s YAML. Jobs with matching names keep their IDs and run history. Legacy jobs keep their schedules until the app declares `jobs`. Once it does, jobs omitted from the list are retired. An empty list retires every job for that app.
+To migrate existing API jobs, export their definitions and add them to the app’s YAML. Jobs with matching names keep their IDs and run history. With schema 2, both an omitted list and an empty list retire the app’s jobs.
 
 ```sh
 operator http://localhost/api/apps/whoami/jobs | jq '{jobs: [.jobs[] | del(.id, .next_at)]}'
@@ -163,6 +211,6 @@ Remove the app folder or hostname from the infra repo and push. Automata applies
 
 ## Updates and schemas
 
-Automata installs signed updates automatically unless `self_update: false` is set. Run `automata check /path/to/infra` before pushing to validate Automata YAML, hostnames, and Access policy references. The command runs locally. Add `--require-secrets` in the service environment to check required secrets.
+Automata installs signed updates automatically unless `self_update: false` is set. Run `automata check /path/to/infra` before pushing to validate Automata YAML, hostnames, and Access policy references. The command runs locally. Use `--deploy` in the service environment to also decrypt configuration and validate Compose, service targets, and job and backup hooks.
 
 See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for configuration options.

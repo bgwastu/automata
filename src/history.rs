@@ -133,15 +133,18 @@ pub async fn recover(ctx: &Ctx) {
         let staged = entry.release.take();
         let current = ctx.app(&name, |app| app.current.clone());
         let log = |line: &str| ctx.log(&name, line);
-        let recovery = if let Some(prior) = active(ctx, &name).filter(|d| d.release.is_some()) {
-            start(ctx, &name, &prior).await
-        } else if let Some(prior) = current {
-            docker::must(deploy::compose(&name, &prior, deploy::UP), log).await
-        } else if let Some(staged) = staged {
-            docker::must(deploy::compose(&name, &staged, &["down", "--remove-orphans"]), log).await
-        } else {
-            Ok(())
-        };
+        let recovery = async {
+            if let Some(prior) = active(ctx, &name).filter(|d| d.release.is_some()) {
+                start(ctx, &name, &prior).await
+            } else if let Some(prior) = current {
+                docker::must(deploy::compose(&name, &prior, deploy::UP)?, log).await
+            } else if let Some(staged) = staged {
+                docker::must(deploy::compose(&name, &staged, &["down", "--remove-orphans"])?, log).await
+            } else {
+                Ok(())
+            }
+        }
+        .await;
         if let Err(error) = recovery {
             message.push_str(&format!("\nRecovery failed: {error:#}"));
             ctx.log(&name, format!("recovery failed: {error:#}"));
@@ -248,7 +251,7 @@ async fn registry_refs(
     images: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let compose: serde_json::Value =
-        serde_json::from_str(&docker::output(deploy::compose(name, release, &["config", "--format", "json"])).await?)?;
+        serde_json::from_str(&docker::output(deploy::compose(name, release, &["config", "--format", "json"])?).await?)?;
     let services = images
         .iter()
         .filter_map(|(service, id)| {
@@ -388,7 +391,10 @@ pub async fn start(ctx: &Ctx, name: &str, entry: &Deployment) -> Result<()> {
     let file = release.dir.join("rollback.json");
     write_private(&file, &serde_json::to_vec(&json!({ "services": services }))?).await?;
     let args = ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "300", "--remove-orphans"];
-    let result = docker::must(deploy::compose_with(name, release, Some(&file), &args), |l| ctx.log(name, l)).await;
+    let result = match deploy::compose_with(name, release, Some(&file), &args) {
+        Ok(command) => docker::must(command, |l| ctx.log(name, l)).await,
+        Err(error) => Err(error),
+    };
     let _ = tokio::fs::remove_file(file).await;
     result?;
     deploy::settled(ctx, name).await?;
@@ -460,6 +466,7 @@ mod tests {
             compose: PathBuf::from("compose.yaml"),
             at: 0,
             domains: None,
+            encrypted_environment: false,
         });
         entry
     }

@@ -13,12 +13,6 @@
         }
       ]
     },
-    "domains": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/RawDomain"
-      }
-    },
     "encrypted_env": {
       "description": "Passphrase-encrypted values stored in Git.",
       "type": "object",
@@ -49,28 +43,11 @@
         "$ref": "#/$defs/JobSpec"
       }
     },
-    "port": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "uint16",
-      "maximum": 65535,
-      "minimum": 0
-    },
-    "secret_env": {
-      "description": "Names read from the server's private file for this app.",
+    "routes": {
       "type": "array",
-      "default": [],
       "items": {
-        "type": "string"
+        "$ref": "#/$defs/RawRoute"
       }
-    },
-    "service": {
-      "type": [
-        "string",
-        "null"
-      ]
     },
     "source": {
       "anyOf": [
@@ -201,20 +178,37 @@
     "RawAppBackup": {
       "anyOf": [
         {
-          "type": "boolean"
-        },
-        {
           "$ref": "#/$defs/RawBackupOptions"
         }
+      ]
+    },
+    "RawBackupHook": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "command"
       ]
     },
     "RawBackupOptions": {
       "type": "object",
       "properties": {
-        "before": {
-          "type": [
-            "string",
-            "null"
+        "hook": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawBackupHook"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "mode": {
@@ -232,28 +226,25 @@
             "string",
             "null"
           ]
-        },
-        "service": {
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "additionalProperties": false
     },
-    "RawDomain": {
-      "description": "`app.example.com`, or the long form with a port or service.",
+    "RawEnv": {
       "anyOf": [
         {
           "type": "string"
         },
         {
-          "$ref": "#/$defs/RawDomainFull"
+          "type": "boolean"
+        },
+        {
+          "type": "number",
+          "format": "double"
         }
       ]
     },
-    "RawDomainFull": {
+    "RawRoute": {
       "type": "object",
       "properties": {
         "access": {
@@ -270,38 +261,20 @@
           "type": "string"
         },
         "port": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0
         },
         "service": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "additionalProperties": false,
       "required": [
-        "host"
-      ]
-    },
-    "RawEnv": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "number",
-          "format": "double"
-        }
+        "host",
+        "service",
+        "port"
       ]
     },
     "RawSource": {

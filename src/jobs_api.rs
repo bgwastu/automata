@@ -82,14 +82,14 @@ async fn list(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
 
 async fn run(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
     check_app(&ctx, &app)?;
-    edit(&ctx, ctx.operations.enqueue(&app, id)?, |id| {
-        (StatusCode::ACCEPTED, Json(json!({ "id": id }))).into_response()
+    edit(&ctx, ctx.operations.enqueue(&app, id)?, |(run, operation)| {
+        crate::server::accepted_operation(operation, json!({ "id": run }))
     })
 }
 
 async fn cancel(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
     check_app(&ctx, &app)?;
-    edit(&ctx, ctx.operations.cancel(&app, id)?, |_| StatusCode::ACCEPTED.into_response())
+    edit(&ctx, ctx.operations.cancel(&app, id)?, |op| crate::server::accepted_operation(op, json!({ "id": id })))
 }
 
 async fn logs(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
