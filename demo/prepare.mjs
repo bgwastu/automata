@@ -10,6 +10,7 @@ const assets = {
   "api/dashboard/view.js": "view.js",
   "api/dashboard/jobs.js": "jobs.js",
   "api/dashboard/logs.js": "logs.js",
+  "api/dashboard/monitor.js": "monitor.js",
   "api/dashboard/toast.js": "toast.js",
 };
 

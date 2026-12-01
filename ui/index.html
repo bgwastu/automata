@@ -77,10 +77,10 @@ SOFTWARE.
     <header class="masthead">
       <div class="shell mast-inner">
         <a class="brand" href="#" aria-label="Automata home"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>Automata</a>
-        <span id="demo-label" class="pill demo-label" hidden>Read-only demo</span>
+        <span id="demo-label" class="pill demo-label" hidden>Demo</span>
         <nav class="mast-nav" aria-label="Dashboard">
           <a class="home-link" id="home-link" href="#" hidden><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>All apps</a>
-          <a class="home-link" id="status-link" href="#status"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Status</a>
+          <a class="home-link" id="status-link" href="#monitoring"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Monitoring</a>
         </nav>
       </div>
     </header>
@@ -90,12 +90,26 @@ SOFTWARE.
         <header class="page-heading">
           <div>
             <h1 id="apps-title" tabindex="-1">Apps</h1>
-            <p id="app-summary" class="subheading" role="status"></p>
           </div>
-          <label class="app-search" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-            <input id="app-search" type="search" placeholder="Search apps" aria-label="Search apps by name or hostname" />
-          </label>
+          <div class="app-controls">
+            <label class="app-search" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+              <input id="app-search" type="search" placeholder="Search apps" aria-label="Search apps, hostnames, or deployments" />
+            </label>
+            <label id="app-order" class="app-order" for="app-sort" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg>
+              <select id="app-sort" aria-label="Sort apps">
+                <option value="deployed:descending" selected>Latest deploy or update</option>
+                <option value="deployed:ascending">Oldest deploy or update</option>
+                <option value="runtime:ascending">Needs attention first</option>
+                <option value="runtime:descending">Needs attention last</option>
+                <option value="name:ascending">App name A to Z</option>
+                <option value="name:descending">App name Z to A</option>
+                <option value="routes:ascending">Hostname A to Z</option>
+                <option value="routes:descending">Hostname Z to A</option>
+              </select>
+            </label>
+          </div>
         </header>
         <div id="infra-strip" class="infra-strip" hidden>
           <div class="repo-line"><svg class="icon" aria-hidden="true"><use href="#i-git"/></svg><span id="infra"></span></div>
@@ -114,57 +128,44 @@ SOFTWARE.
           </div>
         </div>
         <p id="empty" class="empty" role="status" hidden></p>
-        <div id="app-sort-mobile" class="app-sort-mobile" hidden>
-          <label for="app-sort">Sort by</label>
-          <select id="app-sort">
-            <option value="runtime:ascending">Runtime with issues first</option>
-            <option value="runtime:descending">Runtime with issues last</option>
-            <option value="name:ascending">App name (A to Z)</option>
-            <option value="name:descending">App name (Z to A)</option>
-            <option value="deployed:descending">Newest deploy first</option>
-            <option value="deployed:ascending">Oldest deploy first</option>
-            <option value="routes:ascending">Route name (A to Z)</option>
-            <option value="routes:descending">Route name (Z to A)</option>
-          </select>
-        </div>
-        <table id="app-table" class="app-table" aria-label="Apps" role="table" hidden>
-          <thead role="rowgroup"><tr role="row">
-            <th scope="col">
-              <span class="app-column-label">App</span>
-              <button type="button" class="app-sort-button" data-sort="name">App <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg></button>
-            </th>
-            <th scope="col">
-              <span class="app-column-label">Runtime</span>
-              <button type="button" class="app-sort-button" data-sort="runtime">Runtime <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg></button>
-            </th>
-            <th scope="col">
-              <span class="app-column-label">Last deploy</span>
-              <button type="button" class="app-sort-button" data-sort="deployed">Last deploy <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg></button>
-            </th>
-            <th scope="col">
-              <span class="app-column-label">Routes</span>
-              <button type="button" class="app-sort-button" data-sort="routes">Routes <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg></button>
-            </th>
-          </tr></thead>
-          <tbody id="apps" role="rowgroup"></tbody>
-        </table>
+        <ul id="apps" class="app-list" role="list" aria-label="Apps" hidden></ul>
       </section>
       <section id="system-status" aria-labelledby="status-title" hidden>
-        <header class="page-heading"><h1 id="status-title" tabindex="-1">Status</h1></header>
+        <header class="page-heading monitor-heading">
+          <div>
+            <h1 id="status-title" tabindex="-1">Monitoring</h1>
+            <nav id="monitor-scope" class="monitor-scope" aria-label="Monitoring scope" hidden></nav>
+          </div>
+          <label class="monitor-range" for="monitor-range">Time range
+            <select id="monitor-range">
+              <option value="live" selected>Live (last 5 minutes)</option>
+              <option value="1h">Last hour</option>
+              <option value="6h">Last 6 hours</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </select>
+          </label>
+        </header>
         <div id="status-content"></div>
+        <details class="disclosure monitor-diagnostics">
+          <summary>Infrastructure diagnostics</summary>
+          <div id="monitor-diagnostics"></div>
+        </details>
       </section>
       <section id="workspace-loading" role="status" hidden></section>
       <section id="workspace" class="workspace" aria-labelledby="app-name" hidden>
         <header class="page-heading app-heading">
-          <div>
+          <div id="workspace-avatar"></div>
+          <div class="app-title">
             <h1 id="app-name" tabindex="-1"></h1>
-            <div id="app-status" class="subheading"></div>
+            <div id="app-status" class="app-runtime"></div>
           </div>
         </header>
         <section id="app-error" class="incident" aria-labelledby="incident-title" hidden>
           <strong id="incident-title"></strong>
           <p id="incident-detail"></p>
-          <a id="incident-output"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>View activity</a>
+          <a id="incident-output"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>View deployments</a>
         </section>
         <nav class="tabs" aria-label="App views">
           <a data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
@@ -174,7 +175,11 @@ SOFTWARE.
           <a data-view="activity"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Activity</a>
           <a data-view="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups</a>
         </nav>
-        <div id="overview" class="overview" hidden></div>
+        <div id="overview" class="overview" hidden>
+          <section id="overview-release" class="release-panel" aria-labelledby="deployment-title"></section>
+          <section id="overview-metrics"></section>
+          <div id="overview-inventory"></div>
+        </div>
         <section id="output" class="output" aria-label="Live output" hidden>
           <div class="log-toolbar">
             <label id="log-container-label" class="log-container" hidden>
@@ -200,6 +205,13 @@ SOFTWARE.
         </section>
         <section id="deployments" class="snapshots" aria-label="Deployments" hidden>
           <p id="rollback-hold" class="rollback-hold" hidden>Automatic deploys and image updates are paused for this app.</p>
+          <section id="live-deploy" class="live-deploy" aria-labelledby="live-deploy-title" hidden>
+            <header>
+              <h2 id="live-deploy-title">Live deploy logs</h2>
+              <span id="live-deploy-phase"></span>
+            </header>
+            <p id="deploy-queued" class="muted" hidden>Logs will appear when the deployment starts.</p>
+          </section>
           <div id="deployment-list"></div>
         </section>
         <section id="jobs" class="snapshots" aria-label="Jobs" hidden>
@@ -209,8 +221,8 @@ SOFTWARE.
           <div id="job-runs"></div>
         </section>
         <section id="activity" class="snapshots" aria-label="Activity" hidden>
-          <details id="task-output" class="task-output">
-            <summary><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Task output<svg class="icon disclosure-arrow" aria-hidden="true"><use href="#i-down"/></svg></summary>
+          <details id="task-output" class="task-output disclosure">
+            <summary><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Task output</summary>
           </details>
           <div id="activity-list"></div>
         </section>

@@ -25,7 +25,7 @@ function eventRow(glyph, label, meta, result, detail, key) {
     <div class="event-body">
       <strong>${escape(label)}</strong>
       <div class="event-meta">${meta}</div>
-      ${detail ? `<details data-event="${escape(key)}"><summary>Details${icon("down")}</summary><p>${escape(detail)}</p></details>` : ""}
+      ${detail ? `<details class="disclosure-inline" data-event="${escape(key)}"><summary>Details</summary><p>${escape(detail)}</p></details>` : ""}
     </div>
     <div class="event-result">${result}</div>
   </li>`;

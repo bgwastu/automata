@@ -17,6 +17,8 @@ use crate::sched::Scheduler;
 pub struct Release {
     pub rev: String,
     pub commit: Option<String>,
+    #[serde(default)]
+    pub source: Option<crate::commits::Repository>,
     /// Infra repo commit the release was deployed from.
     #[serde(default)]
     pub infra: Option<String>,
@@ -123,12 +125,14 @@ struct Log {
 
 struct Busy {
     count: usize,
+    at: i64,
     label: String,
 }
 
 pub struct Ctx {
     pub env: Env,
     pub http: reqwest::Client,
+    pub commits: crate::commits::Catalog,
     #[cfg(test)]
     pub cloudflare_test_origin: Option<String>,
     state: Mutex<State>,
@@ -147,6 +151,7 @@ pub struct Ctx {
     queue: tokio::sync::Mutex<()>,
     logs: Mutex<HashMap<String, Log>>,
     pub changed: watch::Sender<u64>,
+    pub metric_samples: watch::Sender<i64>,
     pub wake: Notify,
     pub scheduler: Scheduler,
     pub operations: crate::operations::Operations,
@@ -176,6 +181,7 @@ impl Ctx {
                 // a sync every few minutes does not reuse one that is already closed.
                 .pool_idle_timeout(Duration::from_secs(20))
                 .build()?,
+            commits: crate::commits::Catalog::open(&env.data),
             env,
             #[cfg(test)]
             cloudflare_test_origin: None,
@@ -193,6 +199,7 @@ impl Ctx {
             queue: tokio::sync::Mutex::new(()),
             logs: Mutex::default(),
             changed: watch::channel(0).0,
+            metric_samples: watch::channel(0).0,
             wake: Notify::new(),
             scheduler: Scheduler::default(),
             operations,
@@ -244,8 +251,13 @@ impl Ctx {
     }
 
     pub fn busy(&self, name: &str) -> Option<String> {
-        let active = self.busy.lock().unwrap().get(name).map(|busy| busy.label.clone());
-        active.or_else(|| self.restore_pending(name).then(|| "Restore recovery required".into()))
+        self.busy_task(name)
+            .map(|(label, _)| label)
+            .or_else(|| self.restore_pending(name).then(|| "Restore recovery required".into()))
+    }
+
+    pub fn busy_task(&self, name: &str) -> Option<(String, i64)> {
+        self.busy.lock().unwrap().get(name).map(|busy| (busy.label.clone(), busy.at))
     }
 
     pub fn restore_pending(&self, name: &str) -> bool {
@@ -260,7 +272,9 @@ impl Ctx {
         if exclusive && busy.contains_key(name) {
             return false;
         }
-        busy.entry(name.into()).or_insert_with(|| Busy { count: 0, label: format!("{label} queued") }).count += 1;
+        busy.entry(name.into())
+            .or_insert_with(|| Busy { count: 0, at: now_ms(), label: format!("{label} queued") })
+            .count += 1;
         drop(busy);
         self.changed();
         true
@@ -339,7 +353,14 @@ impl Ctx {
         let app = self.app_locks.lock().unwrap().entry(name.into()).or_default().clone();
         let _app = app.lock().await;
         let _turn = if heavy { Some(self.queue.lock().await) } else { None };
-        self.busy.lock().unwrap().get_mut(name).unwrap().label = label.into();
+        {
+            let mut busy = self.busy.lock().unwrap();
+            let task = busy.get_mut(name).unwrap();
+            if task.label != format!("{label} queued") {
+                task.at = now_ms();
+            }
+            task.label = label.into();
+        }
         self.changed();
         let out = task.await;
         self.release_reservation(name);

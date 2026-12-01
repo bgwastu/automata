@@ -19,6 +19,7 @@ use crate::history::{self, Deployment, Kind};
 pub struct Target {
     pub rev: String,
     pub commit: Option<String>,
+    pub source: Option<crate::commits::Repository>,
     /// Infra repo commit the app's folder was read from. Not part of the rev: an infra change
     /// elsewhere in the repo does not redeploy this app.
     pub infra: Option<String>,
@@ -73,8 +74,8 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     if ctx.app(name, |s| s.rollback_hold) {
         return;
     }
-    history::seed(ctx, name, None).await;
     ctx.log_clear(name);
+    history::seed(ctx, name, None).await;
     let mut entry = Deployment::new(Kind::Deploy, target);
     let dir = ctx.builds(name).join(format!("{}-{}", target.rev, entry.id));
     let current = ctx.app(name, |s| s.current.clone());
@@ -166,6 +167,7 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
     let release = Release {
         rev: target.rev.clone(),
         commit: target.commit.clone(),
+        source: target.source.clone(),
         infra: target.infra.clone(),
         dir: dir.into(),
         compose: file,

@@ -51,7 +51,7 @@ export function followOutput(url, tab, refresh, options = {}) {
     if (ended) parts.push(ended);
     else if (reconnecting) parts.push("Connection lost. Reconnecting…");
     else if (!connected) parts.push("Connecting…");
-    else if (!records.length) parts.push(tab === "logs" ? "No container output yet." : "No task output yet.");
+    else if (!records.length) parts.push(tab === "logs" ? "No container output yet." : tab === "deployments" ? "Waiting for deploy output…" : "No task output yet.");
     else if (log.hidden && search.value) parts.push("No matching output.");
     else if (!paused) parts.push("Live");
     if (copyResult) parts.push(copyResult);

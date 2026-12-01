@@ -1,4 +1,6 @@
 const minute = 60_000;
+const liveStep = 5_000;
+let scenarioAt;
 const hour = 60 * minute;
 const day = 24 * hour;
 const infraCommit = "be0d247eab8f026af27fc5f35ecd185981c0a93c";
@@ -6,13 +8,13 @@ const nextCommit = "f32b6a1f916f0a278cb86bd00f371f4dfcc9facc";
 
 const samples = [
   {
-    name: "studio-api", repository: "example/studio-api", commit: "43fc731af324d07d5da57187d2eacd62bbb04f22",
+    name: "studio-api", subject: "Index project updates in the background", repository: "example/studio-api", commit: "43fc731af324d07d5da57187d2eacd62bbb04f22",
     routes: { "api.studio.example": { status: "protected", public_paths: ["/health", "/webhooks", "/webhooks/*"] } },
     managed: ["api.studio.example"], services: { web: "ghcr.io/example/studio-api:1.8.2", db: "postgres:17-alpine", cache: "redis:7-alpine" },
     backup: true, job: "Refresh search index", deployedHours: 3,
   },
   {
-    name: "portfolio", repository: "example/portfolio", commit: "113db8e0f98c481facf8202dce82bca6ccc11ad9",
+    name: "portfolio", subject: "Publish the winter case studies", repository: "example/portfolio", commit: "113db8e0f98c481facf8202dce82bca6ccc11ad9",
     routes: { "studio.example": { status: "no_application", public_paths: [] } },
     services: { web: "ghcr.io/example/portfolio:2.3.1" }, deployedHours: 18,
   },
@@ -23,9 +25,9 @@ const samples = [
     backup: true, deployedHours: 48,
   },
   {
-    name: "queue-worker", repository: "example/queue-worker", commit: "b2a2d55c7aac3c85d8e9c20ba281532e4462e78d",
+    name: "queue-worker", subject: "Retry jobs with exponential backoff", repository: "example/queue-worker", commit: "b2a2d55c7aac3c85d8e9c20ba281532e4462e78d",
     routes: {}, services: { worker: "ghcr.io/example/queue-worker:1.4.0" },
-    job: "Purge expired jobs", deployedHours: 9,
+    job: "Purge expired jobs", deployedHours: 9, deploying: true,
   },
   {
     name: "notes", image: "ghcr.io/example/notes:0.9.0",
@@ -34,6 +36,12 @@ const samples = [
     failure: "The new web container did not pass its health check. The previous release is still running.",
   },
 ];
+
+const infraGit = (sha = infraCommit, subject = "Refresh service images and backup schedules") =>
+  ({ repo: "example/studio-infra", branch: "main", sha, subject });
+
+const sourceGit = (sample, sha = sample.commit, subject = sample.subject) =>
+  sample.repository ? { repo: sample.repository, branch: "main", sha, subject } : null;
 
 function appState(sample, now) {
   const deployed = now - sample.deployedHours * hour;
@@ -47,23 +55,29 @@ function appState(sample, now) {
     urls: Object.keys(sample.routes), route_access: sample.routes, managed_access: sample.managed || [],
     revision: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), source_commit: sample.commit || null,
     deployed_infra_commit: infraCommit, image: sample.image || null, containers, deployed_at: deployed,
-    failed: sample.failure ? nextCommit : null, error: sample.failure || null, busy: null,
+    failed: sample.failure ? nextCommit : null, error: sample.failure || null, busy: sample.deploying ? "deploy" : null,
+    deployment_phase: sample.deploying ? "running" : null,
+    deployment_activity_at: sample.deploying ? now - 2 * minute : sample.failure ? now - 28 * minute : deployed,
     backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true } } : null,
-    history_head: "current", rollback_hold: false,
+    running_deploy: {
+      id: "current", kind: sample.image ? "image_update" : "deploy",
+      git: sourceGit(sample), infra_git: infraGit(), image_names: sample.services, has_logs: true,
+    },
+    history_head: sample.failure ? "failed" : "current", rollback_hold: false,
   };
 }
 
 function status(now) {
   return {
-    demo: true, version: "0.6.0", latest: null,
+    demo: true, version: "0.16.0", latest: null,
     domain: "automata-demo.wastu.workers.dev", auth: { mode: "demo", access: "off", password: false },
     infra: {
-      repo: "example/studio-infra", desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
+      repo: "example/studio-infra", applied_git: infraGit(), desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
       result: true, synced_at: now - 2 * minute, applied: { commit: infraCommit, at: now - 3 * hour },
       access_management: { checked_at: now - 2 * minute, problem: null },
     },
     settings: {
-      automatic_updates: true, timezone: "UTC", image_check_schedule: "0 * * * *",
+      automatic_updates: true, timezone: "UTC", image_check_schedule: "* * * * *",
       cleanup_schedule: "0 4 * * 0", tunnel_name: "studio-edge", cloudflare_api_configured: false,
       backup: { bucket: "studio-backups", prefix: "", schedule: "0 3 * * *" },
     },
@@ -74,14 +88,18 @@ function status(now) {
 function deployments(sample, now) {
   const app = appState(sample, now);
   const current = {
-    id: "current", kind: "deploy", active: true, rev: app.revision, at: app.deployed_at,
-    commit: app.source_commit, infra_commit: infraCommit, images: sample.services, has_logs: true,
+    id: "current", kind: app.running_deploy.kind, active: true, rev: app.revision, at: app.deployed_at,
+    commit: app.source_commit, git: sourceGit(sample), infra_commit: infraCommit, infra_git: infraGit(),
+    images: sample.services, image_names: sample.services, has_logs: true,
   };
   const previous = {
-    ...current, id: "previous", active: false, rev: "8fd652a", at: current.at - 3 * day, can_rollback: true,
+    ...current, id: "previous", kind: "deploy", active: false, rev: "8fd652a", at: current.at - 3 * day, can_rollback: true,
+    git: sourceGit(sample, "8fd652abec0d247eab8f026af27fc5f35ecd185981", "Refresh service configuration"),
+    infra_git: infraGit(infraCommit, "Add production route"),
   };
   return sample.failure ? [
-    { ...current, id: "failed", active: false, rev: nextCommit.slice(0, 7), at: now - 28 * minute, error: sample.failure },
+    { ...current, id: "failed", kind: "deploy", active: false, rev: nextCommit.slice(0, 7), at: now - 28 * minute, error: sample.failure,
+      infra_commit: nextCommit, infra_git: infraGit(nextCommit, "Upgrade Notes to 0.10.0") },
     current, previous,
   ] : [current, previous];
 }
@@ -111,7 +129,7 @@ function jobs(sample, now) {
 
 function activity(sample, now) {
   const entries = deployments(sample, now).map(entry => ({
-    kind: "deployment", label: `Deploy ${entry.rev}`, at: entry.at,
+    kind: "deployment", label: entry.git?.subject || entry.infra_git.subject, at: entry.at,
     status: entry.error ? "failed" : "succeeded", detail: entry.error,
   }));
   if (sample.backup) entries.push({ kind: "backup", label: "Backup", at: now - 17 * hour, status: "succeeded" });
@@ -124,6 +142,64 @@ function activity(sample, now) {
   return entries.sort((a, b) => b.at - a.at);
 }
 
+const horizons = { live: [5 * minute, liveStep], "1h": [hour, 30_000], "6h": [6 * hour, 2 * minute], "24h": [day, 5 * minute],
+  "7d": [7 * day, hour], "30d": [30 * day, 4 * hour] };
+const mib = 1024 ** 2;
+const gib = 1024 ** 3;
+
+function readings(sample, service, at) {
+  const age = scenarioAt - at;
+  const shape = (1 + Math.sin(age / (7.2 * minute)) * Math.cos(age / (42 * minute))) / 2;
+  const noise = (1 + Math.sin(at / 13_000)) * 0.5;
+  const isStudio = sample?.name === "studio-api";
+  const spikes = age > 3 * minute && age < 9 * minute ? Math.sin(Math.PI * (age - 3 * minute) / (6 * minute)) : 0;
+  const cpu = sample ? (isStudio ? 9 : 4) * shape + noise + (isStudio ? 60 * spikes : 0) : 28 + shape * 22 + noise * 10 + spikes * 24;
+  const parts = Object.keys(sample?.services || {});
+  const share = service ? (parts.length === 1 ? 1 : service === "web" ? 0.58 : service === "db" ? 0.32 : 0.1) : 1;
+  return {
+    cpu: cpu * share,
+    memory: (sample ? ((isStudio ? 725 : 180) + shape * 58 + spikes * 220) * share * mib :
+      (5.4 + shape * 1.2 + spikes * 2) * gib),
+    memory_limit: sample ? null : 16 * gib,
+    disk: sample ? null : (71.4 - Math.min(age / day, 29) * 0.16 + shape * 0.35) * gib,
+    disk_limit: sample ? null : 96 * gib,
+    rx: (sample ? (isStudio ? 45 : 6) + shape * 43 + spikes * 250 : 330 + shape * 430 + spikes * 1450) * 1024 * share,
+    tx: (sample ? (isStudio ? 28 : 3) + noise * 37 + spikes * 130 : 215 + noise * 260 + spikes * 520) * 1024 * share,
+  };
+}
+
+function monitoring(params, now) {
+  const range = params.get("range") || "live";
+  const horizon = Object.hasOwn(horizons, range) && horizons[range];
+  const app = params.get("app"), service = params.get("service"), container = params.get("container");
+  const sample = app ? samples.find(item => item.name === app) : undefined;
+  if (!horizon || (service && !app) || (container && !service)) return text("Invalid monitoring scope", 400);
+  if (app && !sample) return text("App not found", 404);
+  const [span, step] = horizon;
+  const missing = (service && !Object.hasOwn(sample.services, service)) || (container && container !== `${app}-${service}`);
+  const points = missing ? [] : Array.from({ length: Math.floor(span / step) + 1 }, (_, index) => {
+    const at = now - index * step;
+    return { at, ...readings(sample, service, at) };
+  }).reverse();
+  const rows = missing || container ? [] : service ? [
+    { app, service, container: `${app}-${service}`, ...readings(sample, service, now) },
+  ] : app ? Object.keys(sample.services).map(service => ({ app, service, container: "", ...readings(sample, service, now) }))
+    : samples.map(item => ({ app: item.name, service: "", container: "", ...readings(item, null, now) }));
+  const events = (sample ? [sample] : samples).flatMap(item => deployments(item, scenarioAt).map(entry => ({
+    at: entry.at, app: item.name, kind: entry.kind, label: entry.git?.subject || entry.infra_git.subject,
+    failed: !!entry.error,
+  })));
+  if ((!app || app === "studio-api") && (!service || service === "web")) events.push({
+    at: scenarioAt - 3 * minute, app: "studio-api", service: "web", container: "studio-api-web",
+    kind: "restart", label: "studio-api-web-1 restarted", failed: false,
+  });
+  return json({
+    from: now - span, to: now, step, collected_at: now, docker_ok: true, points, rows,
+    latest: missing ? null : readings(sample, service, now),
+    events: events.filter(event => event.at >= now - span).sort((a, b) => b.at - a.at),
+  });
+}
+
 const text = (body, status = 200) => new Response(body, {
   status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
 });
@@ -131,6 +207,53 @@ const json = value => Response.json(value, { headers: { "Cache-Control": "no-sto
 const stream = lines => new Response(lines.map(line => `data: ${line}\n\n`).join("") + "event: end\ndata: 1\n\n", {
   headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
 });
+
+function metricEvents() {
+  const encoder = new TextEncoder();
+  let timer;
+  const body = new ReadableStream({
+    start(controller) {
+      const publish = () => {
+        const now = Date.now();
+        const at = Math.floor(now / liveStep) * liveStep;
+        controller.enqueue(encoder.encode(`event: sample\ndata: ${at}\n\n`));
+        timer = setTimeout(publish, liveStep - now % liveStep + 20);
+      };
+      publish();
+    },
+    cancel() { clearTimeout(timer); },
+  });
+  return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
+}
+
+function liveDeployment() {
+  const lines = [
+    "Starting queue-worker deployment",
+    "Pulling ghcr.io/example/queue-worker:1.5.0",
+    "Image pulled successfully",
+    "Starting worker container",
+    "Waiting for the worker health check",
+  ];
+  const encoder = new TextEncoder();
+  let next = 0;
+  let timer;
+  const body = new ReadableStream({
+    start(controller) {
+      const send = () => {
+        if (next < lines.length) {
+          controller.enqueue(encoder.encode(`data: ${lines[next++]}\n\n`));
+          timer = setTimeout(send, 230);
+        } else {
+          controller.enqueue(encoder.encode("event: end\ndata: 1\n\n"));
+          controller.close();
+        }
+      };
+      send();
+    },
+    cancel() { clearTimeout(timer); },
+  });
+  return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
+}
 
 function containerOutput(sample, selected, now) {
   return Object.keys(sample.services)
@@ -151,7 +274,11 @@ export default {
       return new Response("The Automata demo is read-only.", { status: 405, headers: { Allow: "GET, HEAD" } });
     }
     const url = new URL(request.url);
-    const now = Date.now();
+    const sampledAt = Math.floor(Date.now() / liveStep) * liveStep;
+    scenarioAt ??= sampledAt;
+    const now = scenarioAt;
+    if (url.pathname === "/api/monitoring") return monitoring(url.searchParams, sampledAt);
+    if (url.pathname === "/api/monitoring/events") return metricEvents();
     if (url.pathname === "/api/state") return json(status(now));
     if (url.pathname === "/api/events") return new Response(null, { status: 204 });
     const route = /^\/api\/apps\/([a-z0-9-]+)\/(.+)$/.exec(url.pathname);
@@ -160,7 +287,7 @@ export default {
 
     switch (route[2]) {
       case "logs": return stream(containerOutput(sample, url.searchParams.get("container"), now));
-      case "task": return stream(sample.failure ? ["Starting deployment…", sample.failure] :
+      case "task": return sample.deploying ? liveDeployment() : stream(sample.failure ? ["Starting deployment…", sample.failure] :
         ["Image pulled successfully.", "Container health checks passed.", "Deployment complete."]);
       case "jobs": return json(jobs(sample, now));
       case "activity": return json(activity(sample, now));

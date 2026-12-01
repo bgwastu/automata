@@ -65,6 +65,8 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
 
     ctx.log_clear(name);
     let mut entry = Deployment::from_release(Kind::ImageUpdate, &cur);
+    entry.updated_services = changed.iter().map(|(service, ..)| service.clone()).collect();
+    entry.image_names = changed.iter().map(|(service, image, ..)| (service.clone(), image.clone())).collect();
     let previous = history::active(ctx, name).filter(|d| d.release.is_some());
     let list: Vec<String> = changed.iter().map(|(svc, image, ..)| format!("{svc} ({image})")).collect();
     ctx.log(name, format!("new image for {}", list.join(", ")));

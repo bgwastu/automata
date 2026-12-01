@@ -1,5 +1,6 @@
 mod access;
 mod backup;
+mod commits;
 mod config;
 mod ctx;
 mod deploy;
@@ -9,6 +10,7 @@ mod history;
 mod images;
 mod jobs;
 mod jobs_api;
+mod monitor;
 mod operations;
 mod reconcile;
 mod sched;
@@ -118,6 +120,8 @@ async fn serve() -> Result<()> {
     tokio::spawn(async move { axum::serve(listener, operator).await });
     tokio::spawn(jobs::run(ctx.clone()));
     tokio::spawn(sched::run(ctx.clone()));
+    tokio::spawn(commits::run(ctx.clone()));
+    tokio::spawn(monitor::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
     let check = ctx.clone();
     tokio::spawn(async move {

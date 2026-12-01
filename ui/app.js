@@ -1,26 +1,28 @@
-import { $, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, renderSystemStatus, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
+import { $, appAvatar, appLink, hydrateAppAvatars, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, renderDiagnostics, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
 import { dismissToast, toast } from "/api/dashboard/toast.js";
 import { openOperations } from "/api/dashboard/jobs.js";
+import { monitorLink, monitorRoute, openMonitoring, renderMonitorContext } from "/api/dashboard/monitor.js";
 
 const views = ["overview", "logs", "deployments", "jobs", "activity", "backups"];
 const tabs = [...document.querySelectorAll("[data-view]")];
-const sortButtons = [...document.querySelectorAll(".app-sort-button")];
 const appSearch = $("app-search");
 const compareText = new Intl.Collator(undefined, { numeric: true }).compare;
 const appApi = (name) => `/api/apps/${encodeURIComponent(name)}`;
-let view, current, activeView, panelKey, cleanupPanel;
+let view, current, activeView, panelKey, cleanupPanel, monitorKey, cleanupMonitoring;
+let deployLogApp, cleanupDeployLog;
 let refreshing = false;
 let refreshAgain = false;
 let snapshotApp;
 let stale = false;
-let sortColumn = "runtime", sortDirection = "ascending";
+let sortColumn = "deployed", sortDirection = "descending";
 
 function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const tab = hash.get("view");
-  return { name: hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container"), systemStatus: location.hash === "#status" };
+  const monitor = monitorRoute();
+  return { name: monitor ? null : hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container"), monitor, systemStatus: !!monitor };
 }
 
 function navigate(hash, focus = false) {
@@ -43,17 +45,19 @@ const sortValue = {
   runtime: (app) => {
     const { tone } = status(app, view.runtime_error);
     if (tone === "bad" || app.failed || app.error) return 0;
-    if (tone === "busy" || app.busy?.startsWith("deploy")) return 1;
+    if (tone === "busy" || app.deployment_phase) return 1;
     return tone === "good" ? 2 : 3;
   },
-  deployed: (app) => app.deployed_at,
+  deployed: (app) => app.deployment_activity_at ?? app.deployed_at,
   routes: (app) => app.urls[0],
 };
 
 function orderedApps() {
   const query = appSearch.value.trim().toLowerCase();
   const matches = query ? view.apps.filter((app) => app.name.toLowerCase().includes(query) ||
-    app.urls.some((url) => url.toLowerCase().includes(query))) : view.apps;
+    app.urls.some((url) => url.toLowerCase().includes(query)) ||
+    [app.running_deploy?.git?.subject, app.running_deploy?.infra_git?.subject, app.image]
+      .some((value) => value?.toLowerCase().includes(query))) : view.apps;
   const direction = sortDirection === "ascending" ? 1 : -1;
   const order = (left, right) => {
     // Missing timestamps and routes stay at the bottom in either direction.
@@ -67,21 +71,15 @@ function orderedApps() {
 }
 
 function renderInventory() {
-  for (const button of sortButtons) {
-    const selected = button.dataset.sort === sortColumn;
-    if (selected) button.parentElement.setAttribute("aria-sort", sortDirection);
-    else button.parentElement.removeAttribute("aria-sort");
-    button.querySelector("use").setAttribute("href", selected ? "#i-down" : "#i-sort");
-  }
   const apps = orderedApps();
   appSearch.parentElement.hidden = !view.apps.length;
   $("app-sort").value = `${sortColumn}:${sortDirection}`;
-  $("app-sort-mobile").hidden = !apps.length;
+  $("app-order").hidden = !view.apps.length;
   renderApps(apps, view);
 }
 
 function render() {
-  const { name, tab, container, systemStatus } = route();
+  const { name, tab, container, monitor, systemStatus } = route();
   $("system-status").hidden = !systemStatus;
   $("inventory").hidden = !!name || systemStatus;
   $("home-link").hidden = !name && !systemStatus;
@@ -90,7 +88,7 @@ function render() {
   if (!view) {
     $("workspace-loading").hidden = !name;
     if (name) updateHtml($("workspace-loading"), stale ? '<p class="empty">Could not load the app. Retrying…</p>' : skeleton("Loading app details"));
-    if (systemStatus) updateHtml($("status-content"), stale ? '<p class="empty">Could not load status. Retrying…</p>' : skeleton("Loading system status"));
+    if (systemStatus) updateHtml($("status-content"), stale ? '<p class="empty">Could not load monitoring. Retrying…</p>' : skeleton("Loading monitoring"));
     $("inventory-loading").hidden = stale;
     $("empty").hidden = !stale;
     $("empty").textContent = stale ? "Could not load apps. Retrying…" : "";
@@ -102,8 +100,16 @@ function render() {
   activeView = views.includes(tab) && (tab !== "backups" || current?.backup) ? tab : "overview";
 
   renderHeader(view);
-  if (systemStatus) renderSystemStatus(view);
-  else if (!name) renderInventory();
+  if (systemStatus) {
+    renderDiagnostics(view);
+    renderMonitorContext(view, monitor);
+  } else if (!name) renderInventory();
+  const nextMonitor = monitor ? monitorLink(monitor) : null;
+  if (nextMonitor !== monitorKey) {
+    cleanupMonitoring?.();
+    monitorKey = nextMonitor;
+    cleanupMonitoring = monitor && openMonitoring($("status-content"), monitor, () => view);
+  }
   $("demo-label").hidden = !view.demo;
   $("workspace").hidden = !current;
   $("unavailable").hidden = !name || !!current;
@@ -115,23 +121,37 @@ function render() {
   const key = current && JSON.stringify([
     current.name, activeView, id,
     activeView === "logs" ? (id ? selected?.state : current.revision) : activeView === "backups" ? current.backup.last : null,
-    activeView === "deployments" ? current.history_head : null,
+    ["deployments", "activity"].includes(activeView) ? [current.history_head, view.commit_catalog] : null,
   ]);
+  const liveApp = activeView === "deployments" && current?.deployment_phase === "running" ? current.name : null;
+  if (liveApp !== deployLogApp) {
+    cleanupDeployLog?.();
+    cleanupDeployLog = null;
+    deployLogApp = liveApp;
+  }
   if (key !== panelKey) {
     cleanupPanel?.();
     panelKey = key;
     cleanupPanel = current && openPanel(current, activeView, id, selected);
   }
+  if (liveApp && !cleanupDeployLog) {
+    cleanupDeployLog = followOutput(`${appApi(liveApp)}/task`, "deployments", refresh);
+  }
 }
 
 function renderWorkspace(app, container) {
+  const runtime = status(app, view.runtime_error);
   $("app-name").textContent = app.name;
-  $("app-status").innerHTML = statusHtml(status(app, view.runtime_error));
+  const avatar = $("workspace-avatar");
+  updateHtml(avatar, appAvatar(app, view.demo, "large"));
+  hydrateAppAvatars(avatar);
+  updateHtml($("app-status"), statusHtml(runtime));
   $("app-error").hidden = !app.error && !app.failed;
   $("incident-title").textContent = app.failed ? "Latest deploy failed" : "App needs attention";
-  $("incident-detail").textContent = app.error || "";
+  $("incident-detail").textContent = app.failed && runtime.tone === "good" ?
+    "The previous deployment is still running." : app.error || "";
   $("incident-output").hidden = !app.failed;
-  $("incident-output").href = appLink(app.name, "activity");
+  $("incident-output").href = appLink(app.name, "deployments");
   for (const link of tabs) {
     const tab = link.dataset.view;
     link.href = appLink(app.name, tab);
@@ -141,9 +161,15 @@ function renderWorkspace(app, container) {
   }
   $("overview").hidden = activeView !== "overview";
   const output = $("output");
+  const live = $("live-deploy");
+  const phase = app.deployment_phase;
   if (activeView === "activity" && output.parentElement !== $("task-output")) $("task-output").append(output);
   if (activeView === "logs" && output.parentElement !== $("workspace")) $("snapshots").before(output);
-  output.hidden = !["logs", "activity"].includes(activeView);
+  if (activeView === "deployments" && phase && output.parentElement !== live) live.append(output);
+  live.hidden = activeView !== "deployments" || !phase;
+  $("deploy-queued").hidden = phase !== "queued";
+  updateHtml($("live-deploy-phase"), phase ? statusHtml({ tone: "busy", label: phase === "queued" ? "Queued" : "Deploying" }) : "");
+  output.hidden = !["logs", "activity"].includes(activeView) && (activeView !== "deployments" || phase !== "running");
   $("log-container-label").hidden = activeView !== "logs";
   if (activeView === "logs") renderLogContainers(app, container);
   $("snapshots").hidden = activeView !== "backups";
@@ -156,6 +182,8 @@ function renderWorkspace(app, container) {
 }
 
 function openPanel(app, tab, id, container) {
+  if (tab === "overview") return openMonitoring($("overview-metrics"), { app: app.name, range: "live" },
+    () => view, { compact: true });
   if (tab === "jobs") return openOperations(app, tab, !view.demo);
   if (tab === "activity") {
     const details = $("task-output");
@@ -237,22 +265,17 @@ async function loadSnapshots(app, signal) {
 
 const signIn = () => location.assign("/");
 
+$("monitor-range").addEventListener("change", (event) => {
+  const { monitor } = route();
+  if (monitor) navigate(monitorLink({ ...monitor, range: event.target.value }));
+});
+
 $("log-container").addEventListener("change", (event) => {
   if (current && activeView === "logs") navigate(appLink(current.name, "logs", event.target.value));
 });
 
 appSearch.addEventListener("input", () => { if (view) renderInventory(); });
 
-for (const button of sortButtons) {
-  button.addEventListener("click", () => {
-    const column = button.dataset.sort;
-    sortDirection = column === sortColumn
-      ? (sortDirection === "ascending" ? "descending" : "ascending")
-      : (column === "deployed" ? "descending" : "ascending");
-    sortColumn = column;
-    renderInventory();
-  });
-}
 $("app-sort").addEventListener("change", (event) => {
   [sortColumn, sortDirection] = event.target.value.split(":");
   renderInventory();

@@ -633,6 +633,7 @@ mod tests {
         let release = Release {
             rev: "test".into(),
             commit: None,
+            source: None,
             infra: None,
             dir: root.clone(),
             compose: compose_path,

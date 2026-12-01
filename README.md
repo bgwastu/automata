@@ -2,7 +2,9 @@
 
 Automata is a self-hosted GitOps tool that deploys Docker apps from GitHub to your Linux server. It supports Docker Compose, Dockerfiles, and prebuilt images.
 
-The read-only dashboard lets you search apps by name or hostname and view live logs, deployment history, backups, and scheduled jobs.
+The read-only dashboard shows the running deployment for each app, with Git commit subjects, image tags, and deployment history. It also provides live logs, backups, and scheduled jobs.
+
+Monitoring tracks host CPU, memory, root disk, and network traffic. Drill down from the host to an app, Compose service, or container. Deployment and restart markers help correlate changes with resource usage. The live view updates every five seconds. Automata keeps one hour of live samples, 48 hours of 30-second summaries, and 30 days of five-minute summaries on the host.
 
 [Open the demo](https://automata-demo.wastu.workers.dev)
 

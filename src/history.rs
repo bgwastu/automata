@@ -33,8 +33,14 @@ pub struct Deployment {
     pub at: i64,
     pub rev: String,
     pub commit: Option<String>,
+    #[serde(default)]
+    pub source: Option<crate::commits::Repository>,
     pub infra: Option<String>,
     pub images: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_services: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_refs: BTreeMap<String, Vec<String>>,
     pub error: Option<String>,
@@ -54,8 +60,11 @@ impl Deployment {
             at,
             rev: target.rev.clone(),
             commit: target.commit.clone(),
+            source: target.source.clone(),
             infra: target.infra.clone(),
             images: BTreeMap::new(),
+            image_names: BTreeMap::new(),
+            updated_services: Vec::new(),
             image_refs: BTreeMap::new(),
             error: None,
             logs: Vec::new(),
@@ -66,7 +75,12 @@ impl Deployment {
     pub fn from_release(kind: Kind, release: &Release) -> Self {
         Self::new(
             kind,
-            &Target { rev: release.rev.clone(), commit: release.commit.clone(), infra: release.infra.clone() },
+            &Target {
+                rev: release.rev.clone(),
+                commit: release.commit.clone(),
+                source: release.source.clone(),
+                infra: release.infra.clone(),
+            },
         )
     }
 
@@ -230,8 +244,8 @@ pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Re
         }
         pin_images(&entry.images).await?;
         entry.release = Some(release.clone());
-        match registry_refs(name, release, &entry.images).await {
-            Ok(refs) => entry.image_refs = refs,
+        match registry_refs(name, release, entry).await {
+            Ok(()) => {}
             Err(error) => tracing::warn!("{name}: could not record registry image references: {error:#}"),
         }
         Ok::<_, anyhow::Error>(())
@@ -245,25 +259,23 @@ pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Re
     }
 }
 
-async fn registry_refs(
-    name: &str,
-    release: &Release,
-    images: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, Vec<String>>> {
+async fn registry_refs(name: &str, release: &Release, entry: &mut Deployment) -> Result<()> {
     let compose: serde_json::Value =
         serde_json::from_str(&docker::output(deploy::compose(name, release, &["config", "--format", "json"])?).await?)?;
-    let services = images
+    let services = entry
+        .images
         .iter()
         .filter_map(|(service, id)| {
             let spec = &compose["services"][service];
             if spec.get("build").is_some() {
                 return None;
             }
-            Some((service, id.as_str(), image_repository(spec["image"].as_str()?)))
+            Some((service, id.as_str(), spec["image"].as_str()?))
         })
         .collect::<Vec<_>>();
+    entry.image_names = services.iter().map(|(service, _, name)| ((*service).clone(), (*name).into())).collect();
     if services.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     let ids: BTreeSet<_> = services.iter().map(|(_, id, _)| *id).collect();
     let output =
@@ -279,14 +291,16 @@ async fn registry_refs(
             refs.insert(id, digests);
         }
     }
-    Ok(services
+    entry.image_refs = services
         .into_iter()
-        .filter_map(|(service, id, repository)| {
+        .filter_map(|(service, id, name)| {
+            let repository = image_repository(name);
             let digests: Vec<_> =
                 refs.get(id)?.iter().filter(|reference| image_repository(reference) == repository).cloned().collect();
             (!digests.is_empty()).then(|| (service.clone(), digests))
         })
-        .collect())
+        .collect();
+    Ok(())
 }
 
 fn image_repository(reference: &str) -> &str {
@@ -456,11 +470,12 @@ mod tests {
 
     fn entry(i: usize, release: Option<usize>) -> Deployment {
         let rev = i.to_string();
-        let mut entry = Deployment::new(Kind::Deploy, &Target { rev, commit: None, infra: None });
+        let mut entry = Deployment::new(Kind::Deploy, &Target { rev, commit: None, source: None, infra: None });
         entry.id = i.to_string();
         entry.release = release.map(|n| Release {
             rev: n.to_string(),
             commit: None,
+            source: None,
             infra: None,
             dir: PathBuf::from(n.to_string()),
             compose: PathBuf::from("compose.yaml"),

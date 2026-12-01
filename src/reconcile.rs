@@ -274,13 +274,18 @@ async fn sync_infra(ctx: &Ctx) -> Result<(PathBuf, Option<String>)> {
 /// What should be running: the infra folder's hash, plus the source commit when the app has one.
 pub(crate) async fn target(ctx: &Ctx, app: &App, infra: Option<String>) -> Result<Target> {
     let Some(source) = &app.source else {
-        return Ok(Target { rev: app.hash[..12].into(), commit: None, infra });
+        return Ok(Target { rev: app.hash[..12].into(), commit: None, source: None, infra });
     };
     let commit = match &source.commit {
         Some(c) => c.clone(),
         None => git::head(ctx, &source.github, &source.branch).await?,
     };
-    Ok(Target { rev: format!("{}-{}", &commit[..7], &app.hash[..7]), commit: Some(commit), infra })
+    Ok(Target {
+        rev: format!("{}-{}", &commit[..7], &app.hash[..7]),
+        commit: Some(commit),
+        source: crate::commits::Repository::app(app),
+        infra,
+    })
 }
 
 fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
@@ -397,6 +402,7 @@ mod tests {
             app.current = Some(crate::ctx::Release {
                 rev: "deployed".into(),
                 commit: None,
+                source: None,
                 infra: None,
                 dir: path.clone(),
                 compose: path.join("compose.yaml"),
@@ -433,6 +439,7 @@ mod tests {
             app.current = Some(crate::ctx::Release {
                 rev: "deployed".into(),
                 commit: None,
+                source: None,
                 infra: None,
                 dir: path.clone(),
                 compose: path.join("compose.yaml"),

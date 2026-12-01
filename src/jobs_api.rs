@@ -101,6 +101,10 @@ async fn logs(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
 async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
     check_app(&ctx, &app)?;
     let mut entries = ctx.operations.backups(&app)?;
+    let source = ctx
+        .config()
+        .and_then(|c| c.apps.iter().find(|item| item.name == app).and_then(crate::commits::Repository::app));
+    let infra = crate::commits::Repository::infra(&ctx.env.infra);
     ctx.app(&app, |state| {
         if !entries.iter().any(|e| e.kind == "backup")
             && let Some(last) = &state.backup
@@ -124,7 +128,13 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
             Activity {
                 at: d.at,
                 kind: "deployment",
-                label: format!("{label} {}", d.rev),
+                label: ctx
+                    .commits
+                    .describe(d.source.as_ref().or(source.as_ref()), d.commit.as_deref())
+                    .or_else(|| ctx.commits.describe(infra.as_ref(), d.infra.as_deref()))
+                    .and_then(|c| c.subject)
+                    .filter(|subject| !subject.is_empty())
+                    .unwrap_or_else(|| label.into()),
                 detail: d.error.clone(),
                 status: if d.error.is_some() { "failed" } else { "succeeded" }.into(),
                 target: "deployments",

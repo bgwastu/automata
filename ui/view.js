@@ -15,12 +15,12 @@ const age = (at) => {
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
   return `${Math.floor(minutes / 1440)}d ago`;
 };
-const when = (at) => `<time datetime="${new Date(at).toISOString()}" title="${escape(time(at))}">${age(at)}</time>`;
+export const when = (at) => `<time datetime="${new Date(at).toISOString()}" title="${escape(time(at))}">${age(at)}</time>`;
 
-const github = (repo, sha, label = sha ? sha.slice(0, 7) : repo) => {
+const github = (repo, sha, label = sha ? sha.slice(0, 7) : repo, text = false) => {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || (sha && !/^[a-f0-9]+$/i.test(sha))) return `<code>${escape(label)}</code>`;
   const url = `https://github.com/${repo}${sha ? `/commit/${sha}` : ""}`;
-  return `<a href="${url}" target="_blank" rel="noopener"><code>${escape(label)}</code></a>`;
+  return `<a href="${url}" target="_blank" rel="noopener">${text ? escape(label) : `<code>${escape(label)}</code>`}</a>`;
 };
 
 const failing = (container) => container.health === "unhealthy" || container.state === "restarting" ||
@@ -48,14 +48,14 @@ const markup = new WeakMap();
 export function updateHtml(node, html) {
   if (markup.get(node) === html) return;
   const active = document.activeElement;
-  const focusKey = (item) => item.getAttribute("href") || item.parentElement?.dataset.event;
+  const focusKey = (item) => item.dataset.focus || item.getAttribute("href") || item.id || item.parentElement?.dataset.event || item.closest("[data-metric]")?.dataset.metric;
   const key = active && node.contains(active) && focusKey(active);
   const expanded = new Set([...node.querySelectorAll("details[data-event][open]")].map((item) => item.dataset.event));
   node.innerHTML = html;
   markup.set(node, html);
   for (const item of node.querySelectorAll("details[data-event]")) item.open = expanded.has(item.dataset.event);
   if (key) {
-    const target = [...node.querySelectorAll("a, button, summary")].find((item) => focusKey(item) === key);
+    const target = [...node.querySelectorAll("a, button, summary, select, [tabindex]")].find((item) => focusKey(item) === key);
     target?.focus({ preventScroll: true });
   }
 }
@@ -74,10 +74,11 @@ export function renderHeader(view) {
   const repo = infra.repo.split("#")[0];
   const applied = infra.applied_commit;
   const fetched = infra.desired_commit && infra.desired_commit !== applied;
-  updateHtml($("infra"), `${github(repo)}${applied ? `<span class="commit-ref" title="Last applied commit">${github(repo, applied, "@" + applied.slice(0, 7))}</span>` : ""}`);
+  const appliedLabel = infra.applied_git?.subject || "Last applied commit";
+  updateHtml($("infra"), `${github(repo)}${applied ? `<span class="commit-ref" title="Last applied commit">${github(repo, applied, appliedLabel, true)}</span>` : ""}`);
   const sync = syncStatus(infra);
   updateHtml($("sync-state"), sync.tone === "good" ? ""
-    : statusHtml(sync) + (fetched ? `<span class="muted">Fetched ${github(repo, infra.desired_commit)}</span>` : ""));
+    : statusHtml(sync) + (fetched ? `<span class="muted">${github(repo, infra.desired_commit, infra.desired_git?.subject || "Fetched commit", true)}</span>` : ""));
   const synced = $("synced");
   synced.textContent = infra.synced_at ? `${infra.result ? "Synced" : "Checked"} ${age(infra.synced_at).toLowerCase()}` : "";
   synced.title = infra.synced_at ? time(infra.synced_at) : "";
@@ -85,20 +86,26 @@ export function renderHeader(view) {
   else synced.removeAttribute("datetime");
   $("logout").hidden = !auth.password;
   $("version").textContent = `Automata ${view.version}${view.latest ? ` / ${view.latest} available` : ""}`;
-  const alerts = [
-    infra.error && `Infra: ${infra.error}`,
-    view.runtime_error && `Runtime status unavailable: ${view.runtime_error}`,
-    view.tunnel_error && `Tunnel: ${view.tunnel_error}`,
-    view.self_error && `Self-update: ${view.self_error}`,
-    auth.mode === "access" && auth.access === "failed" && `Cloudflare Access: ${auth.access_error}`,
-    auth.mode === "open" && "The dashboard is open to anyone who can reach it (dashboard.auth: open).",
-    ...view.invalid.map((item) => `apps/${item.name}: ${item.error}`),
-  ].filter(Boolean);
-  $("alerts").hidden = !alerts.length;
-  updateHtml($("alerts"), alerts.map((message) => `<li>${escape(message)}</li>`).join(""));
+  const issues = systemIssues(view);
+  $("alerts").hidden = !issues.length || location.hash === "#status" || location.hash.startsWith("#monitoring");
+  updateHtml($("alerts"), `<li><a href="#monitoring">${issues.length} infrastructure ${issues.length === 1 ? "issue" : "issues"}</a></li>`);
 }
 
-export function renderSystemStatus(view) {
+function systemIssues(view) {
+  const { infra, auth } = view;
+  return [
+    view.runtime_error && ["Docker unavailable", view.runtime_error],
+    (infra.error || infra.result === false || infra.access_blocked) && ["Infra sync incomplete", infra.error],
+    view.tunnel_error && ["Tunnel sync failed", view.tunnel_error],
+    view.self_error && ["Automata update failed", view.self_error],
+    auth.mode === "access" && auth.access === "failed" && ["Cloudflare Access check failed", auth.access_error],
+    infra.access_management?.problem && ["Access rules could not be verified", infra.access_management.problem],
+    auth.mode === "open" && ["Dashboard sign-in disabled", "Anyone who can reach the dashboard can view it."],
+    ...view.invalid.map((item) => [`${item.name} has invalid config`, item.error]),
+  ].filter(Boolean);
+}
+
+export function renderDiagnostics(view) {
   const { auth, infra, settings } = view;
   const [repo, branch] = infra.repo.split("#", 2);
   const unknown = '<span class="muted">Unknown</span>';
@@ -148,66 +155,151 @@ export function renderSystemStatus(view) {
       ...(backup ? [["Default backup", code(backup.schedule)]] : []),
     ]),
   ];
-  updateHtml($("status-content"), `<div class="system-grid">${cards.join("")}</div>`);
+  updateHtml($("monitor-diagnostics"), `<div class="system-grid">${cards.join("")}</div>`);
 }
 
 const routeLink = (url) => url.startsWith("*.") ? escape(url) :
   `<a class="route-link" href="https://${escape(url)}" target="_blank" rel="noopener"><span>${escape(url).split("/").join("/<wbr>")}</span>${icon("external")}</a>`;
 const routesList = (urls) => `<ul class="routes">${urls.map((url) => `<li>${routeLink(url)}</li>`).join("")}</ul>`;
 
-function deployCell(app, repo) {
-  const link = appLink(app.name, "activity");
-  const last = app.source_commit || app.deployed_infra_commit;
-  const deployed = last ? github(app.source_commit ? app.source?.split(/[#@]/)[0] || "" : repo, last) : "";
-  const at = app.deployed_at ? when(app.deployed_at) : "";
-  const successful = [deployed, at].filter(Boolean).join(" ");
-  if (app.busy?.startsWith("deploy")) {
-    return statusHtml({ tone: "busy", label: app.busy.endsWith("queued") ? "Deploy queued" : "Deploying" }) +
-      (successful ? `<span class="cell-meta">Last success ${successful}</span>` : "");
+function deployTitle(entry, fallbackImage) {
+  const names = entry?.image_names || {};
+  const refs = entry?.updated_services?.length ?
+    entry.updated_services.map(service => names[service]).filter(Boolean) : Object.values(names);
+  const image = refs[0] || fallbackImage;
+  const git = entry?.git || entry?.infra_git;
+  const title = entry?.kind === "image_update" ? image : git?.subject || image;
+  return title ? escape(title) + (title === image && refs.length > 1 ? ` <small class="muted">+${refs.length - 1}</small>` : "")
+    : escape(deployKind[entry?.kind] || "Deployment");
+}
+
+function runningImage(app) {
+  return app.image || (app.running_deploy?.kind === "image_update" && app.containers.find(c => c.state === "running")?.image);
+}
+
+function gitContext(git) {
+  return git ? `<span class="git-context"><span class="meta-source">${icon("git")}${escape(git.repo)}</span>
+    ${git.branch ? `<span class="branch-tag">${escape(git.branch)}</span>` : ""}</span>` : "";
+}
+
+function deployCard(app) {
+  const link = appLink(app.name, "deployments");
+  const running = app.running_deploy;
+  const phase = app.deployment_phase;
+  const attempt = phase ? `<a class="deploy-action busy" data-focus="deploy-output" href="${link}">${icon("terminal")}${phase === "queued" ? "Deploy queued" : "Live deploy logs"}</a>`
+    : app.failed ? `<a class="deploy-action bad" data-focus="deploy-output" href="${link}">${icon("warning")}Latest deploy failed</a>`
+    : app.error ? `<a class="deploy-action bad" href="${appLink(app.name)}">${icon("warning")}Needs attention</a>` : "";
+  const time = app.deployed_at ? when(app.deployed_at) : "";
+  const meta = gitContext(running?.git || running?.infra_git) + time;
+  const attemptTime = (phase || app.failed) && app.deployment_activity_at ? when(app.deployment_activity_at) : "";
+  return `<div class="app-release">
+    ${app.revision ? `<a class="deploy-subject" href="${link}">${deployTitle(running, runningImage(app))}</a>`
+      : `<span class="muted">${phase ? "First deployment" : "No deployment yet"}</span>`}
+    ${meta ? `<div class="deploy-meta muted">${meta}</div>` : ""}
+    ${attempt ? `<div class="deploy-attempt">${attempt}${attemptTime}</div>` : ""}
+  </div>`;
+}
+
+const avatarOptions = ["favicon.ico", "favicon.svg", "favicon.png", "apple-touch-icon.png"];
+const faviconCache = new Map();
+
+function faviconCandidates(app) {
+  const candidates = new Set();
+  for (const host of app.urls) {
+    if (host.startsWith("*.")) continue;
+    try {
+      const base = new URL(`https://${host}`);
+      if (base.username || base.password) continue;
+      base.pathname = base.pathname.replace(/\/?$/, "/");
+      for (const file of avatarOptions) candidates.add(new URL(file, base).href);
+    } catch {
+      // Keep initials for routes without a usable URL.
+    }
   }
-  if (app.failed || app.error) {
-    const label = app.failed ? "Deploy failed" : "Needs attention";
-    return `<a class="status bad" href="${app.failed ? link : appLink(app.name)}">${icon("warning")}${label}</a>` +
-      (successful ? `<span class="cell-meta">Last success ${successful}</span>` : "");
+  return [...candidates];
+}
+
+export function appAvatar(app, demo = false, size = "") {
+  const name = app.name;
+  const words = name.match(/[\p{L}\p{N}]+/gu) || [];
+  const initials = words.length > 1 ? words[0][0] + words.at(-1)[0] : Array.from(words[0] || "?").slice(0, 2).join("");
+  const color = [...name.toLowerCase()].reduce((hash, char) => (Math.imul(hash, 31) + char.codePointAt(0)) >>> 0, 0) % 6;
+  const paths = demo ? [] : faviconCandidates(app);
+  return `<span class="app-avatar avatar-color-${color}${size ? ` avatar-${size}` : ""}" aria-hidden="true"
+    ${paths.length ? `data-favicon-paths="${escape(JSON.stringify(paths))}"` : ""}>
+    <span class="avatar-initials">${escape(initials.toUpperCase())}</span>
+  </span>`;
+}
+
+async function findFavicon(paths) {
+  for (const url of paths) {
+    const available = await new Promise((resolve) => {
+      const image = new Image();
+      image.referrerPolicy = "no-referrer";
+      image.onload = () => resolve(true);
+      image.onerror = () => resolve(false);
+      image.src = url;
+    });
+    if (available) return url;
   }
-  if (!app.revision) return '<span class="muted">No deploy yet</span>';
-  return `<span class="deploy-ok">${at ? `<span><span class="deploy-label">Deployed </span>${at}</span>` : ""}${deployed || (at ? "" : "Deployed")}</span>`;
+  return null;
+}
+
+export function hydrateAppAvatars(root) {
+  for (const avatar of root.querySelectorAll("[data-favicon-paths]")) {
+    const key = avatar.dataset.faviconPaths;
+    delete avatar.dataset.faviconPaths;
+    let result = faviconCache.get(key);
+    if (!result) {
+      result = findFavicon(JSON.parse(key));
+      faviconCache.set(key, result);
+    }
+    result.then((url) => {
+      if (!url || !avatar.isConnected) return;
+      const image = new Image();
+      image.alt = "";
+      image.referrerPolicy = "no-referrer";
+      image.decoding = "async";
+      image.hidden = true;
+      image.onload = () => {
+        image.hidden = false;
+        avatar.classList.add("has-app-icon");
+      };
+      image.onerror = () => image.remove();
+      avatar.append(image);
+      image.src = url;
+    });
+  }
 }
 
 export function renderApps(apps, view) {
   const list = $("apps");
-  const existing = new Map([...list.children].map((row) => [row.dataset.name, row]));
+  const existing = new Map([...list.children].map((card) => [card.dataset.name, card]));
   const focus = document.activeElement;
-  const repo = view.infra.repo.split("#")[0];
-  let attention = 0;
   apps.forEach((app, index) => {
-    let row = existing.get(app.name);
-    if (!row) {
-      row = document.createElement("tr");
-      row.dataset.name = app.name;
-      row.setAttribute("role", "row");
-      row.innerHTML = '<th scope="row" role="rowheader"></th><td role="cell" class="runtime-cell"></td><td role="cell" class="deploy-cell"></td><td role="cell" class="route-cell"></td>';
-      updateHtml(row.cells[0], `<a class="app-link" href="${appLink(app.name)}"><span class="app-glyph">${icon("box")}</span><span>${escape(app.name)}</span>${icon("right")}</a>`);
+    let card = existing.get(app.name);
+    if (!card) {
+      card = document.createElement("li");
+      card.className = "app-card";
+      card.dataset.name = app.name;
     }
     existing.delete(app.name);
     const runtime = status(app, view.runtime_error);
-    if (runtime.tone === "bad" || app.failed || app.error) attention += 1;
-    updateHtml(row.cells[1], statusHtml(runtime));
-    updateHtml(row.cells[2], deployCell(app, repo));
-    updateHtml(row.cells[3], app.urls.length ? routesList(app.urls) : '<span class="muted">No routes</span>');
-    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    const [primary, ...others] = app.urls;
+    const urls = primary ? `<span class="app-host">${routeLink(primary)}${others.length ? `<span class="muted" title="${escape(others.join(", "))}">+${others.length}</span>` : ""}</span>` : "";
+    updateHtml(card, `<div class="app-card-heading">
+      ${appAvatar(app, view.demo)}
+      <div class="app-identity"><h2><a class="app-link" href="${appLink(app.name)}">${escape(app.name)}</a></h2>${urls}</div>
+      ${statusHtml(runtime)}
+    </div>${deployCard(app)}`);
+    if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
   });
-  for (const row of existing.values()) row.remove();
+  for (const card of existing.values()) card.remove();
   if (list.contains(focus) && document.activeElement !== focus) focus.focus({ preventScroll: true });
-  const summary = [
-    apps.length && apps.length < view.apps.length ? `${apps.length} of ${view.apps.length} apps` : "",
-    attention ? `${attention} need attention` : "",
-  ].filter(Boolean).join(" · ");
-  const appSummary = $("app-summary");
-  if (appSummary.textContent !== summary) appSummary.textContent = summary;
+  hydrateAppAvatars(list);
   $("inventory-loading").hidden = true;
   $("infra-strip").hidden = false;
-  $("app-table").hidden = !apps.length;
+  list.hidden = !apps.length;
   const empty = $("empty");
   const message = view.apps.length ? "No apps match your search." : "No apps yet. Add an app under apps/ in the infra repository.";
   if (empty.textContent !== message) empty.textContent = message;
@@ -259,23 +351,38 @@ function routeCard(host, access, managed) {
 }
 
 export function renderOverview(app, view) {
-  const sourceRepo = app.source?.split(/[#@]/)[0];
-  const release = [
-    sourceRepo && app.source_commit && `<span>Source ${github(sourceRepo, app.source_commit)}</span>`,
-    app.deployed_infra_commit && `<span>Infra ${github(view.infra.repo.split("#")[0], app.deployed_infra_commit)}</span>`,
-    app.revision && !app.deployed_infra_commit && !app.source_commit && `<span>Revision <code>${escape(app.revision)}</code></span>`,
-    app.deployed_at && `<span class="release-time">${calendarTime(app.deployed_at, new Date())}</span>`,
-  ].filter(Boolean);
+  const running = app.running_deploy;
+  const git = running?.git || running?.infra_git;
+  const deployments = appLink(app.name, "deployments");
+  const live = app.urls.find((host) => !host.startsWith("*."));
+  const log = running?.has_logs ? `/api/apps/${encodeURIComponent(app.name)}/deployments/${encodeURIComponent(running.id)}/logs` : "";
+  const releaseLabel = app.containers.some(container => container.state === "running") ? "Running deployment" : "Current deployment";
+  updateHtml($("overview-release"), `
+    <header class="panel-heading"><h2 id="deployment-title">${releaseLabel}</h2>
+      <div class="panel-actions">
+        ${app.deployment_phase ? `<a class="busy" href="${deployments}">${icon("terminal")}${app.deployment_phase === "queued" ? "Deploy queued" : "Live deploy logs"}</a>` : ""}
+        ${log ? `<a href="${log}" target="_blank" rel="noopener">Deploy logs</a>` : ""}
+        <a href="${deployments}">History ${icon("right")}</a>
+        ${live ? `<a class="button visit-button" href="https://${escape(live)}" target="_blank" rel="noopener">Visit ${icon("external")}</a>` : ""}
+      </div>
+    </header>
+    ${app.revision ? `
+    <div class="release-content">
+      <div class="release-primary">
+        <h3>${deployTitle(running, runningImage(app))}</h3>
+        ${git ? `<p class="release-source">${gitContext(git)} ${github(git.repo, git.sha, "View commit", true)}</p>` : ""}
+        ${app.urls.length ? `<div class="release-domains">${routesList(app.urls)}</div>` : ""}
+      </div>
+      ${app.deployed_at ? `<dl class="release-facts"><dt>Deployed</dt><dd>${calendarTime(app.deployed_at, new Date())}</dd></dl>` : ""}
+    </div>` : '<p class="panel-empty muted">No successful deployment yet.</p>'}
+    ${app.images?.ok === false ? `<p class="panel-empty bad"><strong>Image update failed</strong> ${escape(app.images.message || "See activity for details")}</p>` : ""}`);
   const routes = app.urls.map((host) => routeCard(host, app.route_access?.[host], app.managed_access?.includes(host))).join("");
-  updateHtml($("overview"), `<section class="overview-routes" aria-labelledby="routes-title"><h2 id="routes-title">Routes</h2>
-    ${routes ? `<ul class="route-cards" role="list">${routes}</ul>` : '<p class="muted">No routes configured.</p>'}
-    </section><section aria-labelledby="deployment-title"><h2 id="deployment-title">Deployment</h2><dl class="facts">
-    ${app.image ? `<dt>Image</dt><dd><code>${escape(app.image)}</code></dd>` : ""}
-    ${app.images?.ok === false ? `<dt>Image update</dt><dd class="bad">${escape(app.images.message || "Failed")}</dd>` : ""}
-    <dt>Release</dt><dd class="release">${release.join("") || '<span class="muted">Not deployed</span>'}</dd>
-  </dl></section><section aria-labelledby="containers-title"><h2 id="containers-title">Containers</h2>
+  updateHtml($("overview-inventory"), `
+    <section aria-labelledby="containers-title"><h2 id="containers-title">Containers</h2>
     ${app.containers.length ? `<ul class="container-list" role="list">${app.containers.map((container) => containerRow(app, container)).join("")}</ul>` :
-    `<p class="muted">${view.runtime_error ? "Container status is unavailable." : "No containers."}</p>`}</section>`);
+    `<p class="muted">${view.runtime_error ? "Container status is unavailable." : "No containers."}</p>`}</section>
+    ${routes ? `<details class="disclosure" data-event="route-details"><summary>Route and Access details</summary>
+      <ul class="route-cards" role="list">${routes}</ul></details>` : ""}`);
 }
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
@@ -295,7 +402,7 @@ function relativeDay(date, now) {
 export function calendarTime(at, now, compact = false) {
   const date = new Date(at);
   const day = now ? relativeDay(date, now) : dateFormat.format(date);
-  return `<time datetime="${date.toISOString()}" title="${escape(exactFormat.format(date))}">${escape(day)}${compact ? " · " : " "}<span class="clock">${compact ? "" : "at "}${escape(clockFormat.format(date))}</span></time>`;
+  return `<time datetime="${date.toISOString()}" title="${escape(exactFormat.format(date))}">${escape(day)} <span class="clock">${compact ? "" : "at "}${escape(clockFormat.format(date))}</span></time>`;
 }
 
 export function renderBackupSummary({ last, next, schedule }) {
@@ -315,14 +422,13 @@ export function renderBackupSummary({ last, next, schedule }) {
 
 export function renderSnapshots(list) {
   const size = (bytes) => bytes == null ? "—" : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
-  const rows = list.map((item) => `<tr role="row">
-    <td class="snapshot-created" role="cell">${calendarTime(item.time)}</td>
-    <td class="snapshot-tier" role="cell">${escape(item.id.split("/")[0])}</td>
-    <td class="snapshot-size" role="cell">${size(item.size)}</td></tr>`);
-  updateHtml($("snapshot-list"), rows.length ? `<table class="snapshot-table" role="table" aria-label="Backup snapshots">
-    <thead role="rowgroup"><tr role="row"><th scope="col">Created</th><th scope="col">Retention</th><th scope="col">Size</th></tr></thead>
-    <tbody role="rowgroup">${rows.join("")}</tbody></table>` :
-    '<p class="muted">No snapshots yet.</p>');
+  const rows = list.map((item) => `<li class="snapshot-item">
+    <span>${icon("archive")} ${calendarTime(item.time)}</span>
+    <span class="snapshot-meta"><span class="pill muted">${escape(item.id.split("/")[0])}</span>
+      <span>${size(item.size)}</span></span>
+  </li>`);
+  updateHtml($("snapshot-list"), rows.length ? `<ul class="snapshot-list" role="list" aria-label="Backup snapshots">${rows.join("")}</ul>`
+    : '<p class="muted">No snapshots yet.</p>');
 }
 
 export function snapshotMessage(message, tone) {
@@ -334,28 +440,32 @@ const deployKind = { imported: "Existing release", deploy: "Deploy", image_updat
 export function renderDeployments(entries, api) {
   const rows = entries.map((entry) => {
     const outcome = entry.active ? "Running" : entry.error ? "Failed" : "Succeeded";
+    const git = entry.git || entry.infra_git;
     const tone = entry.error ? "bad" : entry.active ? "good" : "muted";
-    const images = Object.entries(entry.images).map(([service, id]) => {
-      const refs = entry.image_refs?.[service];
-      return `<dt>${escape(service)}</dt><dd>${(refs?.length ? refs : [id]).map(ref => `<code>${escape(ref)}</code>`).join("<br>")}</dd>`;
+    const services = new Set([...Object.keys(entry.image_names || {}), ...Object.keys(entry.images)]);
+    const images = [...services].map(service => {
+      const refs = [entry.image_names?.[service], ...(entry.image_refs?.[service] || []), entry.images[service]].filter(Boolean);
+      return `<dt>${escape(service)}</dt><dd>${[...new Set(refs)].map(ref => `<code>${escape(ref)}</code>`).join("<br>")}</dd>`;
     }).join("");
     return `<li class="deployment">
       <div class="deployment-heading">
-        <div><strong>${escape(deployKind[entry.kind])}</strong> <code>${escape(entry.rev)}</code>
-          <span class="${tone}">${outcome}</span>
-          <div class="muted">${calendarTime(entry.at)}</div>
+        <div><strong>${deployTitle(entry)}</strong>
+          <div class="deployment-meta muted"><span>${escape(deployKind[entry.kind] || "Deployment")}</span>${calendarTime(entry.at)}
+            ${gitContext(git)}</div>
         </div>
-        ${entry.has_logs ? `<a href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">Deploy logs</a>` : ""}
+        ${statusHtml({tone, label: outcome})}
+        ${entry.has_logs ? `<a class="past-deploy-log" href="${api}/deployments/${encodeURIComponent(entry.id)}/logs" target="_blank" rel="noopener">${icon("terminal")} Deploy logs</a>` : ""}
       </div>
-      ${entry.error ? `<p class="bad deployment-error">${escape(entry.error)}</p>` : ""}
-      ${images || entry.commit || entry.infra_commit ? `<details>
-        <summary>Commits and images</summary>
+      <details class="disclosure-inline deployment-details" data-event="${escape(entry.id)}">
+        <summary>${entry.error ? "Failure and release details" : "Release details"}</summary>
+        ${entry.error ? `<p class="bad deployment-error">${escape(entry.error)}</p>` : ""}
         <dl class="facts">
-          ${entry.commit ? `<dt>Source commit</dt><dd><code>${escape(entry.commit)}</code></dd>` : ""}
-          ${entry.infra_commit ? `<dt>Infra commit</dt><dd><code>${escape(entry.infra_commit)}</code></dd>` : ""}
+          <dt>Revision</dt><dd><code>${escape(entry.rev)}</code></dd>
+          ${entry.commit ? `<dt>Source commit</dt><dd>${github(entry.git?.repo || "", entry.commit, entry.commit)}</dd>` : ""}
+          ${entry.infra_commit ? `<dt>Infra commit</dt><dd>${github(entry.infra_git?.repo || "", entry.infra_commit, entry.infra_commit)}</dd>` : ""}
           ${images}
         </dl>
-      </details>` : ""}
+      </details>
     </li>`;
   });
   updateHtml($("deployment-list"), rows.length

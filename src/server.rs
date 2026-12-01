@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::commits::Repository;
 use crate::config::Auth;
 use crate::ctx::{Ctx, LogEvent, Outcome};
 use crate::deploy::{self, compose};
@@ -37,8 +38,14 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/dashboard/view.js", get(|| async { asset("text/javascript", include_str!("../ui/view.js")) }))
         .route("/api/dashboard/toast.js", get(|| async { asset("text/javascript", include_str!("../ui/toast.js")) }))
         .route("/api/dashboard/jobs.js", get(|| async { asset("text/javascript", include_str!("../ui/jobs.js")) }))
+        .route(
+            "/api/dashboard/monitor.js",
+            get(|| async { asset("text/javascript", include_str!("../ui/monitor.js")) }),
+        )
         .route("/api/dashboard/logs.js", get(|| async { asset("text/javascript", include_str!("../ui/logs.js")) }))
         .route("/api/state", get(state))
+        .route("/api/monitoring", get(monitoring))
+        .route("/api/monitoring/events", get(monitoring_events))
         .route("/api/events", get(events))
         .merge(app_reads())
         .route("/login", get(login_page).post(login))
@@ -54,6 +61,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
 pub fn operator_router(ctx: Arc<Ctx>) -> Router {
     app_reads()
         .route("/api/state", get(state))
+        .route("/api/monitoring", get(monitoring))
+        .route("/api/monitoring/events", get(monitoring_events))
         .route("/api/sync", post(sync))
         .route("/api/operations/{id}", get(operation))
         .route("/api/operations/{id}/logs", get(operation_logs))
@@ -261,6 +270,9 @@ struct AppView {
     deployed_infra_commit: Option<String>,
     image: Option<String>,
     deployed_at: Option<i64>,
+    deployment_activity_at: Option<i64>,
+    deployment_phase: Option<&'static str>,
+    running_deploy: Option<Value>,
     failed: Option<String>,
     error: Option<String>,
     busy: Option<String>,
@@ -308,6 +320,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         status: c.status.clone(),
         image: c.image.clone(),
     };
+    let infra_repo = Repository::infra(&ctx.env.infra);
     let mut apps: Vec<AppView> = vec![];
     for app in config.iter().flat_map(|c| &c.apps) {
         let urls: Vec<_> = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
@@ -317,8 +330,29 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             Some(c) => format!("{}@{}", s.github, &c[..7]),
             None => format!("{}#{}", s.github, s.branch),
         });
-        let busy = ctx.busy(&app.name);
-        apps.push(ctx.app(&app.name, |s| AppView {
+        let task = ctx.busy_task(&app.name);
+        let configured_source = Repository::app(app);
+        apps.push(ctx.app(&app.name, |s| {
+            let label = task.as_ref().map(|(label, _)| label.as_str());
+            let pending = s.pending_deployment.as_ref();
+            let deployment_phase = match (label, pending) {
+                (Some("deploy queued" | "rollback queued"), _) => Some("queued"),
+                (Some("deploy" | "rollback"), _) | (_, Some(_)) => Some("running"),
+                _ => None,
+            };
+            let deployment_activity_at = [
+                s.current.as_ref().map(|c| c.at),
+                s.deployments.first().map(|d| d.at),
+                pending.map(|d| d.at),
+                deployment_phase.and_then(|_| task.as_ref().map(|(_, at)| *at)),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            let busy = task
+                .map(|(label, _)| label)
+                .or_else(|| s.pending_restore.is_some().then(|| "Restore recovery required".into()));
+            AppView {
             name: app.name.clone(),
             source,
             urls,
@@ -332,6 +366,21 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
             image: app.image.clone(),
             deployed_at: s.current.as_ref().map(|c| c.at),
+            deployment_activity_at,
+            deployment_phase,
+            running_deploy: s.current.as_ref().map(|c| {
+                let active = s.deployments.iter().find(|d| Some(&d.id) == s.active_deployment.as_ref());
+                json!({
+                    "id": active.map(|d| &d.id),
+                    "kind": active.map(|d| d.kind),
+                    "git": ctx.commits.describe(c.source.as_ref().or(configured_source.as_ref()), c.commit.as_deref()),
+                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), c.infra.as_deref()),
+                    "image_refs": active.map(|d| &d.image_refs),
+                    "image_names": active.map(|d| &d.image_names),
+                    "updated_services": active.map(|d| &d.updated_services),
+                    "has_logs": active.is_some_and(|d| !d.logs.is_empty()),
+                })
+            }),
             failed: s.failed.clone(),
             error: problems.get(&app.name).cloned().or_else(|| s.error.clone()),
             busy,
@@ -344,6 +393,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             images: s.images.clone(),
             history_head: s.deployments.first().map(|d| d.id.clone()),
             rollback_hold: s.rollback_hold,
+            }
         }));
     }
     let invalid: Vec<Value> =
@@ -367,12 +417,15 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     });
     Json(json!({
         "version": me.version,
+        "commit_catalog": ctx.commits.revision(),
         "latest": me.latest,
         "self_error": me.error,
         "infra": {
             "desired_commit": infra.commit,
             "applied_commit": applied.as_ref().and_then(|a| a.commit.as_ref()),
             "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
+            "applied_git": ctx.commits.describe(infra_repo.as_ref(), applied.as_ref().and_then(|a| a.commit.as_deref())),
+            "desired_git": ctx.commits.describe(infra_repo.as_ref(), infra.commit.as_deref()),
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
             "result": infra.result, "applied": applied,
             "access_blocked": infra.access_blocked,
@@ -398,6 +451,54 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         "apps": apps,
         "invalid": invalid,
     }))
+}
+
+#[derive(Deserialize)]
+struct MonitorQuery {
+    #[serde(default)]
+    range: crate::monitor::Range,
+    app: Option<String>,
+    service: Option<String>,
+    container: Option<String>,
+}
+
+async fn monitoring(State(ctx): Ctxt, Query(query): Query<MonitorQuery>) -> Response {
+    let app = query.app.unwrap_or_default();
+    let service = query.service.unwrap_or_default();
+    let container = query.container.unwrap_or_default();
+    if (!service.is_empty() && app.is_empty())
+        || (!container.is_empty() && service.is_empty())
+        || [&app, &service, &container].iter().any(|value| value.len() > 255)
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid monitoring scope").into_response();
+    }
+    if !app.is_empty() && !ctx.config().is_some_and(|c| c.apps.iter().any(|item| item.name == app)) {
+        return (StatusCode::NOT_FOUND, "App not found").into_response();
+    }
+    match crate::monitor::report(&ctx, query.range, crate::monitor::Target { app, service, container }).await {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => {
+            tracing::warn!("reading monitoring: {error:#}");
+            (StatusCode::SERVICE_UNAVAILABLE, "Monitoring data is temporarily unavailable").into_response()
+        }
+    }
+}
+
+/// Notify viewers after each metrics batch commits, independently of deploy and Docker events.
+async fn monitoring_events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut samples = ctx.metric_samples.subscribe();
+    let stream = async_stream::stream! {
+        loop {
+            let at = *samples.borrow_and_update();
+            if at > 0 {
+                yield Ok(Event::default().event("sample").data(at.to_string()));
+            }
+            if samples.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 /// A "change" event whenever anything the dashboard shows may have changed, at most four a second.
@@ -546,6 +647,8 @@ async fn snapshots(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
 }
 
 async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
+    let configured = ctx.config().and_then(|c| c.apps.iter().find(|a| a.name == name).and_then(Repository::app));
+    let infra_repo = Repository::infra(&ctx.env.infra);
     ctx.state(|state| {
         let Some(app) = state.apps.get(&name) else { return Json(json!([])).into_response() };
         let entries: Vec<_> = app
@@ -554,7 +657,10 @@ async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
             .map(|d| {
                 json!({
                     "id": d.id, "kind": d.kind, "at": d.at, "rev": d.rev, "commit": d.commit, "infra_commit": d.infra,
-                    "images": d.images, "image_refs": d.image_refs, "error": d.error, "has_logs": !d.logs.is_empty(),
+                    "images": d.images, "image_names": d.image_names, "image_refs": d.image_refs,
+                    "updated_services": d.updated_services, "error": d.error, "has_logs": !d.logs.is_empty(),
+                    "git": ctx.commits.describe(d.source.as_ref().or(configured.as_ref()), d.commit.as_deref()),
+                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
                     "active": Some(&d.id) == app.active_deployment.as_ref(),
                     "can_rollback": history::can_rollback(app, d),
                 })
