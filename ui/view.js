@@ -137,7 +137,7 @@ export function renderSystemStatus(view) {
       ["Source", github(repo)],
       ...(/^[\w.-]+\/[\w.-]+$/.test(repo) ? [["Branch", code(branch || "main")]] : []),
       ["Status", statusHtml(syncStatus(infra))],
-      ...(infra.review_required && !infra.access_blocked ? [["Next step", "Review and approve the pending sync on the server."]] : []),
+      ...(infra.review_required && !infra.access_blocked ? [["Next step", "Review and approve the pending removals on the server."]] : []),
       ...(infra.applied ? [["Last applied", applied ? github(repo, applied) : calendarTime(infra.applied.at, new Date())]] : []),
       ...(infra.commit && infra.commit !== applied ? [["Fetched commit", github(repo, infra.commit)]] : []),
       ...(infra.synced_at ? [["Last checked", calendarTime(infra.synced_at, new Date())]] : []),

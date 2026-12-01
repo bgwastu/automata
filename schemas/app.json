@@ -99,7 +99,7 @@
           }
         },
         "application_id": {
-          "description": "Existing dedicated Cloudflare Access application to adopt after preview.",
+          "description": "Existing dedicated Cloudflare Access application to adopt during sync.",
           "type": [
             "string",
             "null"

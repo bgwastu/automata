@@ -163,9 +163,7 @@ async fn plan(ctx: &Ctx) -> Result<Plan> {
     };
     review_required |= append_route_changes(&mut changes, &previous_routes, &routes);
     let mut access = crate::access::managed::plan(ctx, &config, &routes).await;
-    review_required |= access.review;
-    let id =
-        hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required, access.approval()?))?));
+    let id = hex::encode(Sha256::digest(serde_json::to_vec(&(&commit, &changes, review_required))?));
     let preview = Preview {
         id,
         commit,
@@ -231,7 +229,9 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
         infra.review_required = needs_review;
         infra.access_blocked = preview.access_blocked;
     }
-    let result = access.apply(ctx, &config, !needs_review && !preview.access_blocked, false).await;
+    use crate::access::managed::Phase;
+    let phase = if needs_review || preview.access_blocked { Phase::RepairsOnly } else { Phase::BeforeRoutes };
+    let result = access.apply(ctx, &config, phase).await;
     access.publish(ctx, result.as_ref().err().map(|error| format!("{error:#}")));
     if let Err(error) = result {
         ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
@@ -266,7 +266,7 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
     };
     let tunnel_error = tunnel.await.err().map(|e| format!("{e:#}"));
     if tunnel_error.is_none()
-        && let Err(error) = access.apply(ctx, &config, true, true).await
+        && let Err(error) = access.apply(ctx, &config, Phase::AfterRoutes).await
     {
         ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
         access.publish(ctx, Some(format!("{error:#}")));
@@ -505,6 +505,39 @@ mod tests {
             routes(&ctx, &config, None),
             [Route { hostname: "app.example.org".into(), service: "http://web.web:3000".into(), dns: true }]
         );
+        drop(ctx);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_app_removal_waits_for_approval() {
+        let path = std::env::temp_dir().join(format!("automata-removal-test-{}", std::process::id()));
+        let ctx = Ctx::new(config::Env {
+            data: path.join("state"),
+            infra: path.display().to_string(),
+            github_token: None,
+            port: 8080,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(config::load_checked(&path, false).unwrap()));
+        ctx.app("web", |app| {
+            app.current = Some(crate::ctx::Release {
+                rev: "deployed".into(),
+                commit: None,
+                infra: None,
+                dir: path.clone(),
+                compose: path.join("compose.yaml"),
+                at: 0,
+                domains: None,
+            });
+        });
+        let pending = preview(&ctx).await.unwrap();
+        assert!(pending.review_required);
+        assert!(pending.changes.iter().any(|change| change.operation == "remove_app" && change.subject == "web"));
+        assert!(!once(&ctx, None).await);
+        assert!(ctx.infra.lock().unwrap().review_required);
+        assert!(ctx.app("web", |app| app.current.is_some()));
         drop(ctx);
         std::fs::remove_dir_all(path).unwrap();
     }

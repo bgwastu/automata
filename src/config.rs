@@ -160,7 +160,7 @@ pub struct AccessSpec {
     pub protect: Vec<String>,
     #[serde(default)]
     pub public_paths: Vec<String>,
-    /// Existing dedicated Cloudflare Access application to adopt after preview.
+    /// Existing dedicated Cloudflare Access application to adopt during sync.
     pub application_id: Option<String>,
 }
 
@@ -317,7 +317,7 @@ struct RawAccessSpec {
     protect: Vec<String>,
     #[serde(default)]
     public_paths: Vec<String>,
-    /// Existing dedicated Cloudflare Access application to adopt after preview.
+    /// Existing dedicated Cloudflare Access application to adopt during sync.
     application_id: Option<String>,
 }
 

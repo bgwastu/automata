@@ -84,7 +84,7 @@ domains:
 
 Use `allow_emails: [owner@example.com]` in place of `policy` for a dedicated allowlist. `protect: ["/"]` covers the hostname. Use paths such as `/admin` to scope protection. List `/api` and `/api/*` to allow both the endpoint and its subpaths through Access.
 
-Edit shared policy membership in Cloudflare. Automata manages the attachment and paths through [sync approval](#approve-an-infra-sync). It verifies protection before publishing and attempts to pause routes if it cannot repair lost protection.
+Edit shared policy membership in Cloudflare. Automata applies the configured policies and paths during sync. It verifies protection before publishing and attempts to pause routes if it cannot repair lost protection. Review changes to public paths in Git.
 
 To adopt a dedicated Cloudflare Access application, set its UUID as `application_id` under `access`. Its paths and policy must already match. Attach a shared policy to Automata’s own dashboard application in Cloudflare. Removing a managed route and approving the sync leaves its Cloudflare Access application in place.
 
@@ -137,9 +137,9 @@ If `DATA_DIR` is customized, use the socket in that directory.
 
 List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, `/jobs`, or `/job-runs`. For a job create or update, send JSON with `name`, `service`, `schedule`, and `command`.
 
-### Approve an infra sync
+### Approve app and hostname removals
 
-When **Status** shows **Review required**, fetch the preview on the server:
+Removing a running app or an existing hostname requires approval. When **Status** shows **Review required**, fetch the preview on the server:
 
 ```sh
 operator http://localhost/api/sync/preview
