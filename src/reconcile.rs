@@ -29,6 +29,9 @@ pub async fn run(ctx: Arc<Ctx>) {
         };
         ctx.changed();
         if retry {
+            if let Err(error) = ctx.operations.mark_sync_operations_running(request) {
+                tracing::error!("recording sync operation start: {error:#}");
+            }
             ctx.state(|s| s.apps.values_mut().for_each(|a| a.failed = None));
         }
         let applied = once(&ctx).await;
@@ -52,7 +55,7 @@ pub async fn run(ctx: Arc<Ctx>) {
             infra.completed = request;
             infra.synced_at = Some(at);
         }
-        if request != 0 {
+        if retry {
             let message = if applied {
                 "infra sync applied".to_string()
             } else {

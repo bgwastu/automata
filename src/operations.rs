@@ -322,11 +322,19 @@ impl Operations {
         Self::trim_operations(&conn)
     }
 
+    pub fn mark_sync_operations_running(&self, reference: u64) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "UPDATE operator_operations SET status='running' WHERE kind='sync' AND status='queued' AND reference<=?",
+            [reference],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_sync_operations(&self, reference: u64, ok: bool, logs: &str) -> Result<()> {
         let status = if ok { "succeeded" } else { "failed" };
         let conn = self.0.lock().unwrap();
         conn.execute(
-            "UPDATE operator_operations SET status=?, finished_at=?, logs=? WHERE kind='sync' AND status='queued' AND reference<=?",
+            "UPDATE operator_operations SET status=?, finished_at=?, logs=? WHERE kind='sync' AND status IN ('queued','running') AND reference<=?",
             params![status, now_ms(), logs, reference],
         )?;
         Self::trim_operations(&conn)

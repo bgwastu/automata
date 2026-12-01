@@ -217,6 +217,11 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
     };
     let o = override_for(&app.name, services, &main, &injected, &routed);
     write_private(&dir.join("override.json"), &serde_json::to_vec_pretty(&o)?).await?;
+    // Validate the same merged project that will reach Docker. Interpolated
+    // values can appear in CLI errors, so this check never forwards stderr.
+    docker::output(compose(&app.name, &release, &["config", "--quiet"])?)
+        .await
+        .map_err(|_| anyhow::anyhow!("merged Compose project is invalid; check the Compose overrides"))?;
     Ok(release)
 }
 

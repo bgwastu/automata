@@ -755,6 +755,9 @@ mod tests {
         let url = format!("http://localhost{location}");
         let pending: Value = host.get(&url).send().await.unwrap().json().await.unwrap();
         assert_eq!(pending["status"], "queued");
+        ctx.operations.mark_sync_operations_running(1).unwrap();
+        let running: Value = host.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(running["status"], "running");
         ctx.operations.finish_sync_operations(1, true, "synced").unwrap();
         let completed: Value = host.get(&url).send().await.unwrap().json().await.unwrap();
         assert_eq!(completed["status"], "succeeded");
