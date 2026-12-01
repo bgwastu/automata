@@ -236,7 +236,7 @@ async fn once(ctx: &Ctx, approval: Option<&str>) -> bool {
     if let Err(error) = result {
         ctx.infra.lock().unwrap().error = Some(format!("{error:#}"));
     }
-    if preview.access_blocked || ctx.infra.lock().unwrap().error.is_some() {
+    if needs_review || preview.access_blocked || ctx.infra.lock().unwrap().error.is_some() {
         hold_unverified_access(ctx, previous.as_deref().unwrap_or(&config)).await;
     }
     if needs_review || preview.access_blocked || ctx.infra.lock().unwrap().error.is_some() {

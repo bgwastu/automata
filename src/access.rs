@@ -165,6 +165,8 @@ pub struct AccessPreview {
     protect: Vec<String>,
     public_paths: Vec<String>,
     allowed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_policy: Option<String>,
     status: &'static str,
     detail: String,
 }
@@ -226,28 +228,16 @@ fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'sta
         );
     }
     let [rule] = app.policies.as_slice() else {
-        return ("Needs review", "The existing application needs a single email Allow policy for comparison.".into());
+        return ("Needs review", "The existing application needs a single Allow policy for comparison.".into());
     };
-    let emails: Option<Vec<_>> = rule
-        .include
-        .iter()
-        .map(|entry| {
-            if entry.as_object()?.len() != 1 {
-                return None;
-            }
-            entry.get("email")?.get("email")?.as_str()
-        })
-        .collect();
-    let Some(mut emails) = emails.filter(|emails| {
-        !emails.is_empty()
-            && rule.reusable != Some(true)
-            && rule.decision.as_deref() == Some("allow")
-            && rule.require.is_empty()
-            && rule.exclude.is_empty()
-    }) else {
-        return ("Needs review", "The existing application uses rules beyond an email allowlist.".into());
+    let policy_difference = if let Some(id) = spec.policy_id.as_deref() {
+        (!rule.id.as_deref().is_some_and(|observed| observed.eq_ignore_ascii_case(id))
+            || rule.reusable == Some(false)
+            || rule.decision.as_deref() != Some("allow"))
+        .then(|| format!("Expected reusable Allow policy {id}."))
+    } else {
+        inline_policy_difference(rule, &spec.allow_emails)
     };
-    emails.sort_unstable();
     let mut protect: Vec<_> = app
         .locations()
         .map(|location| match location_parts(location).1 {
@@ -267,20 +257,48 @@ fn compare_policy(host: &str, spec: &AccessSpec, apps: &[Application]) -> (&'sta
         .collect();
     public_paths.sort_unstable();
     public_paths.dedup();
-    if protect == spec.protect && public_paths == spec.public_paths && emails == spec.allow_emails {
-        ("Rules match", "The observed paths and email allowlist match this proposal.".into())
+    if protect == spec.protect && public_paths == spec.public_paths && policy_difference.is_none() {
+        ("Rules match", "The observed paths and policy match this proposal.".into())
     } else {
-        let added = spec.allow_emails.iter().filter(|email| !emails.contains(&email.as_str())).count();
-        let removed = emails.iter().filter(|email| !spec.allow_emails.iter().any(|allowed| allowed == **email)).count();
         (
             "Rules differ",
             format!(
-                "Cloudflare currently protects {}. Public paths: {}. Email allowlist: {added} added, {removed} removed.",
+                "Cloudflare currently protects {}. Public paths: {}. {}",
                 protect.join(", "),
                 if public_paths.is_empty() { "none".into() } else { public_paths.join(", ") },
+                policy_difference.as_deref().unwrap_or("The policy matches."),
             ),
         )
     }
+}
+
+fn inline_policy_difference(rule: &Policy, allowed: &[String]) -> Option<String> {
+    let emails: Option<Vec<_>> = rule
+        .include
+        .iter()
+        .map(|entry| {
+            if entry.as_object()?.len() != 1 {
+                return None;
+            }
+            entry.get("email")?.get("email")?.as_str()
+        })
+        .collect();
+    let Some(mut emails) = emails.filter(|emails| {
+        !emails.is_empty()
+            && rule.reusable != Some(true)
+            && rule.decision.as_deref() == Some("allow")
+            && rule.require.is_empty()
+            && rule.exclude.is_empty()
+    }) else {
+        return Some("The existing application uses rules beyond an email allowlist.".into());
+    };
+    emails.sort_unstable();
+    if emails == allowed {
+        return None;
+    }
+    let added = allowed.iter().filter(|email| !emails.contains(&email.as_str())).count();
+    let removed = emails.iter().filter(|email| !allowed.iter().any(|allowed| allowed == **email)).count();
+    Some(format!("Email allowlist: {added} added, {removed} removed."))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -298,6 +316,8 @@ struct PathOverride {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Policy {
+    id: Option<String>,
+    account_id: Option<String>,
     decision: Option<String>,
     #[serde(default)]
     include: Vec<Value>,
@@ -606,6 +626,7 @@ mod tests {
         let id = "12f3c9a0-3333-4444-5555-000000000001";
         let mut proposal = AccessSpec {
             allow_emails: vec!["owner@example.org".into()],
+            policy_id: None,
             protect: vec!["/".into()],
             public_paths: vec!["/api".into(), "/api/*".into()],
             application_id: None,

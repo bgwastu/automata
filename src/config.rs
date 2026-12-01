@@ -151,10 +151,12 @@ pub struct Domain {
 }
 
 /// Desired Cloudflare Access rules.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessSpec {
     pub allow_emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
     pub protect: Vec<String>,
     #[serde(default)]
     pub public_paths: Vec<String>,
@@ -211,6 +213,9 @@ struct RawRoot {
     cleanup: Option<RawSchedule>,
     self_update: Option<bool>,
     cloudflare_account: Option<String>,
+    /// Names mapped to reusable Cloudflare Access Allow policy UUIDs.
+    #[serde(default)]
+    access_policies: BTreeMap<String, String>,
     #[serde(default)]
     encrypted_env: RawRootEncryptedEnv,
 }
@@ -298,7 +303,44 @@ struct RawDomainFull {
     host: String,
     port: Option<u16>,
     service: Option<String>,
-    access: Option<AccessSpec>,
+    access: Option<RawAccessSpec>,
+}
+
+/// Desired Cloudflare Access rules.
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields, rename = "AccessSpec")]
+struct RawAccessSpec {
+    /// Inline allowlist. Specify either allow_emails or policy.
+    allow_emails: Option<Vec<String>>,
+    /// Name of a reusable policy from the root access_policies map.
+    policy: Option<String>,
+    protect: Vec<String>,
+    #[serde(default)]
+    public_paths: Vec<String>,
+    /// Existing dedicated Cloudflare Access application to adopt after preview.
+    application_id: Option<String>,
+}
+
+impl RawAccessSpec {
+    fn resolve(self, policies: &BTreeMap<String, String>) -> Result<AccessSpec> {
+        let (allow_emails, policy_id) = match (self.allow_emails, self.policy) {
+            (Some(emails), None) => (emails, None),
+            (None, Some(name)) => {
+                let id = policies.get(&name).with_context(|| format!("unknown access_policies entry {name:?}"))?;
+                (vec![], Some(id.to_ascii_lowercase()))
+            }
+            _ => bail!("specify exactly one of allow_emails or policy"),
+        };
+        let mut policy = AccessSpec {
+            allow_emails,
+            policy_id,
+            protect: self.protect,
+            public_paths: self.public_paths,
+            application_id: self.application_id,
+        };
+        validate_access(&mut policy)?;
+        Ok(policy)
+    }
 }
 
 #[derive(JsonSchema, Deserialize)]
@@ -359,6 +401,9 @@ fn service_secrets() -> Secrets {
 
 fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Result<Config> {
     let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
+    for (name, id) in &raw.access_policies {
+        anyhow::ensure!(access_uuid(id), "access_policies.{name} must be a Cloudflare Access policy UUID");
+    }
     if let Some(value) = raw.encrypted_env.cloudflare_token {
         secrets.cloudflare_token = crate::secrets::read_encrypted(&value, secret_dir.is_some())
             .context("encrypted_env.CLOUDFLARE_API_TOKEN")?;
@@ -433,14 +478,16 @@ fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Re
         owners.insert(d.clone(), "the dashboard".into());
     }
     for name in names {
-        let app = load_app(&root.join("apps").join(&name), &name, &config, secret_dir).and_then(|app| {
-            for d in &app.domains {
-                if let Some(owner) = owners.get(&d.host) {
-                    bail!("{} is also used by {owner}", d.host);
+        let app = load_app(&root.join("apps").join(&name), &name, &config, secret_dir, &raw.access_policies).and_then(
+            |app| {
+                for d in &app.domains {
+                    if let Some(owner) = owners.get(&d.host) {
+                        bail!("{} is also used by {owner}", d.host);
+                    }
                 }
-            }
-            Ok(app)
-        });
+                Ok(app)
+            },
+        );
         match app {
             Ok(app) => {
                 for d in &app.domains {
@@ -470,7 +517,13 @@ fn prefix(p: Option<&str>) -> Result<String> {
     Ok(format!("{p}/"))
 }
 
-fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) -> Result<App> {
+fn load_app(
+    dir: &Path,
+    name: &str,
+    config: &Config,
+    secret_dir: Option<&Path>,
+    access_policies: &BTreeMap<String, String>,
+) -> Result<App> {
     let valid = !name.is_empty()
         && name.len() <= 63
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -556,9 +609,9 @@ fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) 
         if domains.iter().any(|d: &Domain| d.host == host) {
             bail!("duplicate domain {host}");
         }
-        if let Some(mut policy) = policy {
+        if let Some(policy) = policy {
             check_host(&host, false).context("Access requires an exact hostname")?;
-            validate_access(&mut policy).with_context(|| format!("{host} access"))?;
+            let policy = policy.resolve(access_policies).with_context(|| format!("{host} access"))?;
             access.insert(host.clone(), policy);
         }
         domains.push(Domain { host, port: dport.unwrap_or(port), service });
@@ -622,24 +675,27 @@ fn load_app(dir: &Path, name: &str, config: &Config, secret_dir: Option<&Path>) 
     })
 }
 
+pub fn access_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
 fn validate_access(policy: &mut AccessSpec) -> Result<()> {
-    if policy.allow_emails.is_empty()
-        || !policy.allow_emails.iter().all(|email| {
-            let Some((local, domain)) = email.split_once('@') else { return false };
-            !local.is_empty()
-                && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
-                && check_host(domain, false).is_ok()
-        })
+    if policy.policy_id.is_none()
+        && (policy.allow_emails.is_empty()
+            || !policy.allow_emails.iter().all(|email| {
+                let Some((local, domain)) = email.split_once('@') else { return false };
+                !local.is_empty()
+                    && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+                    && check_host(domain, false).is_ok()
+            }))
     {
         bail!("allow_emails must list at least one individual email address");
     }
-    if policy.application_id.as_ref().is_some_and(|id| {
-        id.len() != 36
-            || !id
-                .bytes()
-                .enumerate()
-                .all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
-    }) {
+    if policy.application_id.as_deref().is_some_and(|id| !access_uuid(id)) {
         bail!("application_id must be a Cloudflare Access application UUID");
     }
     let valid_path = |path: &str| {
@@ -828,6 +884,27 @@ mod tests {
         ] {
             let (_d, config) = infra(&[("automata.yml", root), ("apps/web/automata.yml", &bad)]);
             assert!(config.invalid.contains_key("web"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn access_policy_resolves_the_root_name() {
+        let id = "abcdabcd-1111-2222-3333-123456789abc";
+        let root = format!("access_policies: {{staff: {id}}}");
+        let app = |rules| format!("domains:\n - host: app.example.com\n   access:\n     protect: [/]\n     {rules}\n");
+        let valid = app("policy: staff");
+        let (_dir, cfg) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &valid)]);
+        let policy = &cfg.apps[0].access["app.example.com"];
+        assert_eq!(policy.policy_id.as_deref(), Some(id));
+        assert!(policy.allow_emails.is_empty());
+
+        for (rules, error) in [
+            ("policy: missing", "unknown access_policies entry"),
+            ("policy: staff\n     allow_emails: [owner@example.com]", "exactly one"),
+        ] {
+            let invalid = app(rules);
+            let (_dir, cfg) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &invalid)]);
+            assert!(cfg.invalid["web"].contains(error));
         }
     }
 

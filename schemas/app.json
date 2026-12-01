@@ -89,13 +89,24 @@
       "type": "object",
       "properties": {
         "allow_emails": {
-          "type": "array",
+          "description": "Inline allowlist. Specify either allow_emails or policy.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
         },
         "application_id": {
           "description": "Existing dedicated Cloudflare Access application to adopt after preview.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy": {
+          "description": "Name of a reusable policy from the root access_policies map.",
           "type": [
             "string",
             "null"
@@ -117,7 +128,6 @@
       },
       "additionalProperties": false,
       "required": [
-        "allow_emails",
         "protect"
       ]
     },

@@ -1,6 +1,6 @@
 //! Cloudflare Access applications owned by Automata.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{AccessPreview, Application, compare_policy, inventory, inventory_in_account, location_parts, overlaps};
-use crate::config::{AccessSpec, Auth, Config};
+use crate::config::{AccessSpec, Auth, Config, access_uuid};
 use crate::ctx::{Ctx, Outcome, now_ms};
 use crate::tunnel::{Api, ApiError, Route};
 
@@ -73,6 +73,8 @@ pub struct Plan {
     pub blocked: bool,
     pub review: bool,
     checks: Vec<(String, AccessSpec, Option<Application>)>,
+    shared_policies: BTreeMap<String, SharedPolicy>,
+    missing_policies: BTreeSet<String>,
     steps: Vec<Step>,
 }
 
@@ -92,13 +94,47 @@ enum Operation {
     Retire,
 }
 
+#[derive(Deserialize, Serialize, PartialEq)]
+struct SharedPolicy {
+    id: String,
+    name: String,
+    decision: String,
+    account_id: Option<String>,
+    reusable: Option<bool>,
+    updated_at: Option<String>,
+    #[serde(default)]
+    include: Vec<Value>,
+    #[serde(default)]
+    require: Vec<Value>,
+    #[serde(default)]
+    exclude: Vec<Value>,
+}
+
+async fn shared_policy(api: &Api<'_>, account: &str, id: &str) -> Result<Option<SharedPolicy>> {
+    ensure!(access_uuid(id), "invalid reusable Access policy ID");
+    let policy: SharedPolicy = match api.get(&format!("/accounts/{account}/access/policies/{id}")).await {
+        Ok(policy) => policy,
+        Err(e) if e.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => return Ok(None),
+        Err(e) => return Err(e.context(format!("reading reusable Access policy {id}"))),
+    };
+    Ok((policy.id.eq_ignore_ascii_case(id)
+        && policy.decision == "allow"
+        && policy.reusable != Some(false)
+        && policy.account_id.as_deref().is_none_or(|owner| owner == account))
+    .then_some(policy))
+}
+
 impl Plan {
     pub fn approval(&self) -> Result<String> {
         let work: Vec<_> = self.steps.iter().filter(|s| s.review).map(|s| (&s.host, &s.owned, &s.op)).collect();
         if work.is_empty() {
             return Ok(String::new());
         }
-        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(&self.checks, work))?)))
+        let policies: Vec<_> = work
+            .iter()
+            .filter_map(|(_, record, _)| self.shared_policies.get(record.policy.policy_id.as_deref()?))
+            .collect();
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(&self.checks, work, policies))?)))
     }
 
     fn show(&mut self, host: &str, spec: &AccessSpec, status: &'static str, detail: impl Into<String>) {
@@ -107,6 +143,9 @@ impl Plan {
             protect: spec.protect.clone(),
             public_paths: spec.public_paths.clone(),
             allowed_count: spec.allow_emails.len(),
+            shared_policy: spec.policy_id.as_ref().map(|id| {
+                self.shared_policies.get(id).map_or_else(|| id.clone(), |policy| format!("{} ({id})", policy.name))
+            }),
             status,
             detail: detail.into(),
         });
@@ -140,15 +179,6 @@ fn plain(spec: &AccessSpec) -> AccessSpec {
     AccessSpec { application_id: None, ..spec.clone() }
 }
 
-fn safe_id(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(
-            |(i, b)| {
-                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
-            },
-        )
-}
-
 fn safe_account(account: &str) -> bool {
     account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -163,7 +193,7 @@ fn dedicated(host: &str, app: &Application) -> bool {
 fn live_matches(host: &str, owned: &Owned, app: &Application) -> bool {
     let mut spec = owned.policy.clone();
     spec.application_id = app.id.clone();
-    matches!(&app.id, Some(id) if safe_id(id))
+    matches!(&app.id, Some(id) if access_uuid(id))
         && dedicated(host, app)
         && app.name.as_deref() == Some(&owned.name)
         && compare_policy(host, &spec, std::slice::from_ref(app)).0 == "Rules match"
@@ -180,10 +210,14 @@ fn live_matches(host: &str, owned: &Owned, app: &Application) -> bool {
         && app.eager_redirect_cookie_setting != Some(false)
         && app.same_site_cookie_attribute.as_deref().is_none_or(str::is_empty)
         && app.policies.iter().all(|policy| {
-            policy.approval_required != Some(true)
-                && policy.isolation_required != Some(true)
-                && policy.purpose_justification_required != Some(true)
-                && policy.session_duration.as_deref().is_none_or(str::is_empty)
+            if spec.policy_id.is_some() {
+                policy.account_id.as_deref().is_none_or(|account| account == owned.account)
+            } else {
+                policy.approval_required != Some(true)
+                    && policy.isolation_required != Some(true)
+                    && policy.purpose_justification_required != Some(true)
+                    && policy.session_duration.as_deref().is_none_or(str::is_empty)
+            }
         })
         && Profile::observed(app) == owned.profile
 }
@@ -214,13 +248,18 @@ fn payload(host: &str, owned: &Owned) -> Value {
             json!({"type":"public","uri":format!("{host}{subpath}"),"overrides":overrides})
         })
         .collect();
-    let include: Vec<_> = owned.policy.allow_emails.iter().map(|email| json!({"email":{"email":email}})).collect();
+    let policies = if let Some(id) = &owned.policy.policy_id {
+        json!([{"id":id,"account_id":owned.account,"precedence":1}])
+    } else {
+        let include: Vec<_> = owned.policy.allow_emails.iter().map(|email| json!({"email":{"email":email}})).collect();
+        json!([{"name":"Automata email allowlist","decision":"allow","precedence":1,"include":include,"exclude":[],"require":[]}])
+    };
     let mut body = json!({
         "type":"self_hosted", "name":owned.name, "domain":destinations[0]["uri"], "destinations":destinations,
         "app_launcher_visible":owned.profile.launcher, "allowed_idps":owned.profile.idps,
         "allow_authenticate_via_warp":owned.profile.warp, "auto_redirect_to_identity":owned.profile.redirect,
         "options_preflight_bypass":false,
-        "policies":[{"name":"Automata email allowlist","decision":"allow","precedence":1,"include":include,"exclude":[],"require":[]}]
+        "policies":policies
     });
     if let Some(session) = &owned.profile.session {
         body["session_duration"] = json!(session);
@@ -297,7 +336,9 @@ fn evaluate(
             return plan.conflict(host, desired, "The owned application now covers a different hostname.");
         }
 
-        if !owned.retired {
+        let replacing_missing_policy = owned.policy.policy_id != target.policy_id
+            && owned.policy.policy_id.as_ref().is_some_and(|id| plan.missing_policies.contains(id));
+        if !owned.retired && !replacing_missing_policy {
             match live {
                 Some(app) if !live_matches(host, owned, app) => {
                     plan.step(
@@ -334,7 +375,7 @@ fn evaluate(
                 op,
                 true,
                 "Update policy",
-                "Apply the proposed paths and allowlist to the owned application.",
+                "Apply the proposed paths and policy to the owned application.",
             );
         } else {
             plan.show(host, desired, "In sync", "Cloudflare matches the applied policy.");
@@ -418,6 +459,8 @@ pub async fn hold_unverified_routes(ctx: &Ctx, config: &Config) -> Result<()> {
     }
     let (account, apps) = inventory(ctx, config).await?;
     ensure!(safe_account(&account), "invalid Cloudflare account ID");
+    let api = Api::new(ctx, config)?;
+    let mut verified_policies = BTreeMap::new();
     let mut changed = false;
     for route in &mut routes {
         if config.dashboard.domain.as_deref() == Some(&route.hostname) {
@@ -431,15 +474,28 @@ pub async fn hold_unverified_routes(ctx: &Ctx, config: &Config) -> Result<()> {
             .iter()
             .filter(|app| app.locations().any(|loc| overlaps(location_parts(loc).0, &route.hostname)))
             .collect();
-        let verified =
+        let mut verified =
             matches!(covering.as_slice(), [app] if app.id == record.id && live_matches(&route.hostname, record, app));
+        if verified && let Some(id) = record.policy.policy_id.as_deref() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = verified_policies.entry(id) {
+                let verified = match shared_policy(&api, &account, id).await {
+                    Ok(policy) => policy.is_some(),
+                    Err(error) => {
+                        backoff(ctx, &error);
+                        tracing::warn!("checking Access for {}: {error:#}", route.hostname);
+                        continue;
+                    }
+                };
+                entry.insert(verified);
+            }
+            verified = verified_policies[id];
+        }
         if !verified && route.service != "http_status:503" {
             route.service = "http_status:503".into();
             changed = true;
         }
     }
     if changed {
-        let api = Api::new(ctx, config)?;
         crate::tunnel::sync(ctx, &api, &routes).await.context("pausing routes with unverified Access protection")?;
     }
     Ok(())
@@ -488,9 +544,42 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
         return plan;
     }
     plan.account = account;
+    let ids: BTreeSet<_> = proposals
+        .iter()
+        .flat_map(|(host, (_, spec))| {
+            [spec.policy_id.as_deref(), owned.get(*host).and_then(|record| record.policy.policy_id.as_deref())]
+        })
+        .flatten()
+        .collect();
+    let mut errors = BTreeMap::new();
+    if !ids.is_empty() {
+        let api = Api::new(ctx, config);
+        for id in ids {
+            let policy = match &api {
+                Ok(api) => shared_policy(api, &plan.account, id).await,
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+            };
+            match policy {
+                Ok(Some(policy)) => {
+                    plan.shared_policies.insert(id.to_string(), policy);
+                }
+                Ok(None) => {
+                    plan.missing_policies.insert(id.to_string());
+                }
+                Err(error) => {
+                    backoff(ctx, &error);
+                    errors.insert(id, format!("{error:#}"));
+                }
+            }
+        }
+    }
     for (host, (owner, spec)) in &proposals {
         if is_dashboard(host) {
             plan.conflict(host, spec, "Access management excludes the Automata dashboard hostname.");
+        } else if let Some(id) = spec.policy_id.as_deref().filter(|id| plan.missing_policies.contains(*id)) {
+            plan.conflict(host, spec, format!("Reusable Allow policy {id} was not found in this Cloudflare account."));
+        } else if let Some(error) = spec.policy_id.as_deref().and_then(|id| errors.get(id)) {
+            plan.conflict(host, spec, error);
         } else {
             evaluate(&mut plan, host, owner, spec, owned.get(*host), &apps);
         }
@@ -571,7 +660,8 @@ impl Plan {
         for step in steps {
             let expected =
                 self.checks.iter().find(|(host, _, _)| host == &step.host).and_then(|(_, _, app)| app.as_ref());
-            if let Err(error) = apply_step(ctx, &api, step, expected).await {
+            let policy = step.owned.policy.policy_id.as_deref().and_then(|id| self.shared_policies.get(id));
+            if let Err(error) = apply_step(ctx, &api, step, expected, policy).await {
                 backoff(ctx, &error);
                 return Err(error.context(format!("Access {}", step.host)));
             }
@@ -629,7 +719,13 @@ async fn persist(ctx: &Ctx, host: &str, next: Option<Owned>) -> Result<()> {
     bail!("could not save Access ownership");
 }
 
-async fn apply_step(ctx: &Ctx, api: &Api<'_>, step: &Step, expected: Option<&Application>) -> Result<()> {
+async fn apply_step(
+    ctx: &Ctx,
+    api: &Api<'_>,
+    step: &Step,
+    expected: Option<&Application>,
+    expected_policy: Option<&SharedPolicy>,
+) -> Result<()> {
     let host = &step.host;
     let mut owned = step.owned.clone();
     ensure!(safe_account(&owned.account), "invalid Cloudflare account ID");
@@ -655,6 +751,15 @@ async fn apply_step(ctx: &Ctx, api: &Api<'_>, step: &Step, expected: Option<&App
                     "Access changed after preview"
                 );
             }
+        }
+        if let Some(id) = owned.policy.policy_id.as_deref() {
+            let current = shared_policy(api, &owned.account, id)
+                .await?
+                .with_context(|| format!("reusable Allow policy {id} is unavailable"))?;
+            ensure!(
+                expected_policy.is_none_or(|expected| expected == &current),
+                "reusable Access policy changed after preview"
+            );
         }
     }
     let activity = match step.op {
@@ -686,7 +791,7 @@ async fn apply_step(ctx: &Ctx, api: &Api<'_>, step: &Step, expected: Option<&App
                     return Err(error);
                 }
             };
-            owned.id = app.id.filter(|id| safe_id(id));
+            owned.id = app.id.filter(|id| access_uuid(id));
             let id = owned.id.as_deref().context("Cloudflare did not return the created application ID")?;
             let found: Application = api.get(&format!("{path}/{id}")).await?;
             ensure!(live_matches(host, &owned, &found), "Cloudflare did not confirm created policy");
@@ -744,6 +849,7 @@ mod tests {
 
     const HOST: &str = "app.example.com";
     const ID: &str = "11111111-1234-1234-1234-123456789012";
+    const SHARED: &str = "22222222-1234-1234-1234-123456789012";
 
     struct TestDir(std::path::PathBuf);
 
@@ -756,6 +862,7 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         apps: Vec<Value>,
+        policies: BTreeMap<String, Value>,
         writes: Vec<Method>,
         lost_create_response: bool,
         deny_updates: bool,
@@ -771,13 +878,18 @@ mod tests {
         let failed = |status| (status, Json(json!({"success":false,"errors":[{"message":"fixture"}]}))).into_response();
         match (method, path.as_str()) {
             (Method::GET, p) if p.ends_with("/apps") => ok(json!(cloud.apps)),
+            (Method::GET, p) if p.contains("/access/policies/") => cloud
+                .policies
+                .get(p.rsplit('/').next().unwrap())
+                .cloned()
+                .map(ok)
+                .unwrap_or_else(|| failed(StatusCode::NOT_FOUND)),
             (Method::GET, p) if p.ends_with(ID) => {
                 cloud.apps.first().cloned().map(ok).unwrap_or_else(|| failed(StatusCode::NOT_FOUND))
             }
             (Method::POST, p) if p.ends_with("/apps") => {
                 cloud.writes.push(Method::POST);
-                let mut app: Value = serde_json::from_slice(&data).unwrap();
-                app["id"] = json!(ID);
+                let app = stored_app(&data, &cloud.policies);
                 cloud.apps.push(app.clone());
                 if cloud.lost_create_response { failed(StatusCode::BAD_GATEWAY) } else { ok(app) }
             }
@@ -786,8 +898,7 @@ mod tests {
                 if cloud.deny_updates {
                     return failed(StatusCode::FORBIDDEN);
                 }
-                let mut app: Value = serde_json::from_slice(&data).unwrap();
-                app["id"] = json!(ID);
+                let app = stored_app(&data, &cloud.policies);
                 cloud.apps[0] = app.clone();
                 ok(app)
             }
@@ -797,6 +908,21 @@ mod tests {
             }
             _ => failed(StatusCode::NOT_FOUND),
         }
+    }
+
+    fn stored_app(data: &[u8], policies: &BTreeMap<String, Value>) -> Value {
+        let mut app: Value = serde_json::from_slice(data).unwrap();
+        app["id"] = json!(ID);
+        if let Some(policy) = app["policies"][0]["id"].as_str() {
+            assert_eq!(
+                app["policies"][0],
+                json!({
+                    "id":policy, "account_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "precedence":1
+                })
+            );
+            app["policies"] = json!([policies[policy]]);
+        }
+        app
     }
 
     fn config(root: &std::path::Path, emails: &str) -> Config {
@@ -872,6 +998,86 @@ mod tests {
         retire.apply(&ctx, &remove, true, true).await.unwrap();
         assert!(!ctx.state(|s| s.managed_access[HOST].active()));
         assert_eq!(cloud.lock().unwrap().apps.len(), 1, "retirement keeps the Cloudflare protection");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_policy_is_approved_and_attached_by_reference() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        let mut config = config(&dir.0, "owner@example.com");
+        let spec = config.apps[0].access.get_mut(HOST).unwrap();
+        spec.allow_emails.clear();
+        spec.policy_id = Some(SHARED.into());
+        let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
+
+        assert!(plan(&ctx, &config, &routes).await.blocked);
+        cloud.lock().unwrap().policies.insert(
+            SHARED.into(),
+            json!({
+                "id":SHARED, "name":"Staff", "decision":"bypass", "reusable":true
+            }),
+        );
+        assert!(plan(&ctx, &config, &routes).await.blocked);
+        cloud.lock().unwrap().policies.get_mut(SHARED).unwrap()["decision"] = json!("allow");
+        let preview = plan(&ctx, &config, &routes).await;
+        assert!(preview.review && !preview.blocked);
+        assert!(preview.previews[0].shared_policy.as_deref().unwrap().starts_with("Staff"));
+        preview.apply(&ctx, &config, false, false).await.unwrap();
+        cloud.lock().unwrap().policies.get_mut(SHARED).unwrap()["updated_at"] = json!("2026-12-01T00:00:00Z");
+        assert!(preview.apply(&ctx, &config, true, false).await.is_err());
+        assert!(cloud.lock().unwrap().writes.is_empty());
+
+        let approved = plan(&ctx, &config, &routes).await;
+        assert_ne!(preview.approval().unwrap(), approved.approval().unwrap());
+        approved.apply(&ctx, &config, true, false).await.unwrap();
+        assert_eq!(plan(&ctx, &config, &routes).await.previews[0].status, "In sync");
+
+        // Membership is managed in Cloudflare. It does not require another Automata write.
+        {
+            let mut cloud = cloud.lock().unwrap();
+            cloud.policies.get_mut(SHARED).unwrap()["include"] = json!([{"email":{"email":"staff@example.com"}}]);
+            cloud.apps[0]["policies"] = json!([cloud.policies[SHARED]]);
+        }
+        let current = plan(&ctx, &config, &routes).await;
+        assert!(!current.has_work() && !current.blocked);
+
+        cloud.lock().unwrap().apps[0]["policies"] = json!([{"decision":"allow"}]);
+        let repair = plan(&ctx, &config, &routes).await;
+        assert_eq!(repair.previews[0].status, "Repair drift");
+        repair.apply(&ctx, &config, false, false).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().writes, [Method::POST, Method::PUT]);
+
+        ctx.state(|state| {
+            state.tunnel = Some(crate::ctx::Tunnel {
+                id: "fixture".into(),
+                account: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: "fixture".into(),
+                token: String::new(),
+            });
+            state.route_specs = Some(routes.to_vec());
+        });
+        let replacement = "33333333-1234-1234-1234-123456789012";
+        {
+            let mut cloud = cloud.lock().unwrap();
+            cloud.policies.remove(SHARED);
+            cloud.policies.insert(
+                replacement.into(),
+                json!({"id":replacement, "name":"New staff", "decision":"allow", "reusable":true}),
+            );
+            cloud.apps[0]["policies"] = json!([]);
+        }
+        assert!(plan(&ctx, &config, &routes).await.blocked);
+        hold_unverified_routes(&ctx, &config).await.unwrap();
+        assert_eq!(
+            cloud.lock().unwrap().tunnel.as_ref().unwrap()["config"]["ingress"][0]["service"],
+            "http_status:503"
+        );
+
+        config.apps[0].access.get_mut(HOST).unwrap().policy_id = Some(replacement.into());
+        let update = plan(&ctx, &config, &routes).await;
+        assert!(update.review && !update.blocked);
+        update.apply(&ctx, &config, true, false).await.unwrap();
+        assert_eq!(plan(&ctx, &config, &routes).await.previews[0].status, "In sync");
         task.abort();
     }
 

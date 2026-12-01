@@ -1,150 +1,114 @@
 # Set up Automata
 
-Start with a password-protected dashboard and one sample app on your Linux server. You can add a GitHub repo, public domains, and backups afterward.
+Use a Linux server with systemd, Docker, and Docker Compose. Start with one app and a dashboard you reach over SSH.
 
-If Automata is already installed, check the existing service and configuration before running the installer. The installer restarts an existing service.
+## Install and start
 
-## 1. Install
-
-Use a Linux server with systemd and a sudo-capable account. Check that Docker is running and the Compose plugin is installed:
+Check Docker, then install Automata:
 
 ```sh
 sudo docker info
 sudo docker compose version
-```
-
-Download and run the installer:
-
-```sh
-curl -fsSLo automata-install.sh https://raw.githubusercontent.com/bgwastu/automata/main/install.sh &&
+curl -fsSLo automata-install.sh https://raw.githubusercontent.com/bgwastu/automata/main/install.sh
 sudo sh automata-install.sh
 ```
 
-## 2. Configure your first app
+The installer restarts an existing Automata service.
 
-On the server, make a fresh config directory:
-
-```sh
-mkdir -p "$HOME/automata-infra/apps/whoami"
-cd "$HOME/automata-infra"
-pwd
-```
-
-Create `automata.yml` in that directory:
+Create a directory for the infra config with these two files:
 
 ```yaml
+# automata.yml
 dashboard:
   auth: password
 ```
 
-Create `apps/whoami/automata.yml`:
-
 ```yaml
+# apps/whoami/automata.yml
 image: traefik/whoami:latest
 port: 80
 ```
 
-Run `sudoedit /etc/automata/env`. Set `INFRA_REPO` to the absolute path printed by `pwd` and set `DASHBOARD_PASSWORD` to a strong password. Keep the file readable only by root.
+In `/etc/automata/env`, set `INFRA_REPO` to the absolute path of the infra directory and set `DASHBOARD_PASSWORD`. Keep the file readable only by root.
 
-## 3. Start and verify
-
-From the config directory, validate it with the same environment systemd gives Automata:
+From the infra directory, check the config with the service environment and start Automata:
 
 ```sh
 sudo systemd-run --wait --pipe --collect \
   --property=EnvironmentFile=/etc/automata/env \
   /usr/local/bin/automata check "$PWD" --require-secrets &&
-sudo systemctl start automata &&
-sudo systemctl is-active automata
+sudo systemctl start automata
 ```
 
-From your workstation, open an SSH tunnel. Replace `user@server` with your SSH login:
+On your workstation, forward the dashboard port:
 
 ```sh
 ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@server
 ```
 
-Open [the dashboard](http://127.0.0.1:8080), sign in, and wait for **whoami** to show **Running** after the first sync. If the service fails to start, check `sudo journalctl -u automata -n 50 --no-pager`. For a failed app deploy, open its **Activity** tab.
-
-### Setting up with an AI agent
-
-Confirm the target server and config location before making changes. On an existing installation, inspect the current config and service before running the installer or altering settings. Have the user enter credentials through a private input method or directly on the server. Ask before creating public routes or changing Cloudflare settings. Verify the config, service, and first app before reporting success. If the agent cannot access the host or dashboard, report which check still needs verification.
+Open [the dashboard](http://127.0.0.1:8080) and verify that **whoami** is running. Use `sudo journalctl -u automata -n 50` for startup errors and the app’s **Activity** tab for deploy errors.
 
 ## Deploy from GitHub
 
-Add the two YAML files to your GitHub repo. Set `INFRA_REPO=owner/repo` in `/etc/automata/env`, or use `owner/repo#branch` for a different branch. For a private repo, set `GITHUB_TOKEN` to a token with read access to that repo and any private app source repos. Restart Automata after changing the service environment. Automata picks up future pushes automatically.
+Commit the config to GitHub and set `INFRA_REPO=owner/repo` in `/etc/automata/env`. Append `#branch` to watch a different branch. Set `GITHUB_TOKEN` if Automata needs to read private repos. Restart Automata after editing the environment file. Future pushes sync automatically.
 
-For apps you build yourself, put a Compose file or Dockerfile in the app folder.
+Use a Compose file, Dockerfile, or an `image` entry in each app directory.
 
 ## Publish with Cloudflare
 
-Create a Cloudflare token with **Cloudflare Tunnel Edit**, **Zone Read**, **DNS Edit**, **Access Apps and Policies Read**, and **Access Organizations, Identity Providers, and Groups Read**. Add **Workers R2 Storage Edit** for backups. Set `CLOUDFLARE_API_TOKEN` in the service environment or [encrypt it in the root config](#encrypt-secrets).
+Set `CLOUDFLARE_API_TOKEN` in `/etc/automata/env` or encrypt it in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
 
-To publish the dashboard, add `dashboard.domain` to the root YAML. Keep `auth: password` for password login, or create a Cloudflare Access application for that hostname before switching to `auth: access`. Use `auth: open` only for an isolated dashboard.
+Add `domains: [whoami.example.com]` to the app config. A route uses the main service by default. Set a different target with `{ host: api.example.com, service: api, port: 8080 }`.
 
-To publish the sample app, add `domains: [whoami.example.com]` to its YAML. Routes use the main service by default. Specify another with `{ host: api.example.com, service: api, port: 8080 }`.
+To publish Automata itself, set `dashboard.domain` in the root config. Create an Access application for that hostname before setting `dashboard.auth: access`. If you use password login, keep `dashboard.auth: password`.
 
-Check the dashboard’s **Status** page for sync progress and the app’s **Overview** for its published routes. Restart the service if you changed `/etc/automata/env` so it reads the new settings.
+### Protect app routes
 
-## Encrypt secrets
-
-Set `AUTOMATA_PASSWORD` in the environment where you run `automata encrypt`. Use the same strong passphrase on the server and keep it separate from `DASHBOARD_PASSWORD`.
-
-```sh
-automata encrypt < /path/to/private-secret-file
-```
-
-The command reads the value exactly as supplied, including any trailing newline, and prints ciphertext. Put the result under `encrypted_env`. In the root file this field accepts `CLOUDFLARE_API_TOKEN`. In an app file it accepts the app's secret variables:
+Grant **Access Apps and Policies Write** for Automata-managed Access applications. Define reusable Allow policy IDs in the root config:
 
 ```yaml
-encrypted_env:
-  JWT_SECRET: "<ciphertext from automata encrypt>"
+access_policies:
+  staff: "<Cloudflare policy UUID>"
 ```
 
-Commit the ciphertext and sync. Automata uses age passphrase encryption internally. The server can deploy unattended once configured. Keep a private backup of the passphrase so a replacement server can decrypt the repo.
-
-For apps using host-local files, `secret_env` still selects variables from `/etc/automata/secrets/<app>.env`. Keep the directory at `0700` and files at `0600`. Each line is a literal `NAME=value`, with JSON double quotes available for multiline values.
-
-### Manage Cloudflare Access policies
-
-For hostnames Automata should manage, add Access settings to the app config:
+Opt in on each hostname:
 
 ```yaml
 domains:
   - host: app.example.com
     access:
-      allow_emails: [owner@example.com]
+      policy: staff
       protect: ["/"]
       public_paths: ["/api", "/api/*"]
 ```
 
-`protect: ["/"]` covers the entire hostname. List sections such as `/admin` to scope protection. Specify both `/api` and `/api/*` for the endpoint and its subpaths. Routes without `access` can still use policies managed in Cloudflare.
+Use `allow_emails: [owner@example.com]` in place of `policy` for a dedicated allowlist. `protect: ["/"]` covers the hostname. Use paths such as `/admin` to scope protection. List `/api` and `/api/*` to allow both the endpoint and its subpaths through Access.
 
-Grant the account-scoped **Access Apps and Policies Write** permission to the existing `CLOUDFLARE_API_TOKEN`. The same token manages the tunnel, DNS, and Access. Policy creation, adoption, edits, and retirement require [approval on the server](#approve-an-infra-sync). Automata verifies the policy before publishing a newly protected route.
+Edit shared policy membership in Cloudflare. Automata manages the attachment and paths through [sync approval](#approve-an-infra-sync). It verifies protection before publishing and attempts to pause routes if it cannot repair lost protection.
 
-To adopt an existing application, set `application_id` to its Cloudflare ID. It must cover only this hostname and already match the proposed paths and inline email allowlist. Resolve overlapping applications in Cloudflare before adopting. Automata keeps its own dashboard’s Access application outside this feature.
+To adopt a dedicated Cloudflare Access application, set its UUID as `application_id` under `access`. Its paths and policy must already match. Attach a shared policy to Automata’s own dashboard application in Cloudflare. Removing a managed route and approving the sync leaves its Cloudflare Access application in place.
 
-Automata checks managed policies during sync and repairs drift against the last approved policy. **App → Overview → Routes** shows ownership, and **Status** and **Activity** show checks and repairs. If Automata detects lost protection and cannot repair it, it attempts to pause the affected route through the tunnel. Cloudflare API outages can delay verification, repairs, and route pauses. To pause policy writes while keeping reads and tunnel management, remove the Access write permission from the token.
+## Store secrets
 
-Remove a managed route and approve the sync on the server to retire management. The Cloudflare Access application remains in place. Include `DATA_DIR/state.json` in host backups to preserve ownership records alongside the Git config.
+Set `AUTOMATA_PASSWORD` on the server and where you encrypt secrets. Keep a private backup of the passphrase.
 
-## Back up and restore
+```sh
+automata encrypt < /path/to/secret
+```
 
-Set `backup: { bucket: my-backups }` in the root file and `backup: true` in each app you want backed up. Automata pauses the app while copying its volumes. The default schedule is 03:00 in the host’s time zone. Customize it with `backup.schedule`, `backup.prefix`, and `backup.keep` in the root file. Apps that need a database dump can use a `backup.before` hook with `backup.service`.
+Put the ciphertext under `encrypted_env` in the app config. The root config accepts `encrypted_env.CLOUDFLARE_API_TOKEN`. The command preserves the input exactly, including any trailing newline.
 
-The **Backups** tab shows snapshots and backup status. From the server, use `test-restore` to extract and check a disposable copy. Use `restore` to stage the backup, save an undo copy, and check app health after applying it. Automata attempts recovery from the undo copy if the restore fails or is interrupted. Both actions use the [host-only API](#operate-apps).
+For host-local secrets, list variable names under `secret_env`. Store `NAME=value` entries in `/etc/automata/secrets/<app>.env`. Keep the directory at `0700` and files at `0600`.
+
+## Back up apps
+
+Grant **Workers R2 Storage Edit**, then set `backup: { bucket: my-backups }` in the root config and `backup: true` on each app to back up. The default mode pauses the app during the copy. Set `backup.schedule` in the root config to change the default 03:00 host-local schedule. Use `backup.before` with `backup.service` when an app needs a database dump first.
+
+Use **Backups** to find snapshots and use the host API to test or restore one. Include `DATA_DIR/state.json` and `DATA_DIR/operations.sqlite` in host backups. Use SQLite’s backup command or stop Automata before copying the database.
 
 ## Operate apps
 
-The dashboard is read-only. Search the Apps list by app name or hostname.
-
-- **Deployments** shows up to five retained releases and their logs.
-- **Jobs** shows schedules, run history, and logs. Jobs run in one-off containers using a deployed service’s image and volumes.
-- **Activity** shows recent deploys, backups, restores, and job runs. Expand **Task output** to follow the live stream.
-- **Host backups** should include `DATA_DIR/operations.sqlite` for job definitions and run history. Use SQLite’s backup command or copy the database while Automata is stopped.
-- **Updates** use signed releases and are enabled by default. Set `self_update: false` to disable them. The weekly cleanup schedule is configurable through `cleanup`.
-
-Run manual operations on the server over the Unix socket in `DATA_DIR`. The socket is accessible to the service user and root. If your scripts previously sent writes to the dashboard URL, point them at this socket. Run the following in your server shell, adjusting the socket path if you set a custom `DATA_DIR`:
+The dashboard shows deployments, job runs, and activity. Run manual operations from the server through the operator socket:
 
 ```sh
 operator() {
@@ -154,39 +118,43 @@ operator() {
 operator -X POST http://localhost/api/apps/whoami/restart
 ```
 
+If `DATA_DIR` is customized, use the socket in that directory.
+
 | Method and path | Operation |
 | --- | --- |
 | `POST /api/sync` | Sync now and retry failed deploys |
 | `POST /api/apps/<app>/restart` | Restart the app |
 | `POST /api/apps/<app>/backup` | Back up the app now |
-| `POST /api/apps/<app>/test-restore?snapshot=<id>` | Test a snapshot from `GET /api/apps/<app>/snapshots` |
-| `POST /api/apps/<app>/restore?snapshot=<id>` | Restore the snapshot to the app |
-| `POST /api/apps/<app>/rollback?deployment=<id>` | Roll back to an eligible release from `GET /api/apps/<app>/deployments` |
-| `POST /api/apps/<app>/resume` | Resume automatic deploys after a rollback |
-| `POST /api/apps/<app>/jobs` | Create a scheduled job |
-| `PATCH /api/apps/<app>/jobs/<id>` | Replace a job’s settings |
-| `DELETE /api/apps/<app>/jobs/<id>` | Delete a scheduled job |
-| `POST /api/apps/<app>/jobs/<id>/run` | Queue a run now |
+| `POST /api/apps/<app>/test-restore?snapshot=<id>` | Check a snapshot in a disposable directory |
+| `POST /api/apps/<app>/restore?snapshot=<id>` | Restore volumes from a snapshot |
+| `POST /api/apps/<app>/rollback?deployment=<id>` | Roll back to a retained deployment |
+| `POST /api/apps/<app>/resume` | Resume automatic deploys |
+| `POST /api/apps/<app>/jobs` | Create a job |
+| `PATCH /api/apps/<app>/jobs/<id>` | Change a job |
+| `DELETE /api/apps/<app>/jobs/<id>` | Delete a job |
+| `POST /api/apps/<app>/jobs/<id>/run` | Run a job |
 | `POST /api/apps/<app>/job-runs/<id>/cancel` | Cancel a run |
 
-Send `Content-Type: application/json` when creating or updating a job. The body includes `name`, `service`, `schedule` (cron), and `command` (an array of arguments). Get job and run IDs from `GET /api/apps/<app>/jobs`. Follow manual app tasks in the dashboard’s **Activity** tab.
+List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, `/jobs`, or `/job-runs`. For a job create or update, send JSON with `name`, `service`, `schedule`, and `command`.
 
 ### Approve an infra sync
 
-When **Status** shows **Review required**, fetch the plan using the `operator` shell function above:
+When **Status** shows **Review required**, fetch the preview on the server:
 
 ```sh
 operator http://localhost/api/sync/preview
 ```
 
-Review the listed app, route, and Access changes. If `access_blocked` is `true`, resolve the issues in the plan first. To approve the plan you reviewed, substitute its `id` in the following command:
+Review the app, route, and Access changes. Resolve any `access_blocked` issue before approving. Use the preview’s `id`:
 
 ```sh
 operator -X POST 'http://localhost/api/sync?approved=PLAN_ID'
 ```
 
-The sync runs in the background. Approval applies to the plan with that ID. If it changes before the sync runs, fetch and review the new plan. Check the dashboard’s **Status** page for the result.
+Check **Status** for the result. If the plan changed, fetch a new preview.
 
-## Configuration reference
+## Updates and schemas
 
-Generate editor schemas with `automata schema root` and `automata schema app`, or use the checked-in [root](../schemas/root.json) and [app](../schemas/app.json) schemas. `automata check` also validates rules across files, such as duplicate hostnames. Run `automata check /path/to/infra --require-secrets` in the service environment to verify the credentials and app secret files.
+Automata installs signed updates automatically unless `self_update: false` is set. Validate an infra directory with `automata check /path/to/infra`. Add `--require-secrets` in the service environment to check required secrets.
+
+See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for configuration options.

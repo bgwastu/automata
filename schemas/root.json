@@ -3,6 +3,14 @@
   "title": "RawRoot",
   "type": "object",
   "properties": {
+    "access_policies": {
+      "description": "Names mapped to reusable Cloudflare Access Allow policy UUIDs.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
     "backup": {
       "anyOf": [
         {
