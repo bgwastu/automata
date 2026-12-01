@@ -28,7 +28,6 @@ curl -fsSL -o "$tmp/$name.sha256" "$url.sha256"
 install -m 755 "$tmp/$name" /usr/local/bin/automata
 
 mkdir -p /etc/automata
-mkdir -m 700 -p /etc/automata/secrets
 if [ ! -f /etc/automata/env ]; then
   umask 077
   cat > /etc/automata/env <<'ENV'
@@ -38,10 +37,7 @@ INFRA_REPO=owner/infra
 GITHUB_TOKEN=
 # Unlocks encrypted_env in the infra repo.
 AUTOMATA_PASSWORD=
-# For Cloudflare credentials supplied directly by the service environment.
-CLOUDFLARE_API_TOKEN=
-# Only required if dashboard.auth is password.
-DASHBOARD_PASSWORD=
+# Put Cloudflare and dashboard credentials under encrypted_env in automata.yml.
 ENV
   fresh=1
 fi
