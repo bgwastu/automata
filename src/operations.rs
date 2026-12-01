@@ -6,17 +6,18 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{Outcome, now_ms};
 
-const JOB_LIMIT: i64 = 100;
+pub const JOB_LIMIT: usize = 100;
 const HISTORY_LIMIT: i64 = 100;
 const LATE_WINDOW_MS: i64 = 60_000;
 
 pub struct Operations(Mutex<Connection>);
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
     pub name: String,
@@ -34,7 +35,7 @@ fn default_timeout() -> u32 {
 }
 
 impl JobSpec {
-    pub fn validate(&mut self) -> Result<Option<i64>> {
+    pub fn validate(&mut self) -> Result<()> {
         self.name = self.name.trim().into();
         self.schedule = self.schedule.trim().into();
         if self.name.is_empty() || self.name.len() > 80 || self.name.chars().any(char::is_control) {
@@ -65,10 +66,10 @@ impl JobSpec {
         if self.schedule.split_whitespace().count() != 5 || self.schedule.len() > 100 {
             bail!("schedule must be a five-field cron expression");
         }
-        let at = crate::sched::parse(&self.schedule)?
+        crate::sched::parse(&self.schedule)?
             .find_next_occurrence(&chrono::Local::now(), false)
             .context("schedule has no upcoming occurrence")?;
-        Ok((!self.paused).then_some(at.timestamp_millis()))
+        Ok(())
     }
 
     fn next(&self) -> Option<i64> {
@@ -82,6 +83,14 @@ pub struct Job {
     #[serde(flatten)]
     spec: JobSpec,
     next_at: Option<i64>,
+}
+
+struct StoredJob {
+    id: i64,
+    spec: JobSpec,
+    next_at: Option<i64>,
+    managed: bool,
+    deleted: bool,
 }
 
 #[derive(Serialize)]
@@ -141,7 +150,7 @@ impl Operations {
              BEGIN;
              CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, name TEXT NOT NULL,
-                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER
+                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER, managed INTEGER NOT NULL DEFAULT 0
              );
              CREATE UNIQUE INDEX IF NOT EXISTS job_names ON jobs(app, name) WHERE deleted_at IS NULL;
              CREATE TABLE IF NOT EXISTS job_runs (
@@ -160,6 +169,13 @@ impl Operations {
              CREATE INDEX IF NOT EXISTS backup_activity_app ON backup_activity(app, id);
              COMMIT;",
         )?;
+        let managed: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='managed')", [], |r| {
+                r.get(0)
+            })?;
+        if !managed {
+            conn.execute("ALTER TABLE jobs ADD COLUMN managed INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -172,79 +188,70 @@ impl Operations {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn save_job(&self, app: &str, id: Option<i64>, spec: JobSpec, next: Option<i64>) -> Result<Edit<i64>> {
+    pub fn reconcile_jobs(&self, app: &str, desired: Option<&[JobSpec]>) -> Result<()> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
-        let named: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE app=?1 AND name=?2 AND deleted_at IS NULL AND id!=?3)",
-            params![app, spec.name, id.unwrap_or(0)],
-            |r| r.get(0),
-        )?;
-        if named {
-            return Ok(Edit::Conflict("a job with that name already exists"));
-        }
-        if let Some(id) = id {
-            let existing = tx
-                .query_row(
-                    "SELECT spec, next_at FROM jobs WHERE app=? AND id=? AND deleted_at IS NULL",
-                    params![app, id],
-                    |r| Ok((parse_spec(r, 0)?, r.get::<_, Option<i64>>(1)?)),
-                )
-                .optional()?;
-            let Some((old, previous_next)) = existing else { return Ok(Edit::Missing) };
-            let next = if old.schedule == spec.schedule && old.paused == spec.paused { previous_next } else { next };
-            tx.execute(
-                "UPDATE jobs SET name=?1,spec=?2,next_at=?3 WHERE id=?4",
-                params![spec.name, serde_json::to_string(&spec)?, next, id],
+        let stored = {
+            let mut stmt = tx.prepare(
+                "SELECT id,spec,next_at,managed,deleted_at IS NOT NULL FROM jobs WHERE app=?
+                 ORDER BY deleted_at IS NOT NULL,id DESC",
             )?;
-            if spec.paused && !old.paused {
+            stmt.query_map([app], |row| {
+                Ok(StoredJob {
+                    id: row.get(0)?,
+                    spec: parse_spec(row, 1)?,
+                    next_at: row.get(2)?,
+                    managed: row.get(3)?,
+                    deleted: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let specs = desired.unwrap_or_default();
+        let mut cancelled = false;
+        for spec in specs {
+            let old = stored.iter().find(|job| job.spec.name == spec.name && (!job.deleted || job.managed));
+            if let Some(old) = old {
+                if old.managed && !old.deleted && old.spec == *spec {
+                    continue;
+                }
+                let new_schedule = old.deleted || old.spec.schedule != spec.schedule || old.spec.paused != spec.paused;
+                let next = if new_schedule { spec.next() } else { old.next_at };
                 tx.execute(
-                    "UPDATE job_runs SET status='cancelled',finished_at=?,message='Job paused'
-                     WHERE job_id=? AND status='queued' AND scheduled_at IS NOT NULL",
-                    params![now_ms(), id],
+                    "UPDATE jobs SET spec=?1,next_at=?2,managed=1,deleted_at=NULL WHERE id=?3",
+                    params![serde_json::to_string(spec)?, next, old.id],
                 )?;
-                trim_runs(&tx, app)?;
+                if new_schedule && !old.deleted {
+                    cancelled |= tx.execute(
+                        "UPDATE job_runs SET status='cancelled',finished_at=?,message='Job schedule changed'
+                         WHERE job_id=? AND status='queued' AND scheduled_at IS NOT NULL",
+                        params![now_ms(), old.id],
+                    )? > 0;
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO jobs(app,name,spec,next_at,managed) VALUES(?,?,?,?,1)",
+                    params![app, spec.name, serde_json::to_string(spec)?, spec.next()],
+                )?;
             }
-            tx.commit()?;
-            return Ok(Edit::Done(id));
         }
-        let count: i64 =
-            tx.query_row("SELECT count(*) FROM jobs WHERE app=? AND deleted_at IS NULL", [app], |r| r.get(0))?;
-        if count >= JOB_LIMIT {
-            return Ok(Edit::Conflict("this app has reached the job limit"));
+        for old in stored.iter().filter(|job| !job.deleted && (job.managed || desired.is_some())) {
+            if specs.iter().any(|spec| spec.name == old.spec.name) {
+                continue;
+            }
+            tx.execute("UPDATE jobs SET deleted_at=?,next_at=NULL WHERE id=?", params![now_ms(), old.id])?;
+            tx.execute(
+                "UPDATE job_runs SET status='cancelled',finished_at=?,message='Job removed from infra'
+                 WHERE job_id=? AND status='queued'",
+                params![now_ms(), old.id],
+            )?;
+            cancelled = true;
         }
-        tx.execute(
-            "INSERT INTO jobs(app,name,spec,next_at) VALUES(?,?,?,?)",
-            params![app, spec.name, serde_json::to_string(&spec)?, next],
-        )?;
-        let id = tx.last_insert_rowid();
+        if cancelled {
+            trim_runs(&tx, app)?;
+        }
         tx.commit()?;
-        Ok(Edit::Done(id))
-    }
-
-    pub fn delete_job(&self, app: &str, id: i64) -> Result<Edit<()>> {
-        let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        let running: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM job_runs WHERE app=? AND job_id=? AND status IN ('running','cancelling'))",
-            params![app, id],
-            |r| r.get(0),
-        )?;
-        if running {
-            return Ok(Edit::Conflict("cancel the active run before deleting this job"));
-        }
-        if tx.execute(
-            "UPDATE jobs SET deleted_at=?1, next_at=NULL WHERE app=?2 AND id=?3 AND deleted_at IS NULL",
-            params![now_ms(), app, id],
-        )? == 0
-        {
-            return Ok(Edit::Missing);
-        }
-        tx.execute("UPDATE job_runs SET status='cancelled',finished_at=?1,message='Job deleted' WHERE app=?2 AND job_id=?3 AND status='queued'",
-            params![now_ms(), app, id])?;
-        trim_runs(&tx, app)?;
-        tx.commit()?;
-        Ok(Edit::Done(()))
+        Ok(())
     }
 
     pub fn enqueue(&self, app: &str, id: i64) -> Result<Edit<i64>> {
@@ -461,52 +468,69 @@ fn insert_run(conn: &Connection, id: i64, due: Option<i64>) -> Result<Option<i64
 mod tests {
     use super::*;
 
-    #[test]
-    fn definitions_cancel_without_losing_prior_runs() {
-        let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
-        let mut spec = JobSpec {
+    fn job(schedule: &str) -> JobSpec {
+        JobSpec {
             name: "Refresh".into(),
             service: "app".into(),
-            schedule: "0 * * * *".into(),
+            schedule: schedule.into(),
             command: vec!["true".into()],
             timeout_seconds: 10,
             paused: false,
-        };
-        let next = spec.validate().unwrap();
-        let Edit::Done(id) = db.save_job("demo", None, spec, next).unwrap() else { panic!("create") };
+        }
+    }
+
+    #[test]
+    fn yaml_adopts_a_legacy_job_and_preserves_the_scheduler_and_history() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, name TEXT NOT NULL,
+                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER);",
+        )
+        .unwrap();
+        let spec = job("0 * * * *");
+        let next = now_ms() + 30_000;
+        conn.execute(
+            "INSERT INTO jobs(app,name,spec,next_at) VALUES('demo',?,?,?)",
+            params![spec.name, serde_json::to_string(&spec).unwrap(), next],
+        )
+        .unwrap();
+        let db = Operations::init(conn).unwrap();
+        db.reconcile_jobs("demo", None).unwrap();
+        let id = db.jobs("demo").unwrap()[0].id;
+        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        let jobs = db.jobs("demo").unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].id, jobs[0].next_at), (id, Some(next)));
+
         assert!(matches!(db.enqueue("other", id).unwrap(), Edit::Missing));
-        let Edit::Done(first) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
-        assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Conflict(_)));
-        assert!(db.claim(first).unwrap().is_some());
-        assert!(matches!(db.delete_job("demo", id).unwrap(), Edit::Conflict(_)));
-        db.finish("demo", first, "succeeded", None, "output").unwrap();
-        let Edit::Done(second) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
-        assert!(matches!(db.delete_job("demo", id).unwrap(), Edit::Done(())));
-        assert!(db.claim(second).unwrap().is_none());
+        let Edit::Done(run) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
+        assert!(db.claim(run).unwrap().is_some());
+        db.reconcile_jobs("demo", None).unwrap();
         assert!(db.jobs("demo").unwrap().is_empty());
+        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        assert_eq!(db.jobs("demo").unwrap()[0].id, id);
+        assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Conflict(_)));
+        db.finish("demo", run, "succeeded", None, "output").unwrap();
+        let Edit::Done(queued) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
+        db.reconcile_jobs("demo", Some(&[])).unwrap();
+        assert!(db.claim(queued).unwrap().is_none());
         assert_eq!(db.runs("demo").unwrap().len(), 2);
-        assert_eq!(db.logs("demo", first).unwrap().as_deref(), Some("output"));
+        assert_eq!(db.logs("demo", run).unwrap().as_deref(), Some("output"));
     }
 
     #[test]
     fn pausing_cancels_a_queued_occurrence_but_allows_manual_runs() {
         let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
-        let mut spec = JobSpec {
-            name: "Refresh".into(),
-            service: "app".into(),
-            schedule: "* * * * *".into(),
-            command: vec!["true".into()],
-            timeout_seconds: 10,
-            paused: false,
-        };
-        let Edit::Done(id) = db.save_job("demo", None, spec.clone(), Some(now_ms() - 1)).unwrap() else {
-            panic!("create")
-        };
+        let mut spec = job("* * * * *");
+        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        let id = db.jobs("demo").unwrap()[0].id;
+        db.0.lock().unwrap().execute("UPDATE jobs SET next_at=? WHERE id=?", params![now_ms() - 1, id]).unwrap();
         assert!(db.schedule(|app| app == "demo").unwrap());
         let scheduled = db.runs("demo").unwrap().pop().unwrap();
         assert!(scheduled.scheduled_at.is_some());
         spec.paused = true;
-        db.save_job("demo", Some(id), spec, None).unwrap();
+        db.reconcile_jobs("demo", Some(&[spec])).unwrap();
         assert_eq!(db.runs("demo").unwrap()[0].status, "cancelled");
         assert!(db.claim(scheduled.id).unwrap().is_none());
         assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Done(_)));

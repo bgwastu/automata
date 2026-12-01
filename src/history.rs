@@ -35,6 +35,8 @@ pub struct Deployment {
     pub commit: Option<String>,
     pub infra: Option<String>,
     pub images: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_refs: BTreeMap<String, Vec<String>>,
     pub error: Option<String>,
     pub logs: Vec<String>,
     /// Present while this attempt's Compose files and images are retained.
@@ -54,6 +56,7 @@ impl Deployment {
             commit: target.commit.clone(),
             infra: target.infra.clone(),
             images: BTreeMap::new(),
+            image_refs: BTreeMap::new(),
             error: None,
             logs: Vec::new(),
             release: None,
@@ -224,6 +227,10 @@ pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Re
         }
         pin_images(&entry.images).await?;
         entry.release = Some(release.clone());
+        match registry_refs(name, release, &entry.images).await {
+            Ok(refs) => entry.image_refs = refs,
+            Err(error) => tracing::warn!("{name}: could not record registry image references: {error:#}"),
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -233,6 +240,60 @@ pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Re
             ctx.log(name, format!("could not retain release for rollback: {error:#}"));
         }
     }
+}
+
+async fn registry_refs(
+    name: &str,
+    release: &Release,
+    images: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let compose: serde_json::Value =
+        serde_json::from_str(&docker::output(deploy::compose(name, release, &["config", "--format", "json"])).await?)?;
+    let services = images
+        .iter()
+        .filter_map(|(service, id)| {
+            let spec = &compose["services"][service];
+            if spec.get("build").is_some() {
+                return None;
+            }
+            Some((service, id.as_str(), image_repository(spec["image"].as_str()?)))
+        })
+        .collect::<Vec<_>>();
+    if services.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids: BTreeSet<_> = services.iter().map(|(_, id, _)| *id).collect();
+    let output =
+        docker::output(docker(["image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}}"].into_iter().chain(ids)))
+            .await?;
+    let mut refs = BTreeMap::new();
+    for line in output.lines() {
+        let (id, json) = line.split_once(' ').context("unexpected Docker image inspect output")?;
+        let mut digests = serde_json::from_str::<Option<Vec<String>>>(json)?.unwrap_or_default();
+        digests.sort_unstable();
+        digests.dedup();
+        if !digests.is_empty() {
+            refs.insert(id, digests);
+        }
+    }
+    Ok(services
+        .into_iter()
+        .filter_map(|(service, id, repository)| {
+            let digests: Vec<_> =
+                refs.get(id)?.iter().filter(|reference| image_repository(reference) == repository).cloned().collect();
+            (!digests.is_empty()).then(|| (service.clone(), digests))
+        })
+        .collect())
+}
+
+fn image_repository(reference: &str) -> &str {
+    let name = reference.split_once('@').map_or(reference, |(name, _)| name);
+    let repo = match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
+    };
+    let repo = repo.strip_prefix("docker.io/").or_else(|| repo.strip_prefix("index.docker.io/")).unwrap_or(repo);
+    repo.strip_prefix("library/").unwrap_or(repo)
 }
 
 async fn service_images(name: &str) -> Result<BTreeMap<String, String>> {
@@ -355,6 +416,7 @@ pub async fn rollback(ctx: &Ctx, name: &str, id: &str) -> Result<()> {
         Ok(()) => {
             current.at = now_ms();
             entry.images = selected.images;
+            entry.image_refs = selected.image_refs;
             entry.release = Some(current.clone());
             ctx.app(name, |app| {
                 app.rollback_hold = true;

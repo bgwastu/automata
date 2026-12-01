@@ -54,6 +54,23 @@ Commit the config to GitHub and set `INFRA_REPO=owner/repo` in `/etc/automata/en
 
 Use a Compose file, Dockerfile, or an `image` entry in each app directory.
 
+Use `:latest` to follow a registry image automatically. Deploy history records the source commit and registry image references when available. Use a recorded digest in Git when you want to pin an earlier registry image.
+
+## Schedule app jobs
+
+Define recurring jobs in the app’s `automata.yml`:
+
+```yaml
+jobs:
+  - name: refresh-cache
+    service: app
+    schedule: "0 * * * *"
+    command: ["node", "scripts/refresh-cache.js"]
+    timeout_seconds: 300
+```
+
+Use names that are unique within the app. Set `paused: true` to suspend the schedule. Automata runs jobs in the selected service’s image and records run history in SQLite.
+
 ## Publish with Cloudflare
 
 Set `CLOUDFLARE_API_TOKEN` in `/etc/automata/env` or encrypt it in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
@@ -129,13 +146,16 @@ If `DATA_DIR` is customized, use the socket in that directory.
 | `POST /api/apps/<app>/restore?snapshot=<id>` | Restore volumes from a snapshot |
 | `POST /api/apps/<app>/rollback?deployment=<id>` | Roll back to a retained deployment |
 | `POST /api/apps/<app>/resume` | Resume automatic deploys |
-| `POST /api/apps/<app>/jobs` | Create a job |
-| `PATCH /api/apps/<app>/jobs/<id>` | Change a job |
-| `DELETE /api/apps/<app>/jobs/<id>` | Delete a job |
 | `POST /api/apps/<app>/jobs/<id>/run` | Run a job |
 | `POST /api/apps/<app>/job-runs/<id>/cancel` | Cancel a run |
 
-List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, `/jobs`, or `/job-runs`. For a job create or update, send JSON with `name`, `service`, `schedule`, and `command`.
+List available IDs with `GET /api/apps/<app>/snapshots`, `/deployments`, or `/jobs`. The jobs response includes recent runs.
+
+To migrate existing API jobs, export their definitions and add them to the app’s YAML. Jobs with matching names keep their IDs and run history. Legacy jobs keep their schedules until the app declares `jobs`. Once it does, jobs omitted from the list are retired. An empty list retires every job for that app.
+
+```sh
+operator http://localhost/api/apps/whoami/jobs | jq '{jobs: [.jobs[] | del(.id, .next_at)]}'
+```
 
 ### Remove an app or hostname
 

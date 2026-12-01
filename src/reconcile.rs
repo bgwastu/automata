@@ -172,14 +172,20 @@ async fn once(ctx: &Ctx) -> bool {
                 ctx.try_queue(&app.name, "recording deployment", history::seed(ctx, &app.name, Some(&app.domains)))
                     .await;
             }
-            continue;
-        }
-        if held || failed.as_ref() == Some(&target.rev) || ctx.busy(&app.name).is_some() {
+        } else if held || failed.as_ref() == Some(&target.rev) || ctx.busy(&app.name).is_some() {
             applied = false;
             continue;
+        } else {
+            ctx.try_queue(&app.name, "deploy", deploy::deploy(ctx, app, &target)).await;
+            if !ctx.app(&app.name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev)) {
+                applied = false;
+                continue;
+            }
         }
-        ctx.try_queue(&app.name, "deploy", deploy::deploy(ctx, app, &target)).await;
-        applied &= ctx.app(&app.name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev));
+        if let Err(error) = ctx.operations.reconcile_jobs(&app.name, app.jobs.as_deref()) {
+            applied = false;
+            ctx.problems.lock().unwrap().insert(app.name.clone(), format!("syncing jobs: {error:#}"));
+        }
     }
 
     if tunnel_synced {
@@ -192,7 +198,11 @@ async fn once(ctx: &Ctx) -> bool {
                 .collect()
         });
         for name in gone {
-            match ctx.try_queue(&name, "remove", deploy::remove(ctx, &name)).await {
+            let remove = async {
+                ctx.operations.reconcile_jobs(&name, None)?;
+                deploy::remove(ctx, &name).await
+            };
+            match ctx.try_queue(&name, "remove", remove).await {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
                     applied = false;

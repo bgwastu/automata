@@ -7,12 +7,12 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use serde_json::json;
 
 use crate::ctx::Ctx;
 use crate::history::{self, Kind};
-use crate::operations::{Activity, Edit, JobSpec};
+use crate::operations::{Activity, Edit};
 
 type Ctxt = State<Arc<Ctx>>;
 
@@ -25,8 +25,6 @@ pub fn read_routes() -> Router<Arc<Ctx>> {
 
 pub fn write_routes() -> Router<Arc<Ctx>> {
     Router::new()
-        .route("/api/apps/{app}/jobs", post(create))
-        .route("/api/apps/{app}/jobs/{id}", patch(update).delete(delete))
         .route("/api/apps/{app}/jobs/{id}/run", post(run))
         .route("/api/apps/{app}/job-runs/{id}/cancel", post(cancel))
 }
@@ -80,26 +78,6 @@ async fn list(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
         "timezone": chrono::Local::now().format("%Z").to_string(),
     }))
     .into_response())
-}
-
-async fn create(State(ctx): Ctxt, Path(app): Path<String>, Json(spec): Json<JobSpec>) -> Reply {
-    save(&ctx, &app, None, spec)
-}
-
-async fn update(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>, Json(spec): Json<JobSpec>) -> Reply {
-    save(&ctx, &app, Some(id), spec)
-}
-
-fn save(ctx: &Ctx, app: &str, id: Option<i64>, mut spec: JobSpec) -> Reply {
-    check_app(ctx, app)?;
-    let next = spec.validate().map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-    let status = if id.is_some() { StatusCode::OK } else { StatusCode::CREATED };
-    edit(ctx, ctx.operations.save_job(app, id, spec, next)?, |id| (status, Json(json!({ "id": id }))).into_response())
-}
-
-async fn delete(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
-    check_app(&ctx, &app)?;
-    edit(&ctx, ctx.operations.delete_job(&app, id)?, |_| StatusCode::NO_CONTENT.into_response())
 }
 
 async fn run(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {

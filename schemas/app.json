@@ -39,6 +39,16 @@
         "null"
       ]
     },
+    "jobs": {
+      "description": "Recurring jobs managed by the infra repo.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/JobSpec"
+      }
+    },
     "port": {
       "type": [
         "integer",
@@ -149,6 +159,43 @@
           "type": "string",
           "const": "live"
         }
+      ]
+    },
+    "JobSpec": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "paused": {
+          "type": "boolean",
+          "default": false
+        },
+        "schedule": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 300,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "service",
+        "schedule",
+        "command"
       ]
     },
     "RawAppBackup": {

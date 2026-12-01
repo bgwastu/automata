@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::operations::{JOB_LIMIT, JobSpec};
 use crate::sched;
 
 /// Host settings supplied by the service environment.
@@ -138,6 +139,7 @@ pub struct App {
     /// Environment for the main service.
     pub env: Vars,
     pub backup: Option<AppBackup>,
+    pub jobs: Option<Vec<JobSpec>>,
     /// Revision of the app's infra folder and selected secrets.
     pub hash: String,
 }
@@ -279,6 +281,8 @@ struct RawApp {
     #[serde(default)]
     encrypted_env: BTreeMap<String, String>,
     backup: Option<RawAppBackup>,
+    /// Recurring jobs managed by the infra repo.
+    jobs: Option<Vec<JobSpec>>,
 }
 
 #[derive(JsonSchema, Deserialize)]
@@ -668,6 +672,16 @@ fn load_app(
         }
         env.extend(secrets);
     }
+    let mut jobs = raw.jobs;
+    if let Some(jobs) = &mut jobs {
+        anyhow::ensure!(jobs.len() <= JOB_LIMIT, "an app can define at most {JOB_LIMIT} jobs");
+        let mut names = BTreeSet::new();
+        for job in jobs {
+            let label = format!("jobs.{}", job.name);
+            job.validate().with_context(|| label)?;
+            anyhow::ensure!(names.insert(job.name.clone()), "duplicate job name {:?}", job.name);
+        }
+    }
     Ok(App {
         name: name.into(),
         dir: dir.into(),
@@ -679,6 +693,7 @@ fn load_app(
         service: raw.service,
         env: Vars(env),
         backup,
+        jobs,
         hash: hex::encode(hash.finalize()),
     })
 }
@@ -914,6 +929,21 @@ mod tests {
             let (_dir, cfg) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &invalid)]);
             assert!(cfg.invalid["web"].contains(error));
         }
+    }
+
+    #[test]
+    fn yaml_jobs_are_validated_as_part_of_the_app_config() {
+        let root = "apps/web/automata.yml";
+        let job = "  - name: Refresh\n    service: app\n    schedule: '0 * * * *'\n    command: [true-job]\n";
+        let valid = format!("image: alpine:latest\njobs:\n{job}");
+        let (_dir, cfg) = infra(&[(root, &valid)]);
+        assert_eq!(cfg.apps[0].jobs.as_ref().unwrap()[0].name, "Refresh");
+        let duplicate = format!("{valid}{job}");
+        let (_dir, cfg) = infra(&[(root, &duplicate)]);
+        assert!(cfg.invalid["web"].contains("duplicate job name"));
+        let invalid = valid.replace("0 * * * *", "every hour");
+        let (_dir, cfg) = infra(&[(root, &invalid)]);
+        assert!(cfg.invalid["web"].contains("schedule"));
     }
 
     #[test]

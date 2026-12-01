@@ -335,8 +335,10 @@ export function renderDeployments(entries, api) {
   const rows = entries.map((entry) => {
     const outcome = entry.active ? "Running" : entry.error ? "Failed" : "Succeeded";
     const tone = entry.error ? "bad" : entry.active ? "good" : "muted";
-    const images = Object.entries(entry.images).map(([service, id]) =>
-      `<dt>${escape(service)}</dt><dd><code>${escape(id)}</code></dd>`).join("");
+    const images = Object.entries(entry.images).map(([service, id]) => {
+      const refs = entry.image_refs?.[service];
+      return `<dt>${escape(service)}</dt><dd>${(refs?.length ? refs : [id]).map(ref => `<code>${escape(ref)}</code>`).join("<br>")}</dd>`;
+    }).join("");
     return `<li class="deployment">
       <div class="deployment-heading">
         <div><strong>${escape(deployKind[entry.kind])}</strong> <code>${escape(entry.rev)}</code>

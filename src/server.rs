@@ -502,7 +502,7 @@ async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
             .map(|d| {
                 json!({
                     "id": d.id, "kind": d.kind, "at": d.at, "rev": d.rev, "commit": d.commit, "infra_commit": d.infra,
-                    "images": d.images, "error": d.error, "has_logs": !d.logs.is_empty(),
+                    "images": d.images, "image_refs": d.image_refs, "error": d.error, "has_logs": !d.logs.is_empty(),
                     "active": Some(&d.id) == app.active_deployment.as_ref(),
                     "can_rollback": history::can_rollback(app, d),
                 })
@@ -693,8 +693,8 @@ mod tests {
 
         let spec = json!({ "name": "sample job", "service": "web", "schedule": "0 * * * *", "command": ["true"] });
         let create = host.post(format!("http://localhost{jobs}")).json(&spec).send().await.unwrap();
-        assert_eq!(create.status(), StatusCode::CREATED);
-        assert_eq!(ctx.operations.jobs("sample").unwrap().len(), 1);
+        assert_eq!(create.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(ctx.operations.jobs("sample").unwrap().is_empty());
 
         operator_task.abort();
         web_task.abort();
