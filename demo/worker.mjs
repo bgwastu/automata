@@ -1,4 +1,6 @@
-import { version } from "./version.mjs";
+import cargo from "../Cargo.toml";
+
+const version = cargo.match(/^version = "(.+)"$/m)[1];
 
 const minute = 60_000;
 const liveStep = 5_000;

@@ -8,15 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: node demo/prepare.mjs
-      - name: Deploy
+      - run: npx --yes wrangler@4 deploy --config demo/wrangler.toml
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          test -n "$CLOUDFLARE_API_TOKEN" || { echo "the CLOUDFLARE_API_TOKEN secret is not set"; exit 1; }
-          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "the CLOUDFLARE_ACCOUNT_ID variable is not set"; exit 1; }
-          npx --yes wrangler@4 deploy --config demo/wrangler.toml

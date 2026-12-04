@@ -1,7 +1,18 @@
+# Every release deploys this demo through .github/workflows/demo.yml.
+# Preview it locally with `npx wrangler dev --config demo/wrangler.toml`.
 name = "automata-demo"
 main = "worker.mjs"
 compatibility_date = "2025-04-01"
 workers_dev = true
 
+[build]
+command = "node demo/prepare.mjs"
+
 [assets]
 directory = ".assets"
+
+# The worker reads its version from Cargo.toml.
+[[rules]]
+type = "Text"
+globs = ["**/Cargo.toml"]
+fallthrough = false

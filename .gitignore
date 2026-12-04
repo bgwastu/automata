@@ -4,4 +4,3 @@ target/
 .DS_Store
 demo/.assets/
 demo/.wrangler/
-demo/version.mjs
