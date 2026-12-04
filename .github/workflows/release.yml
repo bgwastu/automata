@@ -59,3 +59,8 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" automata-* schemas/*.json --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  demo:
+    needs: release
+    uses: ./.github/workflows/demo.yml
+    secrets: inherit

@@ -1,3 +1,5 @@
+import { version } from "./version.mjs";
+
 const minute = 60_000;
 const liveStep = 5_000;
 let scenarioAt;
@@ -69,7 +71,7 @@ function appState(sample, now) {
 
 function status(now) {
   return {
-    demo: true, version: "0.16.0", latest: null,
+    demo: true, version, latest: null,
     domain: "automata-demo.wastu.workers.dev", auth: { mode: "demo", access: "off", password: false },
     infra: {
       repo: "example/studio-infra", applied_git: infraGit(), desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,

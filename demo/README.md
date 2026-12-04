@@ -9,7 +9,9 @@ node demo/prepare.mjs
 npx wrangler dev --config demo/wrangler.toml
 ```
 
-After signing in to Wrangler, publish the current build:
+Each release tag deploys the demo through `.github/workflows/demo.yml`, which can also be run by hand from the Actions tab. It needs a `CLOUDFLARE_API_TOKEN` secret with the Workers Scripts: Edit permission and a `CLOUDFLARE_ACCOUNT_ID` variable.
+
+To publish from your machine instead, sign in to Wrangler and run:
 
 ```sh
 node demo/prepare.mjs
