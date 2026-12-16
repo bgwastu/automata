@@ -107,7 +107,7 @@ pub async fn check(http: &reqwest::Client, repo: &str, token: Option<&str>) -> R
     if version <= semver::Version::parse(VERSION)? {
         return Ok(None);
     }
-    let name = format!("automata-{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let name = format!("automata-{}-linux", std::env::consts::ARCH);
     let url = |n: &str| release.assets.iter().find(|a| a.name == n).map(|a| a.browser_download_url.clone());
     let (Some(binary), Some(checksum)) = (url(&name), url(&format!("{name}.sha256"))) else {
         bail!("release {version} has no {name}");

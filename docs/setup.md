@@ -54,15 +54,7 @@ A deploy downloads and builds everything before it changes running containers. I
 
 ### Check before you push
 
-Releases include `automata-aarch64-macos` and `automata-x86_64-macos` for your workstation, next to the Linux builds:
-
-```sh
-curl -fsSLo automata https://github.com/bgwastu/automata/releases/latest/download/automata-aarch64-macos
-chmod +x automata
-./automata check /path/to/infra
-```
-
-`check` validates configuration, hostnames, and Access policy references. Add `--deploy` in the service environment on the server to also decrypt secrets and validate Compose, service targets, and hooks. See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for every option.
+`automata check /path/to/infra` validates configuration, hostnames, and Access policy references. Add `--deploy` in the service environment on the server to also decrypt secrets and validate Compose, service targets, and hooks. See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for every option.
 
 ## Get alerts
 
