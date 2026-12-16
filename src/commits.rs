@@ -105,15 +105,14 @@ pub async fn run(ctx: Arc<Ctx>) {
                 add(current.source.as_ref().or(configured.as_ref()), current.commit.as_deref());
                 add(infra.as_ref(), current.infra.as_deref());
             }
-            for app in &config.apps {
-                let Some(state) = state.apps.get(&app.name) else { continue };
-                let configured = Repository::app(app);
-                for entry in &state.deployments {
-                    add(entry.source.as_ref().or(configured.as_ref()), entry.commit.as_deref());
-                    add(infra.as_ref(), entry.infra.as_deref());
-                }
-            }
         });
+        for app in &config.apps {
+            let configured = Repository::app(app);
+            for entry in crate::history::list(&ctx, &app.name) {
+                add(entry.source.as_ref().or(configured.as_ref()), entry.commit.as_deref());
+                add(infra.as_ref(), entry.infra.as_deref());
+            }
+        }
         let now = Instant::now();
         retry.retain(|key, until| *until > now && seen.contains(key));
         let pending = {

@@ -200,7 +200,6 @@ pub async fn ensure(ctx: &Ctx, api: &Api<'_>, config: &Config, gateway: &str) ->
     Ok(())
 }
 
-/// Reconstruct the route baseline written by older Automata versions.
 /// Point the tunnel at `routes`, and keep a CNAME to it for the routes that ask for one.
 pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     let Tunnel { id, account, .. } = ctx.state(|s| s.tunnel.clone()).context("no tunnel")?;

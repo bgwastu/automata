@@ -100,11 +100,12 @@ async fn logs(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
 
 async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
     check_app(&ctx, &app)?;
-    let mut entries = ctx.operations.backups(&app)?;
+    let mut entries = ctx.operations.activity(&app)?;
     let source = ctx
         .config()
         .and_then(|c| c.apps.iter().find(|item| item.name == app).and_then(crate::commits::Repository::app));
     let infra = crate::commits::Repository::infra(&ctx.env.infra);
+    let deployments = history::list(&ctx, &app);
     ctx.app(&app, |state| {
         if !entries.iter().any(|e| e.kind == "backup")
             && let Some(last) = &state.backup
@@ -118,7 +119,7 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
                 target: "backups",
             });
         }
-        entries.extend(state.deployments.iter().map(|d| {
+        entries.extend(deployments.iter().map(|d| {
             let label = match d.kind {
                 Kind::Imported => "Existing release",
                 Kind::Deploy => "Deploy",

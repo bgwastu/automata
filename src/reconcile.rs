@@ -19,62 +19,78 @@ pub const NETWORK: &str = "automata";
 /// How often to check the infra repo and app branches.
 const INTERVAL: Duration = Duration::from_secs(30);
 
+/// Where one pass over the infra repo left the host.
+#[derive(Debug, PartialEq)]
+enum Pass {
+    /// Deploys or removals are still running in the background.
+    Pending,
+    /// Nothing left to start; `true` when the host matches the repo.
+    Done(bool),
+}
+
 pub async fn run(ctx: Arc<Ctx>) {
     restore_last_config(&ctx).await;
+    // The last operator request whose failed deploys were already cleared for another try.
+    let mut retried = 0;
     loop {
-        let (request, retry) = {
+        let (request, requested) = {
             let mut infra = ctx.infra.lock().unwrap();
             infra.syncing = true;
             (infra.requested, infra.requested > infra.completed)
         };
         ctx.changed();
-        if retry {
+        if requested && request > retried {
+            retried = request;
             if let Err(error) = ctx.operations.mark_sync_operations_running(request) {
                 tracing::error!("recording sync operation start: {error:#}");
             }
-            ctx.state(|s| s.apps.values_mut().for_each(|a| a.failed = None));
-        }
-        let applied = once(&ctx).await;
-        let at = now_ms();
-        let commit = ctx.infra.lock().unwrap().commit.clone();
-        let changed = applied
-            && ctx.state(|s| {
-                if s.infra_applied.as_ref().is_some_and(|a| a.commit == commit) {
-                    return false;
+            ctx.state(|s| {
+                for app in s.apps.values_mut() {
+                    app.failed = None;
+                    app.retry = None;
                 }
-                s.infra_applied = Some(AppliedInfra { commit, at });
-                true
             });
-        if changed {
-            ctx.save().await;
         }
-        {
-            let mut infra = ctx.infra.lock().unwrap();
-            infra.syncing = false;
-            infra.result = Some(applied);
-            infra.completed = request;
-            infra.synced_at = Some(at);
-        }
-        if retry {
-            let message = if applied {
-                "infra sync applied".to_string()
-            } else {
-                ctx.infra
-                    .lock()
-                    .unwrap()
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "infra sync did not fully apply; see app state".into())
-            };
-            if let Err(error) = ctx.operations.finish_sync_operations(request, applied, &message) {
-                tracing::error!("recording sync operation: {error:#}");
-            }
+        let pass = once(&ctx).await;
+        let at = now_ms();
+        ctx.infra.lock().unwrap().synced_at = Some(at);
+        if let Pass::Done(applied) = pass {
+            finish_pass(&ctx, request, requested, applied, at).await;
         }
         ctx.changed();
         tokio::select! {
             _ = ctx.wake.notified() => {}
             _ = tokio::time::sleep(INTERVAL) => {}
         }
+    }
+}
+
+async fn finish_pass(ctx: &Ctx, request: u64, requested: bool, applied: bool, at: i64) {
+    let commit = ctx.infra.lock().unwrap().commit.clone();
+    let changed = applied
+        && ctx.state(|s| {
+            if s.infra_applied.as_ref().is_some_and(|a| a.commit == commit) {
+                return false;
+            }
+            s.infra_applied = Some(AppliedInfra { commit, at });
+            true
+        });
+    if changed {
+        ctx.save().await;
+    }
+    let message = {
+        let mut infra = ctx.infra.lock().unwrap();
+        infra.syncing = false;
+        infra.result = Some(applied);
+        infra.completed = request;
+        match (applied, &infra.error) {
+            (true, _) => "infra sync applied".to_string(),
+            (false, Some(error)) => error.clone(),
+            (false, None) => "infra sync did not fully apply; see app state".into(),
+        }
+    };
+    if requested && let Err(error) = ctx.operations.finish_sync_operations(request, applied, &message) {
+        tracing::error!("recording sync operation: {error:#}");
     }
 }
 
@@ -97,7 +113,7 @@ async fn desired_config(ctx: &Ctx) -> Result<(Arc<Config>, Option<String>)> {
     Ok((config, commit))
 }
 
-async fn once(ctx: &Ctx) -> bool {
+async fn once(ctx: &Arc<Ctx>) -> Pass {
     let previous = ctx.config();
     let (config, commit) = match desired_config(ctx).await {
         Ok(desired) => desired,
@@ -107,7 +123,7 @@ async fn once(ctx: &Ctx) -> bool {
                 crate::access::managed::repair_last(ctx, &config).await;
                 hold_unverified_access(ctx, &config).await;
             }
-            return false;
+            return Pass::Done(false);
         }
     };
     let routes = routes(ctx, &config, previous.as_deref());
@@ -133,7 +149,7 @@ async fn once(ctx: &Ctx) -> bool {
             *ctx.config.write().unwrap() = Some(config.clone());
             crate::access::refresh(ctx, &config).await;
         }
-        return false;
+        return Pass::Done(false);
     }
     *ctx.config.write().unwrap() = Some(config.clone());
     let mut applied = true;
@@ -141,7 +157,7 @@ async fn once(ctx: &Ctx) -> bool {
         Ok(g) => g,
         Err(e) => {
             ctx.infra.lock().unwrap().error = Some(format!("docker network: {e:#}"));
-            return false;
+            return Pass::Done(false);
         }
     };
     let tunnel = async {
@@ -165,6 +181,7 @@ async fn once(ctx: &Ctx) -> bool {
     ctx.scheduler.set(jobs(&config));
     ctx.changed();
 
+    let mut pending = false;
     for app in &config.apps {
         let target = match target(ctx, app, commit.clone()).await {
             Ok(t) => {
@@ -177,30 +194,49 @@ async fn once(ctx: &Ctx) -> bool {
                 continue;
             }
         };
-        let (rev, failed, held, needs_history) = ctx.app(&app.name, |s| {
+        if adopt_revision(ctx, app, &target) {
+            ctx.save().await;
+        }
+        let now = now_ms();
+        let (rev, waiting, needs_history) = ctx.app(&app.name, |s| {
+            let gave_up =
+                s.failed.as_ref() == Some(&target.rev) && s.retry.as_ref().and_then(|r| r.at).is_none_or(|at| at > now);
             (
                 s.current.as_ref().map(|c| c.rev.clone()),
-                s.failed.clone(),
-                s.rollback_hold,
+                gave_up || s.rollback_hold || s.pending_restore.is_some(),
                 s.active_deployment.is_none(),
             )
         });
         if rev.as_ref() == Some(&target.rev) {
-            if needs_history && ctx.busy(&app.name).is_none() {
-                ctx.try_queue(&app.name, "recording deployment", history::seed(ctx, &app.name, Some(&app.domains)))
-                    .await;
+            // The repo went back to what is running, so an earlier failed revision is moot.
+            let recovered = ctx.app(&app.name, |s| {
+                let failed = s.failed.take().is_some();
+                if failed {
+                    s.retry = None;
+                    s.error = None;
+                }
+                failed
+            });
+            if recovered {
+                ctx.save().await;
             }
-        } else if held || failed.as_ref() == Some(&target.rev) || ctx.busy(&app.name).is_some() {
+            if needs_history {
+                let domains = app.domains.clone();
+                ctx.spawn(&app.name, "recording deployment", |ctx, name| async move {
+                    history::seed(&ctx, &name, Some(&domains)).await;
+                    true
+                });
+            }
+        } else if waiting {
             applied = false;
-            continue;
         } else {
-            ctx.try_queue(&app.name, "deploy", deploy::deploy(ctx, app, &target)).await;
-            if !ctx.app(&app.name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev)) {
-                applied = false;
-                continue;
-            }
+            pending = true;
+            ctx.spawn(&app.name, "deploy", deploy_latest);
         }
-        if let Err(error) = ctx.operations.reconcile_jobs(&app.name, app.jobs.as_deref()) {
+        // Job changes apply even while a deploy is failing or held, so a bad job can be paused.
+        if ctx.app(&app.name, |s| s.current.is_some())
+            && let Err(error) = ctx.operations.reconcile_jobs(&app.name, &app.jobs)
+        {
             applied = false;
             ctx.problems.lock().unwrap().insert(app.name.clone(), format!("syncing jobs: {error:#}"));
         }
@@ -216,23 +252,81 @@ async fn once(ctx: &Ctx) -> bool {
                 .collect()
         });
         for name in gone {
-            let remove = async {
-                ctx.operations.reconcile_jobs(&name, None)?;
-                deploy::remove(ctx, &name).await
-            };
-            match ctx.try_queue(&name, "remove", remove).await {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    applied = false;
-                    tracing::error!("removing {name}: {e:#}");
-                }
-                None => applied = false,
+            // A removal that already failed is retried, without holding the sync open.
+            if ctx.problems.lock().unwrap().contains_key(&name) {
+                applied = false;
+            } else {
+                pending = true;
             }
+            ctx.spawn(&name, "remove", remove_app);
         }
     }
-    let last = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
-    prune_infra(ctx, commit.as_deref(), last.as_deref()).await;
-    applied
+    // A queued deploy reads its files from the checkout that was current when it was queued.
+    if !ctx.any_busy() {
+        let last = ctx.state(|s| s.infra_applied.as_ref().and_then(|a| a.commit.clone()));
+        prune_infra(ctx, commit.as_deref(), last.as_deref()).await;
+    }
+    if pending { Pass::Pending } else { Pass::Done(applied) }
+}
+
+/// Deploy what the config says now, which may be newer than when the deploy was queued.
+async fn deploy_latest(ctx: Arc<Ctx>, name: String) -> bool {
+    let Some(config) = ctx.config() else { return false };
+    let Some(app) = config.apps.iter().find(|a| a.name == name) else { return true };
+    let commit = ctx.infra.lock().unwrap().commit.clone();
+    match target(&ctx, app, commit).await {
+        Ok(target) => {
+            if !ctx.app(&name, |s| s.current.as_ref().is_some_and(|r| r.rev == target.rev)) {
+                deploy::deploy(&ctx, app, &target).await;
+            }
+            true
+        }
+        Err(error) => {
+            ctx.problems.lock().unwrap().insert(name, format!("{error:#}"));
+            false
+        }
+    }
+}
+
+async fn remove_app(ctx: Arc<Ctx>, name: String) -> bool {
+    // The app may have come back while this waited its turn.
+    let Some(config) = ctx.config() else { return false };
+    if config.apps.iter().any(|a| a.name == name) || config.invalid.contains_key(&name) {
+        return true;
+    }
+    let result = match ctx.operations.reconcile_jobs(&name, &[]) {
+        Ok(()) => deploy::remove(&ctx, &name).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => {
+            ctx.problems.lock().unwrap().remove(&name);
+            true
+        }
+        Err(error) => {
+            tracing::error!("removing {name}: {error:#}");
+            ctx.problems.lock().unwrap().insert(name, format!("removing: {error:#}"));
+            false
+        }
+    }
+}
+
+/// An app whose files did not change since 0.16 keeps running: record its revision the new way
+/// instead of deploying it again. Returns whether anything changed. Remove after 0.17.
+fn adopt_revision(ctx: &Ctx, app: &App, target: &Target) -> bool {
+    let legacy = revision(target.commit.as_deref(), &app.legacy_hash);
+    ctx.app(&app.name, |s| {
+        let mut changed = false;
+        if let Some(current) = s.current.as_mut().filter(|c| c.rev == legacy) {
+            current.rev = target.rev.clone();
+            changed = true;
+        }
+        if s.failed.as_ref() == Some(&legacy) {
+            s.failed = Some(target.rev.clone());
+            changed = true;
+        }
+        changed
+    })
 }
 
 async fn hold_unverified_access(ctx: &Ctx, config: &Config) {
@@ -271,21 +365,26 @@ async fn sync_infra(ctx: &Ctx) -> Result<(PathBuf, Option<String>)> {
     Ok((dir, Some(commit)))
 }
 
-/// What should be running: the infra folder's hash, plus the source commit when the app has one.
+/// What should be running: the app's settings and files, plus the source commit when it has one.
 pub(crate) async fn target(ctx: &Ctx, app: &App, infra: Option<String>) -> Result<Target> {
-    let Some(source) = &app.source else {
-        return Ok(Target { rev: app.hash[..12].into(), commit: None, source: None, infra });
+    let (commit, source) = match &app.source {
+        Some(source) => {
+            let commit = match &source.commit {
+                Some(c) => c.clone(),
+                None => git::head(ctx, &source.github, &source.branch).await?,
+            };
+            (Some(commit), crate::commits::Repository::app(app))
+        }
+        None => (None, None),
     };
-    let commit = match &source.commit {
-        Some(c) => c.clone(),
-        None => git::head(ctx, &source.github, &source.branch).await?,
-    };
-    Ok(Target {
-        rev: format!("{}-{}", &commit[..7], &app.hash[..7]),
-        commit: Some(commit),
-        source: crate::commits::Repository::app(app),
-        infra,
-    })
+    Ok(Target { rev: revision(commit.as_deref(), &app.hash), commit, source, infra })
+}
+
+fn revision(commit: Option<&str>, hash: &str) -> String {
+    match commit {
+        Some(commit) => format!("{}-{}", &commit[..7], &hash[..7]),
+        None => hash[..12].into(),
+    }
 }
 
 fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
@@ -395,6 +494,7 @@ mod tests {
             release_repo: String::new(),
         })
         .unwrap();
+        std::fs::write(path.join("automata.yml"), "schema_version: 2\n").unwrap();
         let mut config = config::load_checked(&path, false).unwrap();
         assert!(routes(&ctx, &config, None).is_empty());
         config.invalid.insert("web".into(), "missing API_KEY".into());
@@ -412,7 +512,6 @@ mod tests {
                     port: 3000,
                     service: Some("web".into()),
                 }]),
-                encrypted_environment: false,
             });
         });
         assert_eq!(
@@ -434,6 +533,7 @@ mod tests {
             release_repo: String::new(),
         })
         .unwrap();
+        std::fs::write(path.join("automata.yml"), "schema_version: 2\n").unwrap();
         *ctx.config.write().unwrap() = Some(Arc::new(config::load_checked(&path, false).unwrap()));
         ctx.app("web", |app| {
             app.current = Some(crate::ctx::Release {
@@ -445,14 +545,157 @@ mod tests {
                 compose: path.join("compose.yaml"),
                 at: 0,
                 domains: None,
-                encrypted_environment: false,
             });
         });
         std::fs::write(path.join("apps"), "").unwrap();
-        assert!(!once(&ctx).await);
+        assert_eq!(once(&ctx).await, Pass::Done(false));
         assert!(ctx.infra.lock().unwrap().error.as_deref().unwrap().contains("apps"));
         assert!(ctx.app("web", |app| app.current.is_some()));
         drop(ctx);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Run passes until nothing is left in flight, as the service loop does.
+    async fn settle(ctx: &Arc<Ctx>) -> Pass {
+        loop {
+            let pass = once(ctx).await;
+            if pass != Pass::Pending {
+                return pass;
+            }
+            tokio::time::timeout(Duration::from_secs(600), ctx.wake.notified()).await.expect("a task finishes");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "deploys real containers"]
+    async fn deploys_fails_safely_rolls_back_and_removes_an_app() {
+        let name = format!("automata-e2e-{}", std::process::id());
+        let root = std::env::temp_dir().join(&name);
+        let app = root.join("apps").join(&name);
+        std::fs::create_dir_all(app.join("config")).unwrap();
+        std::fs::write(app.join("config/from-git"), "x").unwrap();
+        std::fs::write(root.join("automata.yml"), "schema_version: 2\ndashboard: {auth: open}\n").unwrap();
+        let host_dir = root.join("host-data");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(
+            app.join("compose.yaml"),
+            format!(
+                "services:\n  app:\n    image: ${{IMAGE}}\n    init: true\n    \
+                 command: [sh, -c, 'test \"$$MODE\" != broken && exec tail -f /dev/null']\n    \
+                 environment: {{MODE: \"${{MODE}}\"}}\n    \
+                 volumes: [data:/data, ./config:/config, '{}:/host']\nvolumes: {{data: {{}}}}\n",
+                host_dir.display()
+            ),
+        )
+        .unwrap();
+        let configure = |image: &str, mode: &str, schedule: &str| {
+            std::fs::write(
+                app.join("automata.yml"),
+                format!(
+                    "env: {{IMAGE: '{image}', MODE: {mode}}}\n\
+                     jobs: [{{name: tidy, service: app, schedule: '{schedule}', command: [echo, tidied]}}]\n"
+                ),
+            )
+            .unwrap();
+        };
+        let had_network = docker::output(docker(["network", "inspect", NETWORK])).await.is_ok();
+        let ctx = Ctx::new(config::Env {
+            data: root.join("state"),
+            infra: root.display().to_string(),
+            github_token: None,
+            port: 8080,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let containers =
+            || async { docker::containers().await.unwrap().into_iter().filter(|c| c.app == name).collect::<Vec<_>>() };
+        let current = || ctx.app(&name, |s| s.current.as_ref().map(|c| c.rev.clone()));
+        let mut images = BTreeSet::new();
+
+        let result = std::panic::AssertUnwindSafe(async {
+            configure("alpine:3", "one", "0 1 * * *");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            let first = current().unwrap();
+            let first_entry = history::active(&ctx, &name).unwrap();
+            images.extend(first_entry.images.values().cloned());
+
+            // What a volume backup would miss is the host folder, not the files from Git.
+            let volumes = docker::volumes(&name).await.unwrap();
+            let missed = crate::backup::uncovered(&ctx, &name, &volumes).await.unwrap();
+            assert_eq!(missed.len(), 1, "{missed:?}");
+            assert!(missed[0].ends_with("host-data"), "{missed:?}");
+
+            // A job runs in the deployed image.
+            let job = serde_json::to_value(ctx.operations.jobs(&name).unwrap()).unwrap()[0]["id"].as_i64().unwrap();
+            ctx.operations.enqueue(&name, job).unwrap();
+            let run = ctx.operations.pending(false).unwrap().pop().unwrap();
+            crate::jobs::execute(&ctx, run).await;
+            let run = ctx.operations.runs(&name).unwrap().remove(0);
+            assert_eq!(run.status, "succeeded", "{:?}", run.message);
+            assert!(ctx.operations.logs(&name, run.id).unwrap().unwrap().contains("tidied"));
+
+            // Changing only a job applies it without deploying.
+            configure("alpine:3", "one", "0 2 * * *");
+            assert_eq!(settle(&ctx).await, Pass::Done(true));
+            assert_eq!(current().unwrap(), first);
+            assert_eq!(history::list(&ctx, &name).len(), 1);
+
+            // An image that cannot be pulled leaves the app running and is retried.
+            let running = containers().await[0].id.clone();
+            configure("automata.invalid/none:1", "one", "0 2 * * *");
+            assert_eq!(settle(&ctx).await, Pass::Done(false));
+            assert_eq!(containers().await[0].id, running, "the running container was not touched");
+            assert!(ctx.app(&name, |s| s.retry.as_ref().is_some_and(|r| r.attempts == 1 && r.at.is_some())));
+            assert_eq!(current().unwrap(), first);
+
+            // A release that does not stay up is replaced by the previous one, and not retried. The
+            // job change in the same config still applies.
+            configure("alpine:3", "broken", "0 3 * * *");
+            assert_eq!(settle(&ctx).await, Pass::Done(false));
+            assert_eq!(current().unwrap(), first);
+            assert!(ctx.app(&name, |s| s.failed.is_some() && s.retry.is_none()));
+            assert_eq!(containers().await[0].state, "running");
+            let jobs = serde_json::to_value(ctx.operations.jobs(&name).unwrap()).unwrap();
+            assert_eq!(jobs[0]["schedule"], "0 3 * * *");
+
+            // Roll back from a good second release to the first; deploys are then held.
+            configure("alpine:3", "two", "0 3 * * *");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            let second = current().unwrap();
+            assert_ne!(second, first);
+            history::rollback(&ctx, &name, &first_entry.id).await.unwrap();
+            assert_eq!(current().unwrap(), first);
+            assert_eq!(settle(&ctx).await, Pass::Done(false));
+            assert_eq!(current().unwrap(), first, "held after rollback");
+
+            // Removing the app stops it and keeps its volume.
+            std::fs::remove_dir_all(&app).unwrap();
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.problems.lock().unwrap());
+            assert!(containers().await.is_empty());
+            assert!(history::list(&ctx, &name).is_empty());
+            assert_eq!(docker::volumes(&name).await.unwrap(), [format!("{name}_data")]);
+        });
+        let result = futures::FutureExt::catch_unwind(result).await;
+
+        let filter = format!("label=com.docker.compose.project={name}");
+        if let Ok(ids) = docker::output(docker(["ps", "-aq", "--filter", &filter])).await {
+            for id in ids.split_whitespace() {
+                let _ = docker::output(docker(["rm", "-f", id])).await;
+            }
+        }
+        for image in &images {
+            let key = history::image_key(image).unwrap();
+            let _ = docker::output(docker(["rm", "-f", &format!("automata-retained-{key}")])).await;
+            let _ = docker::output(docker(["image", "rm", &format!("automata-retained:{key}")])).await;
+        }
+        let _ = docker::output(docker(["volume", "rm", &format!("{name}_data")])).await;
+        let _ = docker::output(docker(["network", "rm", &format!("{name}_default")])).await;
+        if !had_network {
+            let _ = docker::output(docker(["network", "rm", NETWORK])).await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

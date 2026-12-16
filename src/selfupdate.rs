@@ -3,20 +3,72 @@
 //! A release is only installed when its binary carries an Ed25519 signature from the key below,
 //! made by the release workflow. A checksum alone would not help: whoever can replace the binary
 //! on GitHub can replace its checksum too.
+//!
+//! The replaced binary is kept. A new version that cannot stay up through a few starts is swapped
+//! back out and not installed again.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ctx::Ctx;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The release signing key, raw and base64. Its private half is the RELEASE_SIGNING_KEY secret.
-const PUBLIC_KEY: &str = "saRr21Cxnmgmn8fd9RFmjMGZA9nuCiGN71v3XJVswjw=";
+pub const PUBLIC_KEY: &str = "saRr21Cxnmgmn8fd9RFmjMGZA9nuCiGN71v3XJVswjw=";
+/// Written while a new version proves itself.
+const MARKER: &str = "update.json";
+const REJECTED: &str = "rejected-version";
+const MAX_STARTS: u32 = 3;
+
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    version: String,
+    exe: PathBuf,
+    previous: PathBuf,
+    starts: u32,
+}
+
+/// Count a start of a just-installed version. After too many, put the previous binary back and
+/// return it for the caller to run.
+pub fn guard(data: &Path, version: &str) -> Option<PathBuf> {
+    let path = data.join(MARKER);
+    let marker: Option<Marker> = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let mut marker = marker.filter(|m| m.version == version)?;
+    marker.starts += 1;
+    if marker.starts <= MAX_STARTS {
+        if let Err(error) = write_marker(data, &marker) {
+            tracing::error!("recording the update check: {error:#}");
+        }
+        return None;
+    }
+    tracing::error!("automata {version} failed to stay up {MAX_STARTS} times; going back to the previous version");
+    let restored = std::fs::write(data.join(REJECTED), version)
+        .and_then(|()| std::fs::rename(&marker.previous, &marker.exe))
+        .and_then(|()| std::fs::remove_file(&path));
+    match restored {
+        Ok(()) => Some(marker.exe),
+        Err(error) => {
+            tracing::error!("restoring the previous version: {error}");
+            None
+        }
+    }
+}
+
+/// The running version stayed up, so there is nothing to go back from.
+pub fn confirm(data: &Path) {
+    let _ = std::fs::remove_file(data.join(MARKER));
+}
+
+fn write_marker(data: &Path, marker: &Marker) -> Result<()> {
+    std::fs::create_dir_all(data)?;
+    std::fs::write(data.join(MARKER), serde_json::to_vec(marker)?)?;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -55,7 +107,7 @@ pub async fn check(http: &reqwest::Client, repo: &str, token: Option<&str>) -> R
     if version <= semver::Version::parse(VERSION)? {
         return Ok(None);
     }
-    let name = format!("automata-{}-linux", std::env::consts::ARCH);
+    let name = format!("automata-{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let url = |n: &str| release.assets.iter().find(|a| a.name == n).map(|a| a.browser_download_url.clone());
     let (Some(binary), Some(checksum)) = (url(&name), url(&format!("{name}.sha256"))) else {
         bail!("release {version} has no {name}");
@@ -65,7 +117,7 @@ pub async fn check(http: &reqwest::Client, repo: &str, token: Option<&str>) -> R
 }
 
 /// Download, verify and swap in the new binary. Returns its path.
-pub async fn install(http: &reqwest::Client, update: &Update) -> Result<PathBuf> {
+pub async fn install(http: &reqwest::Client, update: &Update, data: &Path) -> Result<PathBuf> {
     let get = |url: String| async move {
         let res = http.get(url).timeout(Duration::from_secs(300)).send().await?.error_for_status()?;
         anyhow::Ok(res.bytes().await?)
@@ -92,6 +144,12 @@ pub async fn install(http: &reqwest::Client, update: &Update) -> Result<PathBuf>
         let _ = tokio::fs::remove_file(&tmp).await;
         bail!("the new binary does not run on this machine");
     }
+    let previous = exe.with_file_name(".automata.previous");
+    tokio::fs::copy(&exe, &previous).await.context("keeping the current binary")?;
+    let marker = Marker { version: update.version.to_string(), exe: exe.clone(), previous, starts: 0 };
+    if let Err(error) = write_marker(data, &marker) {
+        tracing::warn!("cannot record the update, so it will not be rolled back automatically: {error:#}");
+    }
     tokio::fs::rename(&tmp, &exe).await?;
     Ok(exe)
 }
@@ -99,16 +157,22 @@ pub async fn install(http: &reqwest::Client, update: &Update) -> Result<PathBuf>
 /// The scheduled check. Installs the update between tasks and restarts in place.
 pub async fn run(ctx: &Ctx) {
     let found = check(&ctx.http, &ctx.env.release_repo, ctx.env.github_token.as_deref()).await;
+    let rejected = std::fs::read_to_string(ctx.data().join(REJECTED)).unwrap_or_default();
     let update = {
         let mut s = ctx.self_status.lock().unwrap();
         match found {
             Ok(u) => {
                 s.latest = u.as_ref().map(|u| u.version.to_string());
-                s.error = None;
-                u
+                s.install_failed = u.as_ref().is_some_and(|u| u.version.to_string() == rejected.trim());
+                s.error = u
+                    .as_ref()
+                    .filter(|u| u.version.to_string() == rejected.trim())
+                    .map(|u| format!("{} failed to start and was rolled back", u.version));
+                u.filter(|u| u.version.to_string() != rejected.trim())
             }
             Err(e) => {
                 s.error = Some(format!("{e:#}"));
+                s.install_failed = false;
                 None
             }
         }
@@ -120,11 +184,13 @@ pub async fn run(ctx: &Ctx) {
     let Ok(_slots) = ctx.job_slots.try_acquire_many(crate::jobs::MAX_CONCURRENT as u32) else { return };
     ctx.queue("automata", "self-update", async {
         tracing::info!("updating to {}", update.version);
-        match install(&ctx.http, &update).await {
+        match install(&ctx.http, &update, ctx.data()).await {
             Ok(exe) => restart(&exe),
             Err(e) => {
                 tracing::error!("self-update: {e:#}");
-                ctx.self_status.lock().unwrap().error = Some(format!("update to {}: {e:#}", update.version));
+                let mut status = ctx.self_status.lock().unwrap();
+                status.error = Some(format!("update to {}: {e:#}", update.version));
+                status.install_failed = true;
             }
         }
     })
@@ -138,7 +204,7 @@ fn verify(key: &[u8], bytes: &[u8], sig: &[u8]) -> Result<()> {
 }
 
 /// Replace this process with the new binary. Same pid, so systemd keeps tracking it.
-fn restart(exe: &Path) {
+pub fn restart(exe: &Path) {
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec();
     tracing::error!("restarting after update: {err}");
@@ -160,5 +226,34 @@ mod tests {
         let embedded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, super::PUBLIC_KEY).unwrap();
         assert_eq!(embedded.len(), 32);
         assert!(super::verify(&embedded, b"binary", sig.as_ref()).is_err());
+    }
+
+    #[test]
+    fn a_version_that_keeps_dying_is_swapped_back() {
+        let dir = std::env::temp_dir().join(format!("automata-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, previous) = (dir.join("automata"), dir.join("previous"));
+        std::fs::write(&exe, "new").unwrap();
+        std::fs::write(&previous, "old").unwrap();
+        let marker = super::Marker { version: "9.0.0".into(), exe: exe.clone(), previous, starts: 0 };
+        super::write_marker(&dir, &marker).unwrap();
+        assert_eq!(super::guard(&dir, "8.0.0"), None, "another version is not counted");
+        for _ in 0..super::MAX_STARTS {
+            assert_eq!(super::guard(&dir, "9.0.0"), None);
+        }
+        assert_eq!(super::guard(&dir, "9.0.0"), Some(exe.clone()));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(dir.join(super::REJECTED)).unwrap(), "9.0.0");
+        assert_eq!(super::guard(&dir, "9.0.0"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_installer_verifies_with_the_same_key() {
+        let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, super::PUBLIC_KEY).unwrap();
+        // An Ed25519 public key in DER is this fixed prefix followed by the key.
+        let der = [hex::decode("302a300506032b6570032100").unwrap(), raw].concat();
+        let pem = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der);
+        assert!(include_str!("../install.sh").contains(&pem), "install.sh needs {pem}");
     }
 }

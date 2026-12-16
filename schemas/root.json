@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "RawRoot",
+  "title": "Automata root config",
   "type": "object",
   "properties": {
     "access_policies": {
@@ -57,13 +57,10 @@
       ]
     },
     "schema_version": {
-      "type": [
-        "integer",
-        "null"
-      ],
+      "type": "integer",
       "format": "uint8",
       "maximum": 2,
-      "minimum": 1
+      "minimum": 2
     },
     "self_update": {
       "type": [
@@ -79,6 +76,9 @@
     }
   },
   "additionalProperties": false,
+  "required": [
+    "schema_version"
+  ],
   "$defs": {
     "Auth": {
       "description": "What a dashboard request must carry. There is no implicit open mode: a missing lock fails closed.",
@@ -183,6 +183,13 @@
           ]
         },
         "DASHBOARD_PASSWORD": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "NOTIFY_WEBHOOK_URL": {
+          "description": "Webhook that receives alerts as JSON. Slack and Discord webhook URLs work.",
           "type": [
             "string",
             "null"

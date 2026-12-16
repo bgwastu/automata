@@ -1,5 +1,7 @@
 mod access;
+mod alerts;
 mod backup;
+mod cli;
 mod commits;
 mod config;
 mod ctx;
@@ -27,15 +29,20 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         None => serve().await,
         Some("--version" | "-V") => {
             println!("automata {}", selfupdate::VERSION);
             Ok(())
         }
+        Some("help" | "--help" | "-h") => {
+            println!("{}", cli::USAGE);
+            Ok(())
+        }
         Some("update") => update().await,
         Some("encrypt") => {
-            if std::env::args_os().nth(2).is_some() {
+            if args.len() > 1 {
                 bail!("usage: automata encrypt < secret-file");
             }
             let mut value = String::new();
@@ -43,11 +50,18 @@ async fn main() -> Result<()> {
             println!("{}", secrets::encrypt(&value)?);
             Ok(())
         }
+        Some("reencrypt") if args.len() <= 2 => {
+            let dir = args.get(1).map_or(".", String::as_str);
+            let count = secrets::reencrypt(std::path::Path::new(dir))?;
+            println!("rewrote {count} encrypted value{}", if count == 1 { "" } else { "s" });
+            Ok(())
+        }
+        Some("init") if args.len() == 2 => cli::init(std::path::Path::new(&args[1])),
         Some("check") => {
             let mut dir = None;
             let mut require_secrets = false;
             let mut deploy = false;
-            for arg in std::env::args().skip(2) {
+            for arg in &args[1..] {
                 if arg == "--require-secrets" {
                     require_secrets = true;
                 } else if arg == "--deploy" {
@@ -56,18 +70,14 @@ async fn main() -> Result<()> {
                     bail!("usage: automata check [infra-dir] [--require-secrets | --deploy]");
                 }
             }
-            check(dir.as_deref().unwrap_or("."), require_secrets || deploy, deploy).await
+            check(dir.map_or(".", String::as_str), require_secrets || deploy, deploy).await
         }
         Some("schema") => {
-            let kind = std::env::args().nth(2).context("usage: automata schema root|app")?;
-            println!("{}", serde_json::to_string_pretty(&config::schema(&kind)?)?);
+            let kind = args.get(1).context("usage: automata schema root|app")?;
+            println!("{}", serde_json::to_string_pretty(&config::schema(kind)?)?);
             Ok(())
         }
-        Some(other) => {
-            bail!(
-                "unknown command {other}\nusage: automata [update | check [infra-dir] [--require-secrets | --deploy] | encrypt | schema root|app | --version]"
-            )
-        }
+        Some(_) => cli::operate(&args).await,
     }
 }
 
@@ -76,6 +86,11 @@ async fn serve() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .without_time()
         .init();
+    // Before anything that could fail, so a broken release is always counted.
+    let data = cli::data_dir();
+    if let Some(previous) = selfupdate::guard(&data, selfupdate::VERSION) {
+        selfupdate::restart(&previous);
+    }
     let ctx = ctx::Ctx::new(config::Env::load()?)?;
     session::init(&ctx.env.data)?;
     ctx.operations.recover_operator_operations()?;
@@ -122,10 +137,12 @@ async fn serve() -> Result<()> {
     tokio::spawn(sched::run(ctx.clone()));
     tokio::spawn(commits::run(ctx.clone()));
     tokio::spawn(monitor::run(ctx.clone()));
+    tokio::spawn(alerts::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
     let check = ctx.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        selfupdate::confirm(check.data());
         selfupdate::run(&check).await;
     });
     tracing::info!("automata {} watching {}", selfupdate::VERSION, ctx.env.infra);
@@ -221,7 +238,7 @@ async fn update() -> Result<()> {
         println!("automata {} is the latest", selfupdate::VERSION);
         return Ok(());
     };
-    let exe = selfupdate::install(&http, &update).await?;
+    let exe = selfupdate::install(&http, &update, &cli::data_dir()).await?;
     println!("installed automata {} at {}; restart the service to use it", update.version, exe.display());
     Ok(())
 }

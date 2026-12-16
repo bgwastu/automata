@@ -23,6 +23,10 @@ const IMAGE: &str = "alpine:3";
 /// R2 wants every part but the last to be the same size.
 const PART: usize = 16 << 20;
 const SIGNED: Duration = Duration::from_secs(3600);
+/// Limits for one request, so a stalled transfer cannot hold the queue forever.
+const PART_LIMIT: Duration = Duration::from_secs(30 * 60);
+const API_LIMIT: Duration = Duration::from_secs(120);
+const STALL_LIMIT: Duration = Duration::from_secs(5 * 60);
 const TIERS: [&str; 3] = ["daily", "weekly", "monthly"];
 const TIME: &str = "%Y%m%dT%H%M%SZ";
 
@@ -133,15 +137,24 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
     let result = async {
         let file = file.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
         let vols = docker::volumes(name).await?;
+        let skipped = match uncovered(ctx, name, &vols).await {
+            Ok(skipped) => skipped,
+            Err(error) => vec![format!("could not check the app's mounts: {error:#}")],
+        };
+        for item in &skipped {
+            ctx.log(name, format!("warning: not backed up: {item}"));
+        }
         if vols.is_empty() {
-            bail!("app has no volumes to back up");
+            match skipped.is_empty() {
+                true => bail!("app has no volumes to back up"),
+                false => bail!("app has no volumes to back up; not covered: {}", skipped.join(", ")),
+            }
         }
         let config = ctx.config().context("the infra repo is not loaded")?;
         let r2 = crate::tunnel::r2(ctx, &config, repo, true).await?;
         let mode = app.backup.as_ref().map_or(BackupMode::Pause, |b| b.mode);
-        if let Some(b) = &app.backup
-            && let (BackupMode::Hook, Some(before), Some(service)) = (b.mode, &b.before, &b.service)
-        {
+        if let Some(hook) = app.backup.as_ref().and_then(|b| b.hook.as_ref()) {
+            let service = &hook.service;
             ctx.log(name, format!("running before hook in {service}"));
             let filters = [
                 format!("label=com.docker.compose.project={name}"),
@@ -149,7 +162,7 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
             ];
             let ids = docker::output(docker(["ps", "-q", "--filter", &filters[0], "--filter", &filters[1]])).await?;
             let id = ids.split_whitespace().next().with_context(|| format!("service {service} is not running"))?;
-            docker::must(docker(["exec", id, "sh", "-c", before]), |l| ctx.log(name, l))
+            docker::must(docker(["exec", id, "sh", "-c", &hook.command]), |l| ctx.log(name, l))
                 .await
                 .context("before hook")?;
         }
@@ -166,14 +179,14 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
         archive(ctx, name, &vols, file, mode == BackupMode::Pause).await?;
         let size = upload_file(ctx, &r2, &key, file).await?;
         ctx.log(name, format!("uploaded {} to {key}", human(size)));
-        Ok(())
+        Ok((!skipped.is_empty()).then(|| format!("Not backed up: {}", skipped.join(", "))))
     }
     .await;
     if let Ok(f) = &file {
         let _ = tokio::fs::remove_file(f).await;
     }
     let outcome = match result {
-        Ok(()) => Outcome { at: now_ms(), ok: true, message: None },
+        Ok(warning) => Outcome { at: now_ms(), ok: true, message: warning },
         Err(e) => {
             ctx.log(name, format!("failed: {e:#}"));
             Outcome { at: now_ms(), ok: false, message: Some(format!("{e:#}")) }
@@ -184,8 +197,62 @@ pub async fn backup(ctx: &Ctx, repo: &BackupRepo, app: &App) {
     ctx.save().await;
 }
 
+/// Data the app writes that a volume backup misses: writable bind mounts, and volumes that
+/// Compose did not create for this app.
+pub(crate) async fn uncovered(ctx: &Ctx, name: &str, volumes: &[String]) -> Result<Vec<String>> {
+    let filter = format!("label=com.docker.compose.project={name}");
+    let ids =
+        docker::output(docker(["ps", "-aq", "--filter", &filter, "--filter", "label=com.docker.compose.oneoff=False"]))
+            .await?;
+    if ids.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let inspect = docker(["inspect", "-f", "{{json .Mounts}}"].into_iter().chain(ids.split_whitespace()));
+    let mut found = std::collections::BTreeSet::new();
+    // Files from Git that a relative path mounts live under builds/ and are not app data. Docker
+    // may report that folder with or without symlinks in DATA_DIR resolved.
+    let builds = std::path::absolute(ctx.builds(name))?;
+    let resolved = std::fs::canonicalize(&builds).unwrap_or_else(|_| builds.clone());
+    for line in docker::output(inspect).await?.lines() {
+        for mount in serde_json::from_str::<Vec<Mount>>(line)? {
+            if !Path::new(&mount.source).starts_with(&resolved) {
+                found.extend(mount.uncovered(volumes, &builds));
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Mount {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    source: String,
+    destination: String,
+    #[serde(rename = "RW")]
+    rw: bool,
+}
+
+impl Mount {
+    fn uncovered(&self, volumes: &[String], builds: &Path) -> Option<String> {
+        match self.kind.as_str() {
+            "volume" if !volumes.contains(&self.name) => {
+                let name = if self.name.len() == 64 { "an unnamed volume" } else { &self.name };
+                Some(format!("{name} at {}", self.destination))
+            }
+            "bind" if self.rw && !Path::new(&self.source).starts_with(builds) && !self.source.ends_with(".sock") => {
+                Some(format!("bind mount {}", self.source))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub fn record_activity(ctx: &Ctx, name: &str, kind: &'static str, outcome: &Outcome) {
-    if let Err(error) = ctx.operations.backup(name, kind, outcome) {
+    if let Err(error) = ctx.operations.record_activity(name, kind, outcome) {
         tracing::error!("recording {kind} for {name}: {error:#}");
     }
 }
@@ -219,6 +286,7 @@ async fn upload(http: &reqwest::Client, r2: &R2, key: &str, mut body: impl Async
         let url = r2.bucket.put_object(Some(&r2.creds), key).sign(SIGNED);
         let size = first.len() as u64;
         http.put(url)
+            .timeout(PART_LIMIT)
             .body(first)
             .send()
             .await
@@ -231,6 +299,7 @@ async fn upload(http: &reqwest::Client, r2: &R2, key: &str, mut body: impl Async
     let url = r2.bucket.create_multipart_upload(Some(&r2.creds), key).sign(SIGNED);
     let res = http
         .post(url)
+        .timeout(API_LIMIT)
         .send()
         .await
         .and_then(|r| r.error_for_status())
@@ -250,6 +319,7 @@ async fn upload(http: &reqwest::Client, r2: &R2, key: &str, mut body: impl Async
             let url = r2.bucket.upload_part(Some(&r2.creds), key, n, &id).sign(SIGNED);
             let res = http
                 .put(url)
+                .timeout(PART_LIMIT)
                 .body(chunk)
                 .send()
                 .await
@@ -263,6 +333,7 @@ async fn upload(http: &reqwest::Client, r2: &R2, key: &str, mut body: impl Async
         let done = r2.bucket.complete_multipart_upload(Some(&r2.creds), key, &id, etags.iter().map(String::as_str));
         let url = done.sign(SIGNED);
         http.post(url)
+            .timeout(PART_LIMIT)
             .body(done.body())
             .send()
             .await
@@ -274,7 +345,7 @@ async fn upload(http: &reqwest::Client, r2: &R2, key: &str, mut body: impl Async
     let result = parts.await;
     if result.is_err() {
         let url = r2.bucket.abort_multipart_upload(Some(&r2.creds), key, &id).sign(SIGNED);
-        let _ = http.delete(url).send().await;
+        let _ = http.delete(url).timeout(API_LIMIT).send().await;
     }
     result
 }
@@ -303,6 +374,7 @@ pub async fn snapshots(ctx: &Ctx, repo: &BackupRepo, name: &str) -> Result<Vec<S
             let res = ctx
                 .http
                 .get(list.sign(SIGNED))
+                .timeout(API_LIMIT)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -588,17 +660,20 @@ fn key_now(repo: &BackupRepo, name: &str) -> String {
 
 async fn download(ctx: &Ctx, r2: &R2, key: &str, file: &Path) -> Result<()> {
     let url = r2.bucket.get_object(Some(&r2.creds), key).sign(SIGNED);
-    let mut res = ctx
-        .http
-        .get(url)
-        .send()
+    let request = ctx.http.get(url).send();
+    let mut res = tokio::time::timeout(STALL_LIMIT, request)
         .await
+        .context("the download did not start")?
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.without_url())
         .with_context(|| format!("downloading {key}"))?;
     let out = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file).await?;
     let mut out = tokio::io::BufWriter::new(out);
-    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url())? {
+    while let Some(chunk) = tokio::time::timeout(STALL_LIMIT, res.chunk())
+        .await
+        .context("the download stalled")?
+        .map_err(|e| e.without_url())?
+    {
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
@@ -639,8 +714,8 @@ mod tests {
             compose: compose_path,
             at: 0,
             domains: None,
-            encrypted_environment: false,
         };
+        std::fs::write(root.join("environment.json"), br#"{"plain":{},"encrypted":{}}"#).unwrap();
         let muted = |_: &str| {};
         let stage = format!("{name}-stage");
         let result: Result<()> = async {
@@ -704,6 +779,22 @@ mod tests {
         let _ = docker::output(docker(["volume", "rm", &stage])).await;
         let _ = std::fs::remove_dir_all(root);
         result.unwrap();
+    }
+
+    #[test]
+    fn mounts_outside_the_app_volumes_are_reported() {
+        let builds = Path::new("/var/lib/automata/builds/web");
+        let mount = |kind: &str, name: &str, source: &str, rw| {
+            Mount { kind: kind.into(), name: name.into(), source: source.into(), destination: "/d".into(), rw }
+                .uncovered(&["web_data".into()], builds)
+        };
+        assert_eq!(mount("volume", "web_data", "/var/lib/docker/volumes/web_data", true), None);
+        assert_eq!(mount("volume", "shared", "/x", true).unwrap(), "shared at /d");
+        assert_eq!(mount("volume", &"a".repeat(64), "/x", true).unwrap(), "an unnamed volume at /d");
+        assert_eq!(mount("bind", "", "/srv/files", true).unwrap(), "bind mount /srv/files");
+        assert_eq!(mount("bind", "", "/srv/files", false), None);
+        assert_eq!(mount("bind", "", "/var/run/docker.sock", true), None);
+        assert_eq!(mount("bind", "", "/var/lib/automata/builds/web/1/src/config", true), None);
     }
 
     #[test]

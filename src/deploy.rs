@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::config::{App, Environment};
-use crate::ctx::{Ctx, Release, now_ms, write_private};
+use crate::ctx::{Ctx, Release, Retry, now_ms, write_private};
 use crate::docker::{self, docker};
 use crate::git;
 use crate::history::{self, Deployment, Kind};
@@ -26,6 +26,11 @@ pub struct Target {
 }
 
 pub const UP: &[&str] = &["up", "-d", "--build", "--wait", "--wait-timeout", "300", "--remove-orphans"];
+/// `UP` for a release whose images are already here, so switching to it needs no network.
+const SWITCH: &[&str] =
+    &["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "300", "--remove-orphans"];
+/// Waits before retrying a deploy that failed to fetch or build.
+const RETRY_MINUTES: [i64; 3] = [2, 10, 30];
 
 /// A `docker compose` command for a release, with the app's secrets in its environment
 /// for `${VAR}` interpolation and nothing else from Automata's environment.
@@ -34,17 +39,8 @@ pub fn compose(name: &str, r: &Release, args: &[&str]) -> Result<Command> {
 }
 
 pub fn compose_with(name: &str, r: &Release, extra: Option<&Path>, args: &[&str]) -> Result<Command> {
-    let variables = if r.encrypted_environment {
-        let bytes = std::fs::read(r.dir.join("environment.json")).context("reading release environment")?;
-        serde_json::from_slice::<Environment>(&bytes).context("invalid release environment")?.resolve()?
-    } else {
-        // Existing deployments and their rollback history remain readable during the upgrade.
-        match std::fs::read(r.dir.join("secrets.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid legacy release environment")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e).context("reading legacy release environment"),
-        }
-    };
+    let bytes = std::fs::read(r.dir.join("environment.json")).context("reading release environment")?;
+    let variables = serde_json::from_slice::<Environment>(&bytes).context("invalid release environment")?.resolve()?;
     let mut files = vec!["-f".into(), r.compose.display().to_string()];
     let overlay = r.dir.join("compose.override.yaml");
     if overlay.is_file() {
@@ -84,11 +80,13 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     let result = async {
         ctx.log(name, format!("deploying {}", target.rev));
         let release = prepare(ctx, app, target, &dir).await?;
+        // Fetch everything first: a registry or network failure then leaves the app running.
+        fetch(ctx, name, &release).await?;
         let mut pending = entry.clone();
         pending.release = Some(release.clone());
         history::begin(ctx, name, &pending).await?;
         touched = true;
-        docker::must(compose(name, &release, UP)?, |l| ctx.log(name, l)).await?;
+        docker::must(compose(name, &release, SWITCH)?, |l| ctx.log(name, l)).await?;
         settled(ctx, name).await?;
         Ok::<_, anyhow::Error>(release)
     }
@@ -100,6 +98,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
             history::capture(ctx, name, &mut entry, &release).await;
             ctx.app(name, |s| {
                 s.failed = None;
+                s.retry = None;
                 s.error = None;
                 s.bad_images.clear();
             });
@@ -124,13 +123,47 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
                 }
             }
             entry.error = Some(message.clone());
-            ctx.app(name, |s| {
+            // Once the containers changed the release itself is at fault, and retrying it would
+            // only interrupt the app again.
+            let retry = ctx.app(name, |s| {
+                let again = s.failed.as_ref() == Some(&target.rev);
+                let attempts = s.retry.as_ref().filter(|_| again).map_or(0, |r| r.attempts) + 1;
+                let delay = RETRY_MINUTES.get(attempts as usize - 1).filter(|_| !touched);
+                s.retry = (!touched).then(|| Retry { attempts, at: delay.map(|m| now_ms() + m * 60_000) });
                 s.failed = Some(target.rev.clone());
                 s.error = Some(message);
+                delay.copied()
             });
+            if let Some(minutes) = retry {
+                ctx.log(name, format!("retrying in {minutes} minutes"));
+            }
             history::finish(ctx, name, entry, None, true).await;
         }
     }
+}
+
+/// Build the release's images and pull the ones `up` would: those that are absent, and those
+/// whose `pull_policy` is `always`. Other `:latest` images wait for the scheduled image check.
+async fn fetch(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
+    docker::must(compose(name, release, &["build"])?, |l| ctx.log(name, l)).await?;
+    let resolved: Value =
+        serde_json::from_str(&docker::output(compose(name, release, &["config", "--format", "json"])?).await?)?;
+    let mut pull = Vec::new();
+    for (service, definition) in resolved["services"].as_object().into_iter().flatten() {
+        let Some(image) = definition["image"].as_str() else { continue };
+        let policy = definition["pull_policy"].as_str().unwrap_or_default();
+        if definition.get("build").is_some() || matches!(policy, "never" | "build") {
+            continue;
+        }
+        if policy == "always" || docker::output(docker(["image", "inspect", "-f", "{{.Id}}", image])).await.is_err() {
+            pull.push(service.as_str());
+        }
+    }
+    if pull.is_empty() {
+        return Ok(());
+    }
+    let args: Vec<&str> = std::iter::once("pull").chain(pull).collect();
+    docker::must(compose(name, release, &args)?, |l| ctx.log(name, l)).await
 }
 
 /// Fetch the source into the build folder and write the Compose override and secrets next to it.
@@ -173,11 +206,10 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
         compose: file,
         at: now_ms(),
         domains: Some(app.domains.clone()),
-        encrypted_environment: true,
     };
 
     // Let Compose resolve includes, extends and interpolation, then add our settings on top.
-    write_private(&dir.join("environment.json"), &serde_json::to_vec(&app.env.snapshot()?)?).await?;
+    write_private(&dir.join("environment.json"), &serde_json::to_vec(&app.env)?).await?;
     let _ = tokio::fs::remove_file(dir.join("override.json")).await;
     let resolved: Value = serde_json::from_str(
         &docker::output(compose(&app.name, &release, &["config", "--format", "json"])?).await.map_err(|_| {
@@ -185,14 +217,7 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
         })?,
     )?;
     let services = resolved["services"].as_object().context("compose file has no services")?;
-    let main = app
-        .service
-        .clone()
-        .or_else(|| order.into_iter().find(|s| services.contains_key(s)))
-        .context("compose file has no services")?;
-    if !services.contains_key(&main) {
-        bail!("service \"{main}\" is not in the compose file");
-    }
+    let main = order.into_iter().find(|s| services.contains_key(s)).context("compose file has no services")?;
     let mut routed = std::collections::BTreeSet::new();
     for d in &app.domains {
         let svc = d.service.as_deref().unwrap_or(&main);
@@ -201,10 +226,10 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
         }
         routed.insert(svc.to_string());
     }
-    if let Some(service) = app.backup.as_ref().filter(|b| b.before.is_some()).and_then(|b| b.service.as_ref()) {
+    if let Some(service) = app.backup.as_ref().and_then(|b| b.hook.as_ref()).map(|hook| &hook.service) {
         anyhow::ensure!(services.contains_key(service), "backup hook service {service:?} is not in the compose file");
     }
-    for job in app.jobs.iter().flatten() {
+    for job in &app.jobs {
         anyhow::ensure!(
             services.contains_key(&job.service),
             "job {:?} service {:?} is not in the compose file",
@@ -212,7 +237,8 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
             job.service
         );
     }
-    let injected = if generated || app.legacy_compose_env {
+    // Authored Compose files map variables themselves; generated ones get them all.
+    let injected = if generated {
         app.env.keys().map(|key| (key.clone(), json!(format!("${{{key}?required}}")))).collect()
     } else {
         Map::new()
@@ -281,6 +307,7 @@ pub async fn remove(ctx: &Ctx, name: &str) -> Result<()> {
     if let Some(cur) = ctx.state(|s| s.apps.get(name).and_then(|a| a.current.clone())) {
         docker::must(compose(name, &cur, &["down", "--remove-orphans"])?, |_| {}).await?;
     }
+    ctx.operations.delete_deployments(name)?;
     let _ = tokio::fs::remove_dir_all(ctx.builds(name)).await;
     ctx.state(|s| s.apps.remove(name));
     ctx.save().await;

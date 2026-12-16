@@ -26,7 +26,7 @@ use crate::config::Auth;
 use crate::ctx::{Ctx, LogEvent, Outcome};
 use crate::deploy::{self, compose};
 use crate::docker::{self, Container};
-use crate::{access, backup, history, session};
+use crate::{access, alerts, backup, history, session};
 
 type Ctxt = State<Arc<Ctx>>;
 
@@ -45,7 +45,6 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/dashboard/logs.js", get(|| async { asset("text/javascript", include_str!("../ui/logs.js")) }))
         .route("/api/state", get(state))
         .route("/api/monitoring", get(monitoring))
-        .route("/api/monitoring/events", get(monitoring_events))
         .route("/api/events", get(events))
         .merge(app_reads())
         .route("/login", get(login_page).post(login))
@@ -62,8 +61,8 @@ pub fn operator_router(ctx: Arc<Ctx>) -> Router {
     app_reads()
         .route("/api/state", get(state))
         .route("/api/monitoring", get(monitoring))
-        .route("/api/monitoring/events", get(monitoring_events))
         .route("/api/sync", post(sync))
+        .route("/api/notify/test", post(notify_test))
         .route("/api/operations/{id}", get(operation))
         .route("/api/operations/{id}/logs", get(operation_logs))
         .route("/api/apps/{name}/{action}", post(action))
@@ -263,10 +262,7 @@ struct AppView {
     managed_access: Vec<String>,
     revision: Option<String>,
     source_commit: Option<String>,
-    rev: Option<String>,
-    commit: Option<String>,
     /// Infra repo commit the running release came from.
-    infra_commit: Option<String>,
     deployed_infra_commit: Option<String>,
     image: Option<String>,
     deployed_at: Option<i64>,
@@ -332,6 +328,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         });
         let task = ctx.busy_task(&app.name);
         let configured_source = Repository::app(app);
+        let history = history::list(&ctx, &app.name);
         apps.push(ctx.app(&app.name, |s| {
             let label = task.as_ref().map(|(label, _)| label.as_str());
             let pending = s.pending_deployment.as_ref();
@@ -342,7 +339,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             };
             let deployment_activity_at = [
                 s.current.as_ref().map(|c| c.at),
-                s.deployments.first().map(|d| d.at),
+                history.first().map(|d| d.at),
                 pending.map(|d| d.at),
                 deployment_phase.and_then(|_| task.as_ref().map(|(_, at)| *at)),
             ]
@@ -361,15 +358,12 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             revision: s.current.as_ref().map(|c| c.rev.clone()),
             source_commit: s.current.as_ref().and_then(|c| c.commit.clone()),
             deployed_infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
-            rev: s.current.as_ref().map(|c| c.rev.clone()),
-            commit: s.current.as_ref().and_then(|c| c.commit.clone()),
-            infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
             image: app.image.clone(),
             deployed_at: s.current.as_ref().map(|c| c.at),
             deployment_activity_at,
             deployment_phase,
             running_deploy: s.current.as_ref().map(|c| {
-                let active = s.deployments.iter().find(|d| Some(&d.id) == s.active_deployment.as_ref());
+                let active = history.iter().find(|d| Some(&d.id) == s.active_deployment.as_ref());
                 json!({
                     "id": active.map(|d| &d.id),
                     "kind": active.map(|d| d.kind),
@@ -378,7 +372,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                     "image_refs": active.map(|d| &d.image_refs),
                     "image_names": active.map(|d| &d.image_names),
                     "updated_services": active.map(|d| &d.updated_services),
-                    "has_logs": active.is_some_and(|d| !d.logs.is_empty()),
+                    "has_logs": active.is_some_and(|d| d.has_logs),
                 })
             }),
             failed: s.failed.clone(),
@@ -391,7 +385,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 last: s.backup.clone(),
             }),
             images: s.images.clone(),
-            history_head: s.deployments.first().map(|d| d.id.clone()),
+            history_head: history.first().map(|d| d.id.clone()),
             rollback_hold: s.rollback_hold,
             }
         }));
@@ -415,7 +409,11 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
             })),
         })
     });
+    let data = ctx.data().to_path_buf();
+    let disk = tokio::task::spawn_blocking(move || alerts::disk_usage(&data)).await.ok().flatten();
+    let known = runtime_error.as_deref().map_or(Ok(containers.as_slice()), Err);
     Json(json!({
+        "issues": alerts::issues(&ctx, known, disk),
         "version": me.version,
         "commit_catalog": ctx.commits.revision(),
         "latest": me.latest,
@@ -458,24 +456,14 @@ struct MonitorQuery {
     #[serde(default)]
     range: crate::monitor::Range,
     app: Option<String>,
-    service: Option<String>,
-    container: Option<String>,
 }
 
 async fn monitoring(State(ctx): Ctxt, Query(query): Query<MonitorQuery>) -> Response {
     let app = query.app.unwrap_or_default();
-    let service = query.service.unwrap_or_default();
-    let container = query.container.unwrap_or_default();
-    if (!service.is_empty() && app.is_empty())
-        || (!container.is_empty() && service.is_empty())
-        || [&app, &service, &container].iter().any(|value| value.len() > 255)
-    {
-        return (StatusCode::BAD_REQUEST, "Invalid monitoring scope").into_response();
-    }
     if !app.is_empty() && !ctx.config().is_some_and(|c| c.apps.iter().any(|item| item.name == app)) {
         return (StatusCode::NOT_FOUND, "App not found").into_response();
     }
-    match crate::monitor::report(&ctx, query.range, crate::monitor::Target { app, service, container }).await {
+    match crate::monitor::report(&ctx, query.range, app).await {
         Ok(report) => Json(report).into_response(),
         Err(error) => {
             tracing::warn!("reading monitoring: {error:#}");
@@ -484,21 +472,15 @@ async fn monitoring(State(ctx): Ctxt, Query(query): Query<MonitorQuery>) -> Resp
     }
 }
 
-/// Notify viewers after each metrics batch commits, independently of deploy and Docker events.
-async fn monitoring_events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut samples = ctx.metric_samples.subscribe();
-    let stream = async_stream::stream! {
-        loop {
-            let at = *samples.borrow_and_update();
-            if at > 0 {
-                yield Ok(Event::default().event("sample").data(at.to_string()));
-            }
-            if samples.changed().await.is_err() {
-                break;
-            }
-        }
+/// Send a test message to the alert webhook.
+async fn notify_test(State(ctx): Ctxt) -> Response {
+    let Some(url) = ctx.config().and_then(|c| c.secrets.notify_url.clone()) else {
+        return (StatusCode::CONFLICT, "set encrypted_env.NOTIFY_WEBHOOK_URL in the root automata.yml").into_response();
     };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    match alerts::send(&ctx, &url, "test", "Automata test alert", "Alerts are working.", None).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    }
 }
 
 /// A "change" event whenever anything the dashboard shows may have changed, at most four a second.
@@ -649,35 +631,32 @@ async fn snapshots(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
 async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
     let configured = ctx.config().and_then(|c| c.apps.iter().find(|a| a.name == name).and_then(Repository::app));
     let infra_repo = Repository::infra(&ctx.env.infra);
-    ctx.state(|state| {
-        let Some(app) = state.apps.get(&name) else { return Json(json!([])).into_response() };
-        let entries: Vec<_> = app
-            .deployments
-            .iter()
-            .map(|d| {
-                json!({
-                    "id": d.id, "kind": d.kind, "at": d.at, "rev": d.rev, "commit": d.commit, "infra_commit": d.infra,
-                    "images": d.images, "image_names": d.image_names, "image_refs": d.image_refs,
-                    "updated_services": d.updated_services, "error": d.error, "has_logs": !d.logs.is_empty(),
-                    "git": ctx.commits.describe(d.source.as_ref().or(configured.as_ref()), d.commit.as_deref()),
-                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
-                    "active": Some(&d.id) == app.active_deployment.as_ref(),
-                    "can_rollback": history::can_rollback(app, d),
-                })
+    let history = history::list(&ctx, &name);
+    let active = ctx.state(|s| s.apps.get(&name).and_then(|app| app.active_deployment.clone()));
+    let entries: Vec<_> = history
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id, "kind": d.kind, "at": d.at, "rev": d.rev, "commit": d.commit, "infra_commit": d.infra,
+                "images": d.images, "image_names": d.image_names, "image_refs": d.image_refs,
+                "updated_services": d.updated_services, "error": d.error, "has_logs": d.has_logs,
+                "git": ctx.commits.describe(d.source.as_ref().or(configured.as_ref()), d.commit.as_deref()),
+                "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
+                "active": Some(&d.id) == active.as_ref(),
+                "can_rollback": history::can_rollback(&history, active.as_deref(), d),
             })
-            .collect();
-        Json(entries).into_response()
-    })
+        })
+        .collect();
+    Json(entries).into_response()
 }
 
 async fn deployment_logs(State(ctx): Ctxt, Path((name, id)): Path<(String, String)>) -> Response {
-    let logs =
-        ctx.state(|state| state.apps.get(&name)?.deployments.iter().find(|d| d.id == id).map(|d| d.logs.join("\n")));
-    match logs {
-        Some(logs) => {
+    match ctx.operations.deployment_logs(&name, &id) {
+        Ok(Some(logs)) => {
             ([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], logs).into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => operation_error(error),
     }
 }
 
@@ -717,8 +696,10 @@ async fn action(
             let Some(id) = q.deployment else {
                 return (StatusCode::BAD_REQUEST, "deployment is required").into_response();
             };
+            let history = history::list(&ctx, &name);
+            let active = ctx.app(&name, |s| s.active_deployment.clone());
             let eligible =
-                ctx.app(&name, |s| s.deployments.iter().find(|d| d.id == id).map(|d| history::can_rollback(s, d)));
+                history.iter().find(|d| d.id == id).map(|d| history::can_rollback(&history, active.as_deref(), d));
             match eligible {
                 Some(true) => ("rollback", Task::Rollback(id)),
                 Some(false) => {
@@ -763,6 +744,7 @@ async fn action(
                 ctx.app(&name, |s| {
                     s.rollback_hold = false;
                     s.failed = None;
+                    s.retry = None;
                     s.error = None;
                 });
                 ctx.save().await;
@@ -782,6 +764,7 @@ async fn action(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
 
@@ -801,8 +784,8 @@ mod tests {
         let dir = TestDir(std::env::temp_dir().join(format!("automata-http-{}", std::process::id())));
         fs::create_dir(&dir.0).unwrap();
         fs::create_dir_all(dir.0.join("apps/sample")).unwrap();
-        fs::write(dir.0.join("automata.yml"), "dashboard: { auth: open }\n").unwrap();
-        fs::write(dir.0.join("apps/sample/automata.yml"), "image: traefik/whoami:latest\nport: 80\n").unwrap();
+        fs::write(dir.0.join("automata.yml"), "schema_version: 2\ndashboard: { auth: open }\n").unwrap();
+        fs::write(dir.0.join("apps/sample/automata.yml"), "image: traefik/whoami:latest\n").unwrap();
         let ctx = Ctx::new(Env {
             data: dir.0.join("data"),
             infra: dir.0.display().to_string(),
@@ -824,6 +807,7 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/api/sync/preview"),
             (Method::POST, "/api/sync"),
+            (Method::POST, "/api/notify/test"),
             (Method::POST, "/api/apps/sample/restart"),
             (Method::POST, "/api/apps/sample/backup"),
             (Method::POST, "/api/apps/sample/restore?snapshot=example"),
@@ -878,5 +862,101 @@ mod tests {
 
         operator_task.abort();
         web_task.abort();
+    }
+
+    /// Every key path in a response. Maps keyed by service or host names count as one key.
+    fn shape(value: &Value, path: &str, out: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::Object(object) => {
+                let dynamic = ["images", "image_names", "image_refs", "route_access"]
+                    .iter()
+                    .any(|name| path.ends_with(&format!(".{name}")));
+                for (key, value) in object {
+                    let path = format!("{path}.{}", if dynamic { "*" } else { key });
+                    out.insert(path.clone());
+                    shape(value, &path, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| shape(item, &format!("{path}[]"), out)),
+            _ => {}
+        }
+    }
+
+    /// The demo worker fakes this API. `demo/contract.json` is what it is checked against; after
+    /// an intended change, run the tests once with UPDATE_CONTRACT=1.
+    #[tokio::test]
+    async fn the_demo_contract_matches_the_api() {
+        let dir = TestDir(std::env::temp_dir().join(format!("automata-contract-{}", std::process::id())));
+        let name = "contract-fixture";
+        fs::create_dir_all(dir.0.join("apps").join(name)).unwrap();
+        fs::create_dir_all(dir.0.join("apps/broken")).unwrap();
+        fs::write(dir.0.join("automata.yml"), "schema_version: 2\ndashboard: { auth: open }\nbackup: {bucket: bkp}\n")
+            .unwrap();
+        fs::write(
+            dir.0.join("apps").join(name).join("automata.yml"),
+            "source: {github: example/app}\nbackup: {}\nroutes: [{host: a.example.com, service: web, port: 80}]\n\
+             jobs: [{name: tidy, service: web, schedule: '0 * * * *', command: [ls]}]\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join("apps/broken/automata.yml"), "unknown: 1\n").unwrap();
+        let ctx = Ctx::new(Env {
+            data: dir.0.join("data"),
+            infra: dir.0.display().to_string(),
+            port: 0,
+            github_token: None,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let config = config::load(&dir.0).unwrap();
+        ctx.operations.reconcile_jobs(name, &config.apps[0].jobs).unwrap();
+        let job: Value = serde_json::to_value(ctx.operations.jobs(name).unwrap()).unwrap();
+        ctx.operations.enqueue(name, job[0]["id"].as_i64().unwrap()).unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(config));
+        let release = crate::ctx::Release {
+            rev: "rev".into(),
+            commit: Some("a".repeat(40)),
+            source: None,
+            infra: Some("b".repeat(40)),
+            dir: dir.0.clone(),
+            compose: dir.0.join("compose.yaml"),
+            at: 1,
+            domains: None,
+        };
+        let mut entry = history::Deployment::from_release(history::Kind::Deploy, &release);
+        entry.release = Some(release.clone());
+        entry.images = BTreeMap::from([("web".into(), "sha256:one".into())]);
+        entry.image_names = BTreeMap::from([("web".into(), "nginx".into())]);
+        entry.logs = vec!["done".into()];
+        history::finish(&ctx, name, entry, Some(release), false).await;
+        ctx.app(name, |s| {
+            s.error = Some("broke".into());
+            s.backup = Some(Outcome { at: 1, ok: true, message: None });
+        });
+        crate::monitor::write_sample(ctx.data(), name);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(ctx.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut paths = std::collections::BTreeSet::new();
+        for (label, path) in [
+            ("state", "/api/state".to_string()),
+            ("monitoring", "/api/monitoring".to_string()),
+            ("deployments", format!("/api/apps/{name}/deployments")),
+            ("jobs", format!("/api/apps/{name}/jobs")),
+            ("activity", format!("/api/apps/{name}/activity")),
+        ] {
+            let value: Value = client.get(format!("{origin}{path}")).send().await.unwrap().json().await.unwrap();
+            shape(&value, label, &mut paths);
+        }
+        server.abort();
+
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo/contract.json");
+        let current = serde_json::to_string_pretty(&paths).unwrap() + "\n";
+        if std::env::var_os("UPDATE_CONTRACT").is_some() {
+            fs::write(&file, &current).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap_or_default(), current, "run with UPDATE_CONTRACT=1");
     }
 }
