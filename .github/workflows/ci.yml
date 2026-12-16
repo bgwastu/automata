@@ -3,22 +3,30 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs these checks before it builds anything.
+  workflow_call:
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # Installs the version pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # Deploy, fail, roll back, remove and restore against the runner's Docker.
+      - run: cargo test --locked -- --ignored --test-threads=1
       - name: Verify published YAML schemas
         run: |
           set -o pipefail
           for kind in root app; do
             cargo run --locked --quiet -- schema "$kind" | diff -u "schemas/$kind.json" -
           done
+      - name: Check the dashboard, demo and installer
+        run: |
+          npx --yes eslint@10 ui demo
+          node --test demo/contract.test.mjs
+          sh -n install.sh
