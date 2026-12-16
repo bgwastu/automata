@@ -39,29 +39,77 @@ Open [the dashboard](http://127.0.0.1:8080) and verify that **whoami** is runnin
 
 Commit the folder to a GitHub repo, set `INFRA_REPO=owner/repo` in `/etc/automata/env`, and restart Automata. Append `#branch` to watch a branch other than `main`. Set `GITHUB_TOKEN` if Automata needs to read private repos. Pushes then sync on their own.
 
-The repo has a root `automata.yml` with `schema_version: 2` and one folder per app under `apps/`. Each app folder holds a Compose file, a Dockerfile, or an `image` entry in its `automata.yml`. An app can instead point at another repo:
+The repo has a root `automata.yml` for the server and one folder per app under `apps/`:
 
 ```yaml
-# apps/example/automata.yml
-source:
-  github: owner/app
-  branch: main
+# automata.yml
+dashboard: automata.example.com
+backup: my-backups
+access_policies:
+  me: "<Cloudflare policy UUID>"
+env:
+  CLOUDFLARE_API_TOKEN: <ciphertext>
 ```
+
+An app folder holds a Compose file, a Dockerfile, or an `automata.yml` that names an `image` or another repo:
+
+```yaml
+# apps/api/automata.yml: build and run another repo's Compose file or Dockerfile
+source: owner/api            # or owner/api#branch
+routes:
+  api.example.com: web:8080  # service:port
+env:
+  LOG_LEVEL: info
+  API_TOKEN: <ciphertext>
+backup: true
+```
+
+```yaml
+# apps/whoami/automata.yml: run a published image
+image: traefik/whoami:latest
+routes:
+  whoami.example.com: 80     # the port is enough with one service
+```
+
+`source` also accepts `{github, branch, commit, path}` to pin a commit or use a folder of the repo.
 
 Use `:latest` to follow a registry image automatically. Deploy history records the source commit and registry image references when available. Use a recorded digest in Git when you want to pin an earlier registry image.
 
 A deploy downloads and builds everything before it changes running containers. If that step fails, the app keeps running and Automata retries a few times. If the new containers do not stay up, Automata restores the previous release and waits for a new commit or `sudo automata sync`.
 
-### Check before you push
+## Check every push
 
-`automata check /path/to/infra` validates configuration, hostnames, and Access policy references. Add `--deploy` in the service environment on the server to also decrypt secrets and validate Compose, service targets, and hooks. See the [root](../schemas/root.json) and [app](../schemas/app.json) schemas for every option.
+Add this workflow to the infra repo, and GitHub marks mistakes on the line that has them before the server sees them. `automata init` writes it for you.
+
+```yaml
+# .github/workflows/check.yml
+name: check
+on: [push, pull_request]
+jobs:
+  automata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bgwastu/automata@main
+```
+
+It validates every file, then resolves each app's Compose project as a deploy would, so a route to a service that does not exist or a variable that is never set fails here. Encrypted values are filled with placeholders. Two optional inputs check more: `password: ${{ secrets.AUTOMATA_PASSWORD }}` verifies that secrets decrypt, and `token` reads private `source` repos.
+
+The same check runs on the server, on a folder or straight from GitHub: `automata check owner/infra`. Add `--deploy` in the service environment to verify with the real secrets.
+
+For completion and hover help in your editor, start each file with its schema. In VS Code this needs the YAML extension.
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bgwastu/automata/main/schemas/root.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bgwastu/automata/main/schemas/app.json
+```
 
 ## Get alerts
 
 Add a webhook to the root config. Slack and Discord webhook URLs work, as does anything that accepts a JSON POST.
 
 ```yaml
-encrypted_env:
+env:
   NOTIFY_WEBHOOK_URL: "<ciphertext from automata encrypt>"
 ```
 
@@ -84,40 +132,32 @@ Use names that are unique within the app. Set `paused: true` to suspend the sche
 
 ## Publish with Cloudflare
 
-Encrypt `CLOUDFLARE_API_TOKEN` under `encrypted_env` in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
+Encrypt `CLOUDFLARE_API_TOKEN` under `env` in the root config. For routing, grant **Cloudflare Tunnel Edit**, **Zone Read**, and **DNS Edit**. For Access checks, grant **Access Apps and Policies Read** and **Access Organizations, Identity Providers, and Groups Read**.
 
-Add routes to the app config. Each route names its Compose service. Image-only and Dockerfile-only apps use the generated service `app`.
+Each route maps a hostname to `service:port`, or to a port alone when the app has one service. Wildcard hostnames need quotes: `"*.example.com": web:80`.
 
-```yaml
-routes:
-  - {host: whoami.example.com, service: app, port: 80}
-```
-
-To publish Automata itself, set `dashboard.domain` in the root config. Create an Access application for that hostname before setting `dashboard.auth: access`. If you use password login, keep `dashboard.auth: password`.
+To publish Automata itself, set `dashboard` to its hostname, after creating a Cloudflare Access application for that hostname. To use password login there instead, write `dashboard: {domain: automata.example.com, auth: password}`.
 
 ### Protect app routes
 
-Grant **Access Apps and Policies Write** for Automata-managed Access applications. Create reusable Allow policies in Cloudflare and name their IDs in the root config:
-
-```yaml
-access_policies:
-  staff: "<Cloudflare policy UUID>"
-```
-
-Opt in on each hostname:
+Grant **Access Apps and Policies Write** for Automata-managed Access applications. Create reusable Allow policies in Cloudflare and name their IDs under `access_policies` in the root config. A policy name protects the whole hostname:
 
 ```yaml
 routes:
-  - host: app.example.com
-    service: web
-    port: 3000
-    access:
-      policy: staff
-      protect: ["/"]
-      public_paths: ["/api", "/api/*"]
+  admin.example.com: {to: web:3000, access: me}
 ```
 
-`protect: ["/"]` covers the hostname. Use paths such as `/admin` to scope protection. List `/api` and `/api/*` to allow both the endpoint and its subpaths through Access.
+The mapping form scopes it:
+
+```yaml
+routes:
+  app.example.com:
+    to: web:3000
+    access:
+      policy: me
+      protect: [/admin]          # default: / , the whole hostname
+      public: [/admin/api/**]    # /admin/api and everything under it
+```
 
 Edit policy membership in Cloudflare. Automata applies the configured policies and paths during sync. It verifies protection before publishing and attempts to pause routes if it cannot repair lost protection. Review changes to public paths in Git.
 
@@ -125,21 +165,15 @@ To adopt a dedicated Cloudflare Access application, set its UUID as `application
 
 ## Store secrets
 
+Encrypt on the server, which has the passphrase. Type the value, then press Ctrl-D twice; or pipe a file in.
+
 ```sh
-automata encrypt < /path/to/secret
+sudo systemd-run --pipe --wait --collect --property=EnvironmentFile=/etc/automata/env /usr/local/bin/automata encrypt
 ```
 
-Put the ciphertext under `encrypted_env` in the app config. The root config accepts `DASHBOARD_PASSWORD`, `CLOUDFLARE_API_TOKEN`, and `NOTIFY_WEBHOOK_URL`. The command preserves the input exactly, including a trailing newline. Use `env` for plain application settings.
+Put the ciphertext in `env`, next to plain settings. Automata recognizes it and decrypts it on the server. The root `env` accepts `DASHBOARD_PASSWORD`, `CLOUDFLARE_API_TOKEN`, and `NOTIFY_WEBHOOK_URL`. The command preserves the input exactly, including a trailing newline.
 
-```yaml
-# apps/example/automata.yml
-env:
-  LOG_LEVEL: info
-encrypted_env:
-  API_TOKEN: "<ciphertext from automata encrypt>"
-```
-
-Set container environment variables in Compose using references to the app config. Image-only and Dockerfile-only apps receive the app variables automatically. For an app with a remote `source`, an infra-side `compose.override.yaml` can wire the published Compose services without modifying the source repository.
+Compose files reference the app's variables. Image-only and Dockerfile-only apps receive them automatically. For an app with a remote `source`, an infra-side `compose.override.yaml` can wire the published Compose services without modifying the source repository.
 
 ```yaml
 # apps/example/compose.yaml
@@ -155,7 +189,14 @@ With a passphrase of 20 characters or more, each value needs 32 MB of memory to 
 
 ## Back up apps
 
-Grant **Workers R2 Storage Edit**, then set `backup: { bucket: my-backups }` in the root config and `backup: {}` on each app to back up. The default mode pauses the app during the copy, for as long as the copy takes. Set `backup.schedule` to change the default 03:00 server-local schedule. Use `backup.mode: hook` with `backup.hook.service` and `backup.hook.command` when an app needs a database dump first.
+Grant **Workers R2 Storage Edit**, then set `backup: my-backups` in the root config and `backup: true` on each app to back up. The app is paused during the copy, for as long as the copy takes. An app that needs a database dump first names the command instead:
+
+```yaml
+backup:
+  hook: {service: db, command: pg_dump -U app app > /var/lib/postgresql/data/backup.sql}
+```
+
+The root `backup` also takes `{bucket, prefix, schedule, keep}`, and an app `{schedule, mode: live}`. The default schedule is 03:00 server-local.
 
 A backup holds the app's Compose volumes. It does not hold writable bind mounts, external volumes, or unnamed volumes; Automata warns about each one it finds. R2 deletes snapshots by age whether or not newer ones arrive, so set up alerts, and check a restore now and then.
 
@@ -200,11 +241,12 @@ Server state is in `/var/lib/automata`: `state.json`, `operations.sqlite` with d
 
 ## Upgrade from 0.16
 
-0.17 installs over 0.16 without redeploying apps. It moves deployment history into `operations.sqlite` and keeps the old file as `state.json.pre-0.17`.
+Installing over 0.16 moves deployment history into `operations.sqlite` and keeps the old file as `state.json.pre-0.17`. Coming straight from 0.16 to 0.18 or later, each app is deployed once more.
 
 Check these before you upgrade:
 
-- The root `automata.yml` needs `schema_version: 2`. Schema 1 is gone, and a missing root file is now an error.
+- Schema 1 is gone, and a missing root `automata.yml` is now an error.
 - `access.allow_emails` is gone. Create a reusable policy in Cloudflare and use `access.policy`.
-- A backup hook needs `backup.mode: hook`.
 - Scripts that call the operator socket keep working. The commands above replace them.
+
+The longer forms from 0.17 and earlier, such as a list of routes or `encrypted_env`, still work.

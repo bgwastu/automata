@@ -43,7 +43,7 @@ pub fn encrypt(value: &str) -> Result<String> {
     encrypt_with(value, passphrase.clone(), work)
 }
 
-fn encrypt_with(value: &str, passphrase: SecretString, work: u8) -> Result<String> {
+pub(crate) fn encrypt_with(value: &str, passphrase: SecretString, work: u8) -> Result<String> {
     ensure!(!value.contains('\0'), "secret contains a NUL byte");
     let mut recipient = scrypt::Recipient::new(passphrase);
     recipient.set_work_factor(work);
@@ -94,6 +94,13 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Whether a setting is a value from `encrypt`: an age passphrase file in base64.
+pub fn is_encrypted(value: &str) -> bool {
+    // Whole 3-byte groups of the header, so their base64 does not depend on what follows.
+    let header = STANDARD.encode(&b"age-encryption.org/v1\n-> scrypt "[..30]);
+    value.split_whitespace().collect::<String>().starts_with(&header)
+}
+
 /// The scrypt cost written in an age file's header.
 fn work_factor(encoded: &str) -> Option<u8> {
     let bytes = STANDARD.decode(encoded).ok()?;
@@ -125,7 +132,7 @@ fn replace_folded(text: &str, old: &str, new: &str) -> Option<String> {
     })
 }
 
-/// Rewrite every expensive `encrypted_env` value under an infra folder with the cheaper cost.
+/// Rewrite every expensive encrypted value under an infra folder with the cheaper cost.
 pub fn reencrypt(root: &Path) -> Result<usize> {
     let passphrase = passphrase()?;
     ensure!(
@@ -148,9 +155,13 @@ pub fn reencrypt(root: &Path) -> Result<usize> {
     for file in files {
         let mut text = std::fs::read_to_string(&file)?;
         let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).with_context(|| file.display().to_string())?;
-        let Some(values) = yaml.get("encrypted_env").and_then(|v| v.as_mapping()) else { continue };
+        let values = ["env", "encrypted_env"]
+            .iter()
+            .filter_map(|key| yaml.get(key).and_then(|v| v.as_mapping()))
+            .flat_map(|values| values.values().filter_map(|v| v.as_str()))
+            .filter(|value| is_encrypted(value));
         let mut changed = false;
-        for value in values.values().filter_map(|v| v.as_str()) {
+        for value in values {
             let old: String = value.split_whitespace().collect();
             if work_factor(&old).is_some_and(|factor| factor <= STRONG_WORK_FACTOR) {
                 continue;
@@ -193,7 +204,9 @@ mod tests {
     #[test]
     fn reencryption_reads_the_cost_and_replaces_folded_values() {
         let password = SecretString::from("a test passphrase".to_string());
-        assert_eq!(work_factor(&encrypt_with("x", password, 4).unwrap()), Some(4));
+        let ciphertext = encrypt_with("x", password, 4).unwrap();
+        assert_eq!(work_factor(&ciphertext), Some(4));
+        assert!(is_encrypted(&ciphertext) && !is_encrypted("plain value"));
         let text = "encrypted_env:\n  A: >-\n    abc\n    def\n  B: abz\n";
         assert_eq!(replace_folded(text, "abcdef", "NEW").unwrap(), "encrypted_env:\n  A: >-\n    NEW\n  B: abz\n");
         assert!(replace_folded(text, "missing", "NEW").is_none());

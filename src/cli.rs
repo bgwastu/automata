@@ -16,7 +16,7 @@ Without a command, run the service.
 
 On any machine:
   init <dir>                    start a new infra repo
-  check [dir] [--deploy]        validate an infra repo before pushing it
+  check [dir|owner/repo]        validate an infra repo before pushing it
   encrypt < secret-file         encrypt a value for encrypted_env
   reencrypt [dir]               rewrite costly encrypted values with the cheaper cost
   schema root|app               print a config schema
@@ -232,6 +232,19 @@ fn print_status(state: &Value) {
     }
 }
 
+const SCHEMAS: &str = "https://raw.githubusercontent.com/bgwastu/automata/main/schemas";
+/// Checks every push and pull request of an infra repo on GitHub.
+const WORKFLOW: &str = "\
+name: check
+on: [push, pull_request]
+jobs:
+  automata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bgwastu/automata@main
+";
+
 /// Write a minimal infra repo with a password-protected dashboard and one app.
 pub fn init(dir: &Path) -> Result<()> {
     let root = dir.join("automata.yml");
@@ -243,20 +256,18 @@ pub fn init(dir: &Path) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("could not generate a password"))?;
     let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let encrypted = secrets::encrypt(&password)?;
-    let schema = "https://github.com/bgwastu/automata/releases/latest/download";
     std::fs::create_dir_all(dir.join("apps/whoami"))?;
+    std::fs::create_dir_all(dir.join(".github/workflows"))?;
     std::fs::write(
         &root,
-        format!(
-            "# yaml-language-server: $schema={schema}/root.json\nschema_version: 2\ndashboard:\n  auth: password\n\
-             encrypted_env:\n  DASHBOARD_PASSWORD: {encrypted}\n"
-        ),
+        format!("# yaml-language-server: $schema={SCHEMAS}/root.json\nenv:\n  DASHBOARD_PASSWORD: {encrypted}\n"),
     )?;
     std::fs::write(
         dir.join("apps/whoami/automata.yml"),
-        format!("# yaml-language-server: $schema={schema}/app.json\nimage: traefik/whoami:latest\n"),
+        format!("# yaml-language-server: $schema={SCHEMAS}/app.json\nimage: traefik/whoami:latest\n"),
     )?;
-    println!("Wrote {} and apps/whoami.", root.display());
+    std::fs::write(dir.join(".github/workflows/check.yml"), WORKFLOW)?;
+    println!("Wrote {}, apps/whoami and a GitHub workflow that checks each push.", root.display());
     println!("Dashboard password: {password}");
     println!("Save it now. It is stored only as ciphertext.");
     Ok(())

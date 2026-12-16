@@ -22,12 +22,18 @@ pub struct Operations(Mutex<Connection>);
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
+    /// Unique within the app. Renaming a job starts a new history.
     pub name: String,
+    /// Compose service whose image runs the command. Image and Dockerfile apps have `app`.
     pub service: String,
+    /// Five-field cron expression in server time.
     pub schedule: String,
+    /// Executable and arguments, such as `["node", "task.js"]`. No shell is added.
     pub command: Vec<String>,
+    /// Defaults to 300, at most 3600.
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u32,
+    /// Keep the job but stop scheduling it.
     #[serde(default)]
     pub paused: bool,
 }

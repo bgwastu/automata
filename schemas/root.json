@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Automata root config",
+  "description": "Settings for the server, in the root `automata.yml`.",
   "type": "object",
   "properties": {
     "access_policies": {
@@ -12,6 +13,7 @@
       "default": {}
     },
     "backup": {
+      "description": "Back up to Cloudflare R2: a bucket name, or a bucket with options.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawRepo"
@@ -22,6 +24,7 @@
       ]
     },
     "cleanup": {
+      "description": "Cron schedule for removing unused images and build cache, or `false`.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawSchedule"
@@ -32,12 +35,15 @@
       ]
     },
     "cloudflare_account": {
+      "description": "Needed only when the Cloudflare token can see several accounts.",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": null
     },
     "dashboard": {
+      "description": "Publish the dashboard: a hostname, or a hostname and sign-in method.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawDashboard"
@@ -47,38 +53,44 @@
         }
       ]
     },
-    "encrypted_env": {
-      "$ref": "#/$defs/RawRootEncryptedEnv"
+    "env": {
+      "description": "Credentials, each encrypted with `automata encrypt`.",
+      "$ref": "#/$defs/RawRootEnv"
     },
     "image_check": {
+      "description": "Cron schedule for new `:latest` images. Defaults to hourly.",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": null
     },
     "schema_version": {
+      "description": "Optional. Only 2 is valid.",
       "type": "integer",
       "format": "uint8",
+      "default": null,
       "maximum": 2,
       "minimum": 2
     },
     "self_update": {
+      "description": "Install new releases automatically. Defaults to `true`.",
       "type": [
         "boolean",
         "null"
-      ]
+      ],
+      "default": null
     },
     "tunnel": {
+      "description": "Name of the Cloudflare Tunnel. Defaults to `automata`.",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": null
     }
   },
   "additionalProperties": false,
-  "required": [
-    "schema_version"
-  ],
   "$defs": {
     "Auth": {
       "description": "What a dashboard request must carry. There is no implicit open mode: a missing lock fails closed.",
@@ -125,9 +137,20 @@
       "additionalProperties": false
     },
     "RawDashboard": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawDashboardFull"
+        }
+      ]
+    },
+    "RawDashboardFull": {
       "type": "object",
       "properties": {
         "auth": {
+          "description": "Defaults to `password` when DASHBOARD_PASSWORD is set, and `access` otherwise.",
           "anyOf": [
             {
               "$ref": "#/$defs/Auth"
@@ -147,21 +170,34 @@
       "additionalProperties": false
     },
     "RawRepo": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawRepoFull"
+        }
+      ]
+    },
+    "RawRepoFull": {
       "type": "object",
       "properties": {
         "bucket": {
           "type": "string"
         },
         "keep": {
+          "description": "How many daily, weekly and monthly snapshots to keep.",
           "$ref": "#/$defs/Keep"
         },
         "prefix": {
+          "description": "Folder inside the bucket, so several servers can share one.",
           "type": [
             "string",
             "null"
           ]
         },
         "schedule": {
+          "description": "Cron schedule in server time. Defaults to 03:00 daily.",
           "type": [
             "string",
             "null"
@@ -173,16 +209,18 @@
         "bucket"
       ]
     },
-    "RawRootEncryptedEnv": {
+    "RawRootEnv": {
       "type": "object",
       "properties": {
         "CLOUDFLARE_API_TOKEN": {
+          "description": "Cloudflare API token, for routes, Access and backups.",
           "type": [
             "string",
             "null"
           ]
         },
         "DASHBOARD_PASSWORD": {
+          "description": "Password for `dashboard.auth: password`.",
           "type": [
             "string",
             "null"

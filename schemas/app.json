@@ -1,9 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Automata app config",
+  "description": "One app, in `apps/<name>/automata.yml`. An empty file runs the folder's Compose file or\nDockerfile.",
   "type": "object",
   "properties": {
     "backup": {
+      "description": "`true` to back up the app's volumes, or a mapping with options.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawAppBackup"
@@ -14,7 +16,7 @@
       ]
     },
     "encrypted_env": {
-      "description": "Passphrase-encrypted values stored in Git.",
+      "description": "Older form: encrypted values can go in `env`.",
       "type": "object",
       "additionalProperties": {
         "type": "string"
@@ -22,16 +24,19 @@
       "default": {}
     },
     "env": {
+      "description": "Variables for Compose. A value from `automata encrypt` is decrypted on the server.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/RawEnv"
       }
     },
     "image": {
+      "description": "Run this image, with no Compose file or Dockerfile.",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": null
     },
     "jobs": {
       "description": "Recurring jobs managed by the infra repo.",
@@ -39,17 +44,17 @@
         "array",
         "null"
       ],
+      "default": null,
       "items": {
         "$ref": "#/$defs/JobSpec"
       }
     },
     "routes": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/RawRoute"
-      }
+      "description": "Hostnames to publish, each mapped to `port`, `service:port`, or a mapping with access.",
+      "$ref": "#/$defs/RawRoutes"
     },
     "source": {
+      "description": "Deploy from another GitHub repo: `owner/repo`, `owner/repo#branch`, or a mapping.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawSource"
@@ -60,10 +65,12 @@
       ]
     },
     "volumes": {
+      "description": "Volumes for `image`, like `data:/app/data`.",
       "type": [
         "array",
         "null"
       ],
+      "default": null,
       "items": {
         "type": "string"
       }
@@ -71,48 +78,15 @@
   },
   "additionalProperties": false,
   "$defs": {
-    "AccessSpec": {
-      "description": "Desired Cloudflare Access rules.",
-      "type": "object",
-      "properties": {
-        "application_id": {
-          "description": "Existing dedicated Cloudflare Access application to adopt during sync.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "policy": {
-          "description": "Name of a reusable policy from the root access_policies map.",
-          "type": "string"
-        },
-        "protect": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "public_paths": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "policy",
-        "protect"
-      ]
-    },
     "BackupHook": {
       "type": "object",
       "properties": {
         "command": {
+          "description": "Shell command, such as a database dump into a backed up volume.",
           "type": "string"
         },
         "service": {
+          "description": "Compose service to run the command in.",
           "type": "string"
         }
       },
@@ -146,25 +120,31 @@
       "type": "object",
       "properties": {
         "command": {
+          "description": "Executable and arguments, such as `[\"node\", \"task.js\"]`. No shell is added.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "name": {
+          "description": "Unique within the app. Renaming a job starts a new history.",
           "type": "string"
         },
         "paused": {
+          "description": "Keep the job but stop scheduling it.",
           "type": "boolean",
           "default": false
         },
         "schedule": {
+          "description": "Five-field cron expression in server time.",
           "type": "string"
         },
         "service": {
+          "description": "Compose service whose image runs the command. Image and Dockerfile apps have `app`.",
           "type": "string"
         },
         "timeout_seconds": {
+          "description": "Defaults to 300, at most 3600.",
           "type": "integer",
           "format": "uint32",
           "default": 300,
@@ -179,10 +159,71 @@
         "command"
       ]
     },
+    "RawAccess": {
+      "description": "A policy name protects the whole hostname.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawAccessSpec"
+        }
+      ]
+    },
+    "RawAccessSpec": {
+      "type": "object",
+      "properties": {
+        "application_id": {
+          "description": "Existing Cloudflare Access application to adopt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy": {
+          "description": "Name of a reusable policy from the root `access_policies`.",
+          "type": "string"
+        },
+        "protect": {
+          "description": "Paths that need sign-in. Defaults to `/`, the whole hostname.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "public": {
+          "description": "Paths inside them that stay public. `/api/**` is `/api` and everything under it.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "policy"
+      ]
+    },
     "RawAppBackup": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RawBackupOptions"
+        }
+      ]
+    },
+    "RawBackupOptions": {
       "type": "object",
       "properties": {
         "hook": {
+          "description": "A command to run first, such as a database dump.",
           "anyOf": [
             {
               "$ref": "#/$defs/BackupHook"
@@ -193,6 +234,7 @@
           ]
         },
         "mode": {
+          "description": "Defaults to `hook` when there is a hook, and `pause` otherwise.",
           "anyOf": [
             {
               "$ref": "#/$defs/BackupMode"
@@ -203,6 +245,7 @@
           ]
         },
         "schedule": {
+          "description": "Cron schedule in server time.",
           "type": [
             "string",
             "null"
@@ -226,12 +269,13 @@
       ]
     },
     "RawRoute": {
+      "description": "The list form of a route.",
       "type": "object",
       "properties": {
         "access": {
           "anyOf": [
             {
-              "$ref": "#/$defs/AccessSpec"
+              "$ref": "#/$defs/RawAccess"
             },
             {
               "type": "null"
@@ -248,35 +292,68 @@
           "minimum": 0
         },
         "service": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
         "host",
-        "service",
         "port"
       ]
     },
+    "RawRoutes": {
+      "anyOf": [
+        {
+          "description": "Kept in file order.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RawTarget"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RawRoute"
+          }
+        }
+      ]
+    },
     "RawSource": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawSourceFull"
+        }
+      ]
+    },
+    "RawSourceFull": {
       "type": "object",
       "properties": {
         "branch": {
+          "description": "Defaults to `main`.",
           "type": [
             "string",
             "null"
           ]
         },
         "commit": {
+          "description": "Pin to a full commit sha.",
           "type": [
             "string",
             "null"
           ]
         },
         "github": {
+          "description": "`owner/repo`.",
           "type": "string"
         },
         "path": {
+          "description": "Folder of the app inside the repo.",
           "type": [
             "string",
             "null"
@@ -286,6 +363,60 @@
       "additionalProperties": false,
       "required": [
         "github"
+      ]
+    },
+    "RawTarget": {
+      "description": "`3000`, `service:3000`, or a mapping with `to` and `access`.",
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RawTargetFull"
+        }
+      ]
+    },
+    "RawTargetFull": {
+      "type": "object",
+      "properties": {
+        "access": {
+          "description": "Protect the hostname with Cloudflare Access.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawAccess"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "description": "`port` or `service:port`.",
+          "$ref": "#/$defs/RawTo"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "to"
+      ]
+    },
+    "RawTo": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        {
+          "type": "string"
+        }
       ]
     }
   }

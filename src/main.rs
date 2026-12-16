@@ -1,6 +1,7 @@
 mod access;
 mod alerts;
 mod backup;
+mod check;
 mod cli;
 mod commits;
 mod config;
@@ -58,7 +59,7 @@ async fn main() -> Result<()> {
         }
         Some("init") if args.len() == 2 => cli::init(std::path::Path::new(&args[1])),
         Some("check") => {
-            let mut dir = None;
+            let mut target = None;
             let mut require_secrets = false;
             let mut deploy = false;
             for arg in &args[1..] {
@@ -66,11 +67,11 @@ async fn main() -> Result<()> {
                     require_secrets = true;
                 } else if arg == "--deploy" {
                     deploy = true;
-                } else if arg.starts_with('-') || dir.replace(arg).is_some() {
-                    bail!("usage: automata check [infra-dir] [--require-secrets | --deploy]");
+                } else if arg.starts_with('-') || target.replace(arg.clone()).is_some() {
+                    bail!("usage: automata check [infra-dir | owner/repo[#branch]] [--deploy]");
                 }
             }
-            check(dir.map_or(".", String::as_str), require_secrets || deploy, deploy).await
+            check::run(check::Options { target: target.unwrap_or_else(|| ".".into()), require_secrets, deploy }).await
         }
         Some("schema") => {
             let kind = args.get(1).context("usage: automata schema root|app")?;
@@ -148,86 +149,6 @@ async fn serve() -> Result<()> {
     tracing::info!("automata {} watching {}", selfupdate::VERSION, ctx.env.infra);
     reconcile::run(ctx).await;
     Ok(())
-}
-
-/// Read an infra checkout the way the service would and report what it found.
-async fn check(dir: &str, require_secrets: bool, deploy: bool) -> Result<()> {
-    let config = config::load_checked(std::path::Path::new(dir), require_secrets)?;
-    if !require_secrets {
-        println!("Checking configuration only. Use --deploy in the service environment to verify secrets and Compose.");
-    }
-    println!(
-        "dashboard: {} (auth: {:?})",
-        config.dashboard.domain.as_deref().unwrap_or("local only"),
-        config.dashboard.auth
-    );
-    let scratch = deploy.then(Preflight::new).transpose()?;
-    let mut failures = config.invalid.len();
-    for app in &config.apps {
-        if let Some(scratch) = &scratch {
-            let result = async {
-                let target = reconcile::target(&scratch.ctx, app, None).await?;
-                deploy::prepare(&scratch.ctx, app, &target, &scratch.ctx.builds(&app.name).join("check")).await?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            if let Err(error) = result {
-                println!("FAIL {}: {error:#}", app.name);
-                failures += 1;
-                continue;
-            }
-        }
-        let urls: Vec<_> = app.domains.iter().map(|d| d.host.as_str()).collect();
-        let backup =
-            app.backup.as_ref().map(|b| format!(", backup {:?} at {}", b.mode, b.schedule)).unwrap_or_default();
-        println!("ok   {}: {}{backup}", app.name, if urls.is_empty() { "no domains".into() } else { urls.join(", ") });
-    }
-    for (name, e) in &config.invalid {
-        println!("FAIL {name}: {e}");
-    }
-    if failures != 0 {
-        bail!("{failures} app(s) have errors");
-    }
-    Ok(())
-}
-
-/// Private scratch state for the same Compose validation used during deployment.
-struct Preflight {
-    dir: std::path::PathBuf,
-    ctx: std::sync::Arc<ctx::Ctx>,
-}
-
-impl Preflight {
-    fn new() -> Result<Self> {
-        use ring::rand::SecureRandom;
-        use std::os::unix::fs::DirBuilderExt;
-        let mut suffix = [0u8; 12];
-        ring::rand::SystemRandom::new()
-            .fill(&mut suffix)
-            .map_err(|_| anyhow::anyhow!("cannot allocate preflight directory"))?;
-        let dir = std::env::temp_dir().join(format!("automata-check-{}", hex::encode(suffix)));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let env = config::Env {
-            data: dir.clone(),
-            infra: String::new(),
-            github_token: std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()),
-            port: 0,
-            release_repo: String::new(),
-        };
-        match ctx::Ctx::new(env) {
-            Ok(ctx) => Ok(Self { dir, ctx }),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(dir);
-                Err(error)
-            }
-        }
-    }
-}
-
-impl Drop for Preflight {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 async fn update() -> Result<()> {

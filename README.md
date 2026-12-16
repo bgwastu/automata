@@ -10,6 +10,21 @@ The dashboard is read-only. It shows what is running and what needs attention, w
 
 ![Automata dashboard showing a sample app's deployment, resources, and containers](ui/dashboard-demo.png)
 
+## What it looks like
+
+```yaml
+# apps/api/automata.yml
+source: owner/api
+routes:
+  api.example.com: web:8080
+env:
+  LOG_LEVEL: info
+  API_TOKEN: <ciphertext from automata encrypt>
+backup: true
+```
+
+Editors complete these files from their schemas, and a [GitHub check](docs/setup.md#check-every-push) marks mistakes before the server sees them.
+
 ## What it does
 
 - Deploys on push, and follows `:latest` images. A release that does not stay up is replaced by the previous one.
