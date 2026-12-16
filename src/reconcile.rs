@@ -194,9 +194,6 @@ async fn once(ctx: &Arc<Ctx>) -> Pass {
                 continue;
             }
         };
-        if adopt_revision(ctx, app, &target) {
-            ctx.save().await;
-        }
         let now = now_ms();
         let (rev, waiting, needs_history) = ctx.app(&app.name, |s| {
             let gave_up =
@@ -309,24 +306,6 @@ async fn remove_app(ctx: Arc<Ctx>, name: String) -> bool {
             false
         }
     }
-}
-
-/// An app whose files did not change since 0.16 keeps running: record its revision the new way
-/// instead of deploying it again. Returns whether anything changed. Remove after 0.17.
-fn adopt_revision(ctx: &Ctx, app: &App, target: &Target) -> bool {
-    let legacy = revision(target.commit.as_deref(), &app.legacy_hash);
-    ctx.app(&app.name, |s| {
-        let mut changed = false;
-        if let Some(current) = s.current.as_mut().filter(|c| c.rev == legacy) {
-            current.rev = target.rev.clone();
-            changed = true;
-        }
-        if s.failed.as_ref() == Some(&legacy) {
-            s.failed = Some(target.rev.clone());
-            changed = true;
-        }
-        changed
-    })
 }
 
 async fn hold_unverified_access(ctx: &Ctx, config: &Config) {

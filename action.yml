@@ -1,0 +1,38 @@
+name: Check an Automata infra repo
+description: Validate the YAML and Compose files that Automata deploys, before the server sees them.
+inputs:
+  path:
+    description: Folder of the infra repo.
+    default: "."
+  password:
+    description: AUTOMATA_PASSWORD, to also verify that encrypted values decrypt.
+    default: ""
+  token:
+    description: Token that can read the apps' source repos.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        AUTOMATA_PASSWORD: ${{ inputs.password }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        INFRA_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        case $(uname -m) in
+          x86_64) arch=x86_64 ;;
+          aarch64 | arm64) arch=aarch64 ;;
+          *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+        esac
+        url=https://github.com/bgwastu/automata/releases/latest/download/automata-$arch-linux
+        dir=$(mktemp -d)
+        curl -fsSL --retry 3 -o "$dir/automata" "$url"
+        curl -fsSL --retry 3 -o "$dir/automata.sig" "$url.sig"
+        # The release signing key, as in the installer.
+        sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' "$GITHUB_ACTION_PATH/install.sh" > "$dir/release.pem"
+        openssl pkeyutl -verify -pubin -inkey "$dir/release.pem" -rawin \
+          -in "$dir/automata" -sigfile "$dir/automata.sig" > /dev/null
+        chmod +x "$dir/automata"
+        "$dir/automata" --version
+        "$dir/automata" check "$INFRA_PATH"

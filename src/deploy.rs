@@ -79,7 +79,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     let mut touched = false;
     let result = async {
         ctx.log(name, format!("deploying {}", target.rev));
-        let release = prepare(ctx, app, target, &dir).await?;
+        let release = prepare(ctx, app, target, &dir, false).await?;
         // Fetch everything first: a registry or network failure then leaves the app running.
         fetch(ctx, name, &release).await?;
         let mut pending = entry.clone();
@@ -167,7 +167,14 @@ async fn fetch(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
 }
 
 /// Fetch the source into the build folder and write the Compose override and secrets next to it.
-pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -> Result<Release> {
+///
+/// Compose errors can repeat interpolated values, so they are only shown when `check` filled the
+/// secrets with placeholders.
+pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path, show_errors: bool) -> Result<Release> {
+    let explain = |error: anyhow::Error, summary: &str| match show_errors {
+        true => error.context(summary.to_string()),
+        false => anyhow::anyhow!("{summary}"),
+    };
     let src = dir.join("src");
     tokio::fs::create_dir_all(dir).await?;
     for d in [ctx.data().join("builds"), ctx.builds(&app.name), dir.to_path_buf()] {
@@ -212,17 +219,21 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
     write_private(&dir.join("environment.json"), &serde_json::to_vec(&app.env)?).await?;
     let _ = tokio::fs::remove_file(dir.join("override.json")).await;
     let resolved: Value = serde_json::from_str(
-        &docker::output(compose(&app.name, &release, &["config", "--format", "json"])?).await.map_err(|_| {
-            anyhow::anyhow!("Compose configuration could not be resolved; check syntax and required variables")
+        &docker::output(compose(&app.name, &release, &["config", "--format", "json"])?).await.map_err(|e| {
+            explain(e, "Compose configuration could not be resolved; check syntax and required variables")
         })?,
     )?;
     let services = resolved["services"].as_object().context("compose file has no services")?;
     let main = order.into_iter().find(|s| services.contains_key(s)).context("compose file has no services")?;
     let mut routed = std::collections::BTreeSet::new();
+    let names = services.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
     for d in &app.domains {
         let svc = d.service.as_deref().unwrap_or(&main);
+        if d.service.is_none() && services.len() > 1 {
+            bail!("route {}: write service:{}, naming one of {names}", d.host, d.port);
+        }
         if !services.contains_key(svc) {
-            bail!("domain service \"{svc}\" is not in the compose file");
+            bail!("route {}: service \"{svc}\" is not in the compose file, which has {names}", d.host);
         }
         routed.insert(svc.to_string());
     }
@@ -249,7 +260,7 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path) -
     // values can appear in CLI errors, so this check never forwards stderr.
     docker::output(compose(&app.name, &release, &["config", "--quiet"])?)
         .await
-        .map_err(|_| anyhow::anyhow!("merged Compose project is invalid; check the Compose overrides"))?;
+        .map_err(|e| explain(e, "merged Compose project is invalid; check the Compose overrides"))?;
     Ok(release)
 }
 
@@ -320,7 +331,7 @@ async fn compose_file(dir: &Path, app: &App) -> Result<(PathBuf, bool)> {
         tokio::fs::write(&file, image_compose(image, &app.volumes).to_string()).await?;
         return Ok((file, true));
     }
-    for f in ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"] {
+    for f in crate::config::COMPOSE_FILES {
         if tokio::fs::try_exists(dir.join(f)).await? {
             return Ok((dir.join(f), false));
         }

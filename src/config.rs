@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 
 use crate::operations::{JOB_LIMIT, JobSpec};
@@ -162,8 +163,6 @@ pub struct App {
     /// Revision of everything that changes what runs. Jobs, backup and Access settings are left
     /// out, so changing them does not redeploy the app.
     pub hash: String,
-    /// The revision 0.16 computed, so upgrading does not redeploy every app. Remove after 0.17.
-    pub legacy_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,7 +218,9 @@ pub struct AppBackup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackupHook {
+    /// Compose service to run the command in.
     pub service: String,
+    /// Shell command, such as a database dump into a backed up volume.
     pub command: String,
 }
 
@@ -236,31 +237,42 @@ pub enum BackupMode {
     Live,
 }
 
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Settings for the server, in the root `automata.yml`.
+#[derive(JsonSchema, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 #[schemars(title = "Automata root config")]
 struct RawRoot {
-    #[schemars(required, with = "u8", range(min = 2, max = 2))]
+    /// Optional. Only 2 is valid.
+    #[schemars(with = "u8", range(min = 2, max = 2))]
     schema_version: Option<u8>,
+    /// Publish the dashboard: a hostname, or a hostname and sign-in method.
     dashboard: Option<RawDashboard>,
+    /// Name of the Cloudflare Tunnel. Defaults to `automata`.
     tunnel: Option<String>,
+    /// Back up to Cloudflare R2: a bucket name, or a bucket with options.
     backup: Option<RawRepo>,
+    /// Cron schedule for new `:latest` images. Defaults to hourly.
     image_check: Option<String>,
+    /// Cron schedule for removing unused images and build cache, or `false`.
     cleanup: Option<RawSchedule>,
+    /// Install new releases automatically. Defaults to `true`.
     self_update: Option<bool>,
+    /// Needed only when the Cloudflare token can see several accounts.
     cloudflare_account: Option<String>,
     /// Names mapped to reusable Cloudflare Access Allow policy UUIDs.
-    #[serde(default)]
     access_policies: BTreeMap<String, String>,
-    #[serde(default)]
-    encrypted_env: RawRootEncryptedEnv,
+    /// Credentials, each encrypted with `automata encrypt`.
+    #[serde(alias = "encrypted_env")]
+    env: RawRootEnv,
 }
 
 #[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct RawRootEncryptedEnv {
+struct RawRootEnv {
+    /// Cloudflare API token, for routes, Access and backups.
     #[serde(rename = "CLOUDFLARE_API_TOKEN")]
     cloudflare_token: Option<String>,
+    /// Password for `dashboard.auth: password`.
     #[serde(rename = "DASHBOARD_PASSWORD")]
     dashboard_password: Option<String>,
     /// Webhook that receives alerts as JSON. Slack and Discord webhook URLs work.
@@ -277,10 +289,41 @@ pub fn schema(kind: &str) -> Result<schemars::Schema> {
     })
 }
 
+/// Read a mapping behind a shorthand, keeping its own error messages.
+fn full<T: serde::de::DeserializeOwned, E: serde::de::Error>(value: Value) -> std::result::Result<T, E> {
+    serde_yaml_ng::from_value(value).map_err(E::custom)
+}
+
+/// A setting written either as one value or as a mapping.
+macro_rules! shorthand {
+    ($name:ident, $expected:literal, $($pattern:pat => $result:expr),+) => {
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+                match Value::deserialize(deserializer)? {
+                    $($pattern => $result,)+
+                    _ => Err(serde::de::Error::custom($expected)),
+                }
+            }
+        }
+    };
+}
+
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawDashboard {
+    Domain(String),
+    Full(RawDashboardFull),
+}
+
+shorthand!(RawDashboard, "dashboard is a hostname, or a mapping with domain and auth",
+    Value::String(domain) => Ok(Self::Domain(domain)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
+
 #[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct RawDashboard {
+struct RawDashboardFull {
     domain: Option<String>,
+    /// Defaults to `password` when DASHBOARD_PASSWORD is set, and `access` otherwise.
     auth: Option<Auth>,
 }
 
@@ -291,30 +334,49 @@ enum RawSchedule {
     Cron(String),
 }
 
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawRepo {
+    Bucket(String),
+    Full(RawRepoFull),
+}
+
+shorthand!(RawRepo, "backup is a bucket name, or a mapping with bucket, prefix, schedule and keep",
+    Value::String(bucket) => Ok(Self::Bucket(bucket)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
+
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRepo {
+struct RawRepoFull {
     bucket: String,
+    /// Folder inside the bucket, so several servers can share one.
     prefix: Option<String>,
+    /// Cron schedule in server time. Defaults to 03:00 daily.
     schedule: Option<String>,
+    /// How many daily, weekly and monthly snapshots to keep.
     #[serde(default)]
     keep: Keep,
 }
 
+/// One app, in `apps/<name>/automata.yml`. An empty file runs the folder's Compose file or
+/// Dockerfile.
 #[derive(JsonSchema, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 #[schemars(title = "Automata app config")]
 struct RawApp {
+    /// Deploy from another GitHub repo: `owner/repo`, `owner/repo#branch`, or a mapping.
     source: Option<RawSource>,
+    /// Run this image, with no Compose file or Dockerfile.
     image: Option<String>,
+    /// Volumes for `image`, like `data:/app/data`.
     volumes: Option<Vec<String>>,
-    #[serde(default)]
-    routes: Vec<RawRoute>,
-    #[serde(default)]
+    /// Hostnames to publish, each mapped to `port`, `service:port`, or a mapping with access.
+    routes: RawRoutes,
+    /// Variables for Compose. A value from `automata encrypt` is decrypted on the server.
     env: BTreeMap<String, RawEnv>,
-    /// Passphrase-encrypted values stored in Git.
-    #[serde(default)]
+    /// Older form: encrypted values can go in `env`.
     encrypted_env: BTreeMap<String, String>,
+    /// `true` to back up the app's volumes, or a mapping with options.
     backup: Option<RawAppBackup>,
     /// Recurring jobs managed by the infra repo.
     jobs: Option<Vec<JobSpec>>,
@@ -328,62 +390,177 @@ enum RawEnv {
     Number(#[schemars(with = "f64")] serde_yaml_ng::Number),
 }
 
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawRoutes {
+    /// Kept in file order.
+    Map(#[schemars(with = "BTreeMap<String, RawTarget>")] Vec<(String, RawTarget)>),
+    List(Vec<RawRoute>),
+}
+
+impl Default for RawRoutes {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+shorthand!(RawRoutes, "routes maps each hostname to a port or service:port",
+    Value::Null => Ok(Self::default()),
+    value @ Value::Sequence(_) => full(value).map(Self::List),
+    Value::Mapping(map) => map
+        .into_iter()
+        .map(|(host, target)| {
+            let host: String = full(host)?;
+            let target = serde_yaml_ng::from_value(target)
+                .map_err(|e| serde::de::Error::custom(format!("route {host}: {e}")))?;
+            Ok((host, target))
+        })
+        .collect::<std::result::Result<_, D::Error>>()
+        .map(Self::Map));
+
+/// `3000`, `service:3000`, or a mapping with `to` and `access`.
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawTarget {
+    Port(u16),
+    Service(String),
+    Full(RawTargetFull),
+}
+
+shorthand!(RawTarget, "a route is a port, service:port, or a mapping with to and access",
+    value @ Value::Number(_) => full(value).map(Self::Port),
+    Value::String(target) => Ok(Self::Service(target)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTargetFull {
+    /// `port` or `service:port`.
+    to: RawTo,
+    /// Protect the hostname with Cloudflare Access.
+    access: Option<RawAccess>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(untagged)]
+enum RawTo {
+    Port(u16),
+    Service(String),
+}
+
+/// The list form of a route.
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRoute {
     host: String,
-    service: String,
+    service: Option<String>,
     port: u16,
-    access: Option<RawAccessSpec>,
+    access: Option<RawAccess>,
 }
 
-/// Desired Cloudflare Access rules.
+/// A policy name protects the whole hostname.
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawAccess {
+    Policy(String),
+    Full(RawAccessSpec),
+}
+
+shorthand!(RawAccess, "access is a policy name, or a mapping with policy, protect and public",
+    Value::String(policy) => Ok(Self::Policy(policy)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
+
 #[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields, rename = "AccessSpec")]
+#[serde(deny_unknown_fields)]
 struct RawAccessSpec {
-    /// Name of a reusable policy from the root access_policies map.
+    /// Name of a reusable policy from the root `access_policies`.
     policy: String,
-    protect: Vec<String>,
+    /// Paths that need sign-in. Defaults to `/`, the whole hostname.
     #[serde(default)]
-    public_paths: Vec<String>,
-    /// Existing dedicated Cloudflare Access application to adopt during sync.
+    protect: Option<Vec<String>>,
+    /// Paths inside them that stay public. `/api/**` is `/api` and everything under it.
+    #[serde(default, alias = "public_paths")]
+    public: Vec<String>,
+    /// Existing Cloudflare Access application to adopt.
     application_id: Option<String>,
 }
 
-impl RawAccessSpec {
+impl RawAccess {
     fn resolve(self, policies: &BTreeMap<String, String>) -> Result<AccessSpec> {
+        let spec = match self {
+            Self::Policy(policy) => RawAccessSpec { policy, protect: None, public: Vec::new(), application_id: None },
+            Self::Full(spec) => spec,
+        };
         let id =
-            policies.get(&self.policy).with_context(|| format!("unknown access_policies entry {:?}", self.policy))?;
+            policies.get(&spec.policy).with_context(|| format!("unknown access_policies entry {:?}", spec.policy))?;
+        let public_paths = spec
+            .public
+            .into_iter()
+            .flat_map(|path| match path.strip_suffix("/**") {
+                Some(base) => vec![base.to_string(), format!("{base}/*")],
+                None => vec![path],
+            })
+            .collect();
         let mut policy = AccessSpec {
             policy_id: id.to_ascii_lowercase(),
-            protect: self.protect,
-            public_paths: self.public_paths,
-            application_id: self.application_id,
+            protect: spec.protect.unwrap_or_else(|| vec!["/".into()]),
+            public_paths,
+            application_id: spec.application_id,
         };
         validate_access(&mut policy)?;
         Ok(policy)
     }
 }
 
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSource {
-    github: String,
-    branch: Option<String>,
-    commit: Option<String>,
-    path: Option<String>,
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawSource {
+    Repo(String),
+    Full(RawSourceFull),
 }
+
+shorthand!(RawSource, "source is owner/repo, owner/repo#branch, or a mapping with github",
+    Value::String(repo) => Ok(Self::Repo(repo)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAppBackup {
+struct RawSourceFull {
+    /// `owner/repo`.
+    github: String,
+    /// Defaults to `main`.
+    branch: Option<String>,
+    /// Pin to a full commit sha.
+    commit: Option<String>,
+    /// Folder of the app inside the repo.
+    path: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+enum RawAppBackup {
+    On(bool),
+    Full(RawBackupOptions),
+}
+
+shorthand!(RawAppBackup, "backup is true, or a mapping with schedule, mode and hook",
+    Value::Bool(on) => Ok(Self::On(on)),
+    value @ Value::Mapping(_) => full(value).map(Self::Full));
+
+#[derive(JsonSchema, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawBackupOptions {
+    /// Cron schedule in server time.
     schedule: Option<String>,
+    /// Defaults to `hook` when there is a hook, and `pause` otherwise.
     mode: Option<BackupMode>,
+    /// A command to run first, such as a database dump.
     hook: Option<BackupHook>,
 }
 
 const DEFAULT_BACKUP: &str = "0 3 * * *";
 const DEFAULT_CLEANUP: &str = "0 4 * * 0";
+pub const COMPOSE_FILES: [&str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 
 pub fn load(root: &Path) -> Result<Config> {
     load_with(root, true)
@@ -411,30 +588,31 @@ fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
     let raw: RawRoot = yaml(&root.join("automata.yml"))?
         .context("automata.yml is missing or empty, so this is not an Automata infra directory")?;
     match raw.schema_version {
-        Some(2) => {}
-        Some(1) => bail!("schema_version 1 is no longer supported; upgrade the infra repo to schema_version: 2"),
-        _ => bail!("set schema_version: 2 in automata.yml"),
+        None | Some(2) => {}
+        Some(1) => bail!("schema_version 1 is no longer supported"),
+        Some(version) => bail!("schema_version {version} is newer than this release understands"),
     }
     for (name, id) in &raw.access_policies {
         anyhow::ensure!(access_uuid(id), "access_policies.{name} must be a Cloudflare Access policy UUID");
     }
     let mut secrets = Secrets::default();
-    let password_declared = raw.encrypted_env.dashboard_password.is_some();
+    let password_declared = raw.env.dashboard_password.is_some();
     for (key, declared, destination) in [
-        ("CLOUDFLARE_API_TOKEN", raw.encrypted_env.cloudflare_token, &mut secrets.cloudflare_token),
-        ("DASHBOARD_PASSWORD", raw.encrypted_env.dashboard_password, &mut secrets.password),
-        ("NOTIFY_WEBHOOK_URL", raw.encrypted_env.notify_url, &mut secrets.notify_url),
+        ("CLOUDFLARE_API_TOKEN", raw.env.cloudflare_token, &mut secrets.cloudflare_token),
+        ("DASHBOARD_PASSWORD", raw.env.dashboard_password, &mut secrets.password),
+        ("NOTIFY_WEBHOOK_URL", raw.env.notify_url, &mut secrets.notify_url),
     ] {
         if let Some(value) = declared {
-            *destination =
-                crate::secrets::read_encrypted(&value, decrypt).with_context(|| format!("encrypted_env.{key}"))?;
-            anyhow::ensure!(destination.as_deref() != Some(""), "encrypted_env.{key} must not be empty");
+            *destination = crate::secrets::read_encrypted(&value, decrypt).with_context(|| {
+                format!("env.{key} must be a value from `automata encrypt`, or could not be decrypted")
+            })?;
+            anyhow::ensure!(destination.as_deref() != Some(""), "env.{key} must not be empty");
         }
     }
     if let Some(url) = &secrets.notify_url {
         anyhow::ensure!(
             url.trim().starts_with("https://") || url.trim().starts_with("http://"),
-            "encrypted_env.NOTIFY_WEBHOOK_URL must be an http or https URL"
+            "env.NOTIFY_WEBHOOK_URL must be an http or https URL"
         );
     }
     let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
@@ -450,6 +628,10 @@ fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
     let backup = raw
         .backup
         .map(|b| -> Result<_> {
+            let b = match b {
+                RawRepo::Bucket(bucket) => RawRepoFull { bucket, prefix: None, schedule: None, keep: Keep::default() },
+                RawRepo::Full(full) => full,
+            };
             let schedule = b.schedule.unwrap_or_else(|| DEFAULT_BACKUP.into());
             sched::parse(&schedule).context("backup.schedule")?;
             let n = &b.bucket;
@@ -466,13 +648,17 @@ fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
         })
         .transpose()?;
 
-    let dash = raw.dashboard.unwrap_or_default();
+    let dash = match raw.dashboard {
+        None => RawDashboardFull::default(),
+        Some(RawDashboard::Domain(domain)) => RawDashboardFull { domain: Some(domain), auth: None },
+        Some(RawDashboard::Full(full)) => full,
+    };
     if let Some(d) = &dash.domain {
         check_host(d, false).context("dashboard.domain")?;
     }
     let auth = dash.auth.unwrap_or(if password_declared { Auth::Password } else { Auth::Access });
     if auth == Auth::Password && decrypt && secrets.password.is_none() {
-        bail!("dashboard.auth is password, so set encrypted_env.DASHBOARD_PASSWORD in the root automata.yml");
+        bail!("dashboard.auth is password, so set env.DASHBOARD_PASSWORD in the root automata.yml");
     }
 
     let mut config = Config {
@@ -566,8 +752,12 @@ fn load_app(
         bail!("the name automata is reserved");
     }
     let raw: RawApp = yaml(&dir.join("automata.yml"))?.unwrap_or_default();
-    let backup = raw
-        .backup
+    let backup = match raw.backup {
+        None | Some(RawAppBackup::On(false)) => None,
+        Some(RawAppBackup::On(true)) => Some(RawBackupOptions::default()),
+        Some(RawAppBackup::Full(options)) => Some(options),
+    };
+    let backup = backup
         .map(|o| -> Result<_> {
             let repo = config.backup.as_ref().context("backup is on but the root automata.yml has no backup.bucket")?;
             if let Some(hook) = &o.hook {
@@ -576,7 +766,7 @@ fn load_app(
                     "backup.hook needs a service and command"
                 );
             }
-            let mode = o.mode.unwrap_or(BackupMode::Pause);
+            let mode = o.mode.unwrap_or(if o.hook.is_some() { BackupMode::Hook } else { BackupMode::Pause });
             match (mode, &o.hook) {
                 (BackupMode::Hook, None) => bail!("backup.mode hook needs backup.hook"),
                 (BackupMode::Pause | BackupMode::Live, Some(_)) => bail!("backup.hook requires backup.mode: hook"),
@@ -587,12 +777,27 @@ fn load_app(
             Ok(AppBackup { schedule, mode, hook: o.hook })
         })
         .transpose()?;
-    let source = raw.source.map(|s| Source {
-        github: s.github,
-        branch: s.branch.unwrap_or_else(|| "main".into()),
-        commit: s.commit,
-        path: s.path.unwrap_or_else(|| ".".into()),
+    let source = raw.source.map(|source| -> Result<_> {
+        let source = match source {
+            RawSource::Full(full) => full,
+            RawSource::Repo(repo) => {
+                let (github, branch) = match repo.split_once('#') {
+                    Some((github, branch)) => (github.to_string(), Some(branch.to_string())),
+                    None => (repo, None),
+                };
+                RawSourceFull { github, branch, commit: None, path: None }
+            }
+        };
+        let valid = source.github.split('/').count() == 2 && source.github.split('/').all(|part| !part.is_empty());
+        anyhow::ensure!(valid, "source must name a repo like owner/repo, not {:?}", source.github);
+        Ok(Source {
+            github: source.github,
+            branch: source.branch.unwrap_or_else(|| "main".into()),
+            commit: source.commit,
+            path: source.path.unwrap_or_else(|| ".".into()),
+        })
     });
+    let source = source.transpose()?;
     if let Some(c) = source.as_ref().and_then(|s| s.commit.as_ref())
         && (c.len() != 40 || !c.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -605,8 +810,7 @@ fn load_app(
         if source.is_some() {
             bail!("use either image or source, not both");
         }
-        let files = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml", "Dockerfile"];
-        if let Some(f) = files.iter().find(|f| dir.join(f).exists()) {
+        if let Some(f) = COMPOSE_FILES.iter().chain(&["Dockerfile"]).find(|f| dir.join(f).exists()) {
             bail!("image is set, so remove {f} or drop image");
         }
     }
@@ -623,11 +827,34 @@ fn load_app(
             bail!("volume {v:?} must look like name:/path/in/container");
         }
     }
+    // Automata names the one service it generates for an image or a lone Dockerfile `app`.
+    let generated = raw.image.is_some()
+        || (source.is_none() && !COMPOSE_FILES.iter().any(|f| dir.join(f).exists()) && dir.join("Dockerfile").exists());
+    let routes = match raw.routes {
+        RawRoutes::List(routes) => {
+            routes.into_iter().map(|r| Ok((r.host, r.service, r.port, r.access))).collect::<Result<Vec<_>>>()?
+        }
+        RawRoutes::Map(routes) => routes
+            .into_iter()
+            .map(|(host, target)| {
+                let (to, access) = match target {
+                    RawTarget::Port(port) => (RawTo::Port(port), None),
+                    RawTarget::Service(text) => (RawTo::Service(text), None),
+                    RawTarget::Full(full) => (full.to, full.access),
+                };
+                let (service, port) = match to {
+                    RawTo::Port(port) => (None, port),
+                    RawTo::Service(text) => parse_target(&text).with_context(|| format!("route {host}"))?,
+                };
+                Ok((host, service, port, access))
+            })
+            .collect::<Result<_>>()?,
+    };
     let mut domains = vec![];
     let mut access = BTreeMap::new();
-    for RawRoute { host, service, port, access: policy } in raw.routes {
+    for (host, service, port, policy) in routes {
         anyhow::ensure!(port != 0, "route {host} needs a nonzero port");
-        anyhow::ensure!(!service.trim().is_empty(), "route {host} needs a service");
+        anyhow::ensure!(service.as_deref().is_none_or(|s| !s.trim().is_empty()), "route {host} needs a service");
         check_host(&host, true).context("routes")?;
         if domains.iter().any(|d: &Domain| d.host == host) {
             bail!("duplicate domain {host}");
@@ -637,32 +864,30 @@ fn load_app(
             let policy = policy.resolve(access_policies).with_context(|| format!("{host} access"))?;
             access.insert(host.clone(), policy);
         }
-        domains.push(Domain { host, port, service: Some(service) });
+        let service = service.or_else(|| generated.then(|| "app".into()));
+        domains.push(Domain { host, port, service });
     }
-    for key in raw.encrypted_env.keys() {
-        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in encrypted_env: {key:?}");
-        anyhow::ensure!(!raw.env.contains_key(key), "{key} is declared more than once");
+    let mut plain = BTreeMap::new();
+    let mut encrypted = raw.encrypted_env;
+    for key in raw.env.keys().chain(encrypted.keys()) {
+        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name: {key:?}");
     }
-    for key in raw.env.keys() {
-        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in env: {key:?}");
+    for (key, value) in raw.env {
+        anyhow::ensure!(!encrypted.contains_key(&key), "{key} is declared more than once");
+        let value = match value {
+            RawEnv::String(s) => s,
+            RawEnv::Bool(b) => b.to_string(),
+            RawEnv::Number(n) => n.to_string(),
+        };
+        if crate::secrets::is_encrypted(&value) {
+            encrypted.insert(key, value);
+        } else {
+            anyhow::ensure!(!value.contains('\0'), "env.{key} contains a NUL byte");
+            plain.insert(key, value);
+        }
     }
-    let plain: BTreeMap<_, _> = raw
-        .env
-        .into_iter()
-        .map(|(key, value)| {
-            let value = match value {
-                RawEnv::String(s) => s,
-                RawEnv::Bool(b) => b.to_string(),
-                RawEnv::Number(n) => n.to_string(),
-            };
-            (key, value)
-        })
-        .collect();
-    for (key, ciphertext) in &raw.encrypted_env {
-        crate::secrets::read_encrypted(ciphertext, decrypt).with_context(|| format!("encrypted_env.{key}"))?;
-    }
-    for (key, value) in &plain {
-        anyhow::ensure!(!value.contains('\0'), "env.{key} contains a NUL byte");
+    for (key, ciphertext) in &encrypted {
+        crate::secrets::read_encrypted(ciphertext, decrypt).with_context(|| format!("env.{key}"))?;
     }
     let mut jobs = raw.jobs.unwrap_or_default();
     anyhow::ensure!(jobs.len() <= JOB_LIMIT, "an app can define at most {JOB_LIMIT} jobs");
@@ -672,15 +897,14 @@ fn load_app(
         job.validate().with_context(|| label)?;
         anyhow::ensure!(names.insert(job.name.clone()), "duplicate job name {:?}", job.name);
     }
-    let env = Environment { plain, encrypted: raw.encrypted_env };
+    let env = Environment { plain, encrypted };
 
-    let (mut hash, mut legacy) = hash_dir(dir)?;
+    let mut hash = hash_dir(dir)?;
     let deployed = serde_json::json!({
         "source": source, "image": raw.image, "volumes": volumes, "routes": domains, "env": env,
     });
     hash.update(b"automata-deploy-2");
     hash.update(serde_json::to_vec(&deployed)?);
-    legacy.update(b"automata-schema-2");
     Ok(App {
         name: name.into(),
         dir: dir.into(),
@@ -693,7 +917,6 @@ fn load_app(
         backup,
         jobs,
         hash: hex::encode(hash.finalize()),
-        legacy_hash: hex::encode(legacy.finalize()),
     })
 }
 
@@ -765,26 +988,32 @@ fn check_host(host: &str, wildcard: bool) -> Result<()> {
     Ok(())
 }
 
-/// Hashes of the app folder: without the app's `automata.yml`, whose settings are hashed
-/// separately, and with every file as 0.16 did.
-fn hash_dir(dir: &Path) -> Result<(Sha256, Sha256)> {
-    let (mut files, mut all) = (Sha256::new(), Sha256::new());
+/// Hash of the app folder without its `automata.yml`, whose settings are hashed separately.
+fn hash_dir(dir: &Path) -> Result<Sha256> {
+    let mut hash = Sha256::new();
     for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path().strip_prefix(dir)?;
-        let bytes = std::fs::read(entry.path())?;
-        for (hash, include) in [(&mut files, path != Path::new("automata.yml")), (&mut all, true)] {
-            if include {
-                hash.update(path.to_string_lossy().as_bytes());
-                hash.update([0]);
-                hash.update(&bytes);
-            }
+        if path != Path::new("automata.yml") {
+            hash.update(path.to_string_lossy().as_bytes());
+            hash.update([0]);
+            hash.update(std::fs::read(entry.path())?);
         }
     }
-    Ok((files, all))
+    Ok(hash)
+}
+
+/// `port` or `service:port`.
+fn parse_target(text: &str) -> Result<(Option<String>, u16)> {
+    let (service, port) = match text.rsplit_once(':') {
+        Some((service, port)) => (Some(service.to_string()), port),
+        None => (None, text),
+    };
+    let port = port.parse().ok().with_context(|| format!("{text:?} must be a port or service:port"))?;
+    Ok((service, port))
 }
 
 fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -796,10 +1025,16 @@ fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if text.trim().is_empty() {
         return Ok(None);
     }
+    // A file holding only comments says nothing either.
+    if serde_yaml_ng::from_str::<Value>(&text).is_ok_and(|value| value.is_null()) {
+        return Ok(None);
+    }
     let shown = path.components().rev().take(2).collect::<Vec<_>>();
     let shown: PathBuf = shown.into_iter().rev().collect();
-    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text)
-        .and_then(serde_yaml_ng::from_value)
+    // Reading as a plain value first rejects repeated keys; reading the text again into the type
+    // keeps line numbers in its errors.
+    serde_yaml_ng::from_str::<Value>(&text)
+        .and_then(|_| serde_yaml_ng::from_str(&text))
         .map(Some)
         .with_context(|| shown.display().to_string())
 }
@@ -854,8 +1089,10 @@ mod tests {
         for (root, error) in [
             (None, "missing or empty"),
             (Some(""), "missing or empty"),
-            (Some("self_update: false\n"), "set schema_version: 2"),
+            (Some("# nothing yet\n"), "missing or empty"),
+            (Some("image: alpine\n"), "unknown field"),
             (Some("schema_version: 1\n"), "no longer supported"),
+            (Some("schema_version: 3\n"), "newer than this release"),
         ] {
             let dir = tempdir::Dir::new();
             if let Some(root) = root {
@@ -962,19 +1199,67 @@ mod tests {
 
     #[test]
     fn only_settings_that_change_what_runs_change_the_revision() {
-        let root = "backup: {bucket: bkp}\n";
+        let root = "backup: bkp\n";
         let app = "image: alpine\nenv: {A: one}\n";
         let load = |text: &str| {
             let (_d, c) = infra(&[("automata.yml", root), ("apps/web/automata.yml", text)]);
-            (c.apps[0].hash.clone(), c.apps[0].legacy_hash.clone())
+            c.apps[0].hash.clone()
         };
-        let (hash, legacy) = load(app);
+        let hash = load(app);
         let job = "jobs: [{name: j, service: app, schedule: '0 * * * *', command: [ls]}]\n";
-        let (with_job, legacy_with_job) = load(&format!("{app}{job}backup: {{}}\n"));
-        assert_eq!(hash, with_job);
-        assert_ne!(legacy, legacy_with_job);
-        assert_ne!(hash, load("image: alpine\nenv: {A: two}\n").0);
-        assert_ne!(hash, load("image: alpine:3\nenv: {A: one}\n").0);
+        assert_eq!(hash, load(&format!("{app}{job}backup: true\n")));
+        assert_ne!(hash, load("image: alpine\nenv: {A: two}\n"));
+        assert_ne!(hash, load("image: alpine:3\nenv: {A: one}\n"));
+    }
+
+    #[test]
+    fn short_forms_mean_the_same_as_long_ones() {
+        let id = "abcdabcd-1111-2222-3333-123456789abc";
+        let secret = crate::secrets::encrypt_with("v", "a test passphrase".to_string().into(), 4).unwrap();
+        let long_root = format!(
+            "dashboard: {{domain: a.example.com, auth: access}}\nbackup: {{bucket: bkp}}\naccess_policies: {{me: {id}}}\n"
+        );
+        let short_root = format!("dashboard: a.example.com\nbackup: bkp\naccess_policies: {{me: {id}}}\n");
+        let long = format!(
+            "source: {{github: o/r, branch: dev}}\nbackup: {{}}\nenv: {{PORT: 80}}\nencrypted_env: {{KEY: {secret}}}\n\
+             routes:\n  - {{host: w.example.com, service: web, port: 80, access: {{policy: me, protect: [/], public_paths: [/api, '/api/*']}}}}\n  - {{host: b.example.com, service: api, port: 81}}\n"
+        );
+        let short = format!(
+            "source: o/r#dev\nbackup: true\nenv: {{PORT: 80, KEY: {secret}}}\n\
+             routes:\n  w.example.com: {{to: 'web:80', access: {{policy: me, public: ['/api/**']}}}}\n  b.example.com: api:81\n"
+        );
+        let load = |root: &str, app: &str| {
+            let dir = tempdir::Dir::new();
+            write(&dir.0, &[("automata.yml", root), ("apps/web/automata.yml", app)]);
+            let config = super::load_checked(&dir.0, false).unwrap();
+            assert!(config.invalid.is_empty(), "{:?}", config.invalid);
+            let app = config.apps[0].clone();
+            (config.dashboard, config.backup, app.hash, app.domains, app.access, app.backup, app.env.encrypted)
+        };
+        let (long, short) = (load(&long_root, &long), load(&short_root, &short));
+        assert_eq!(long.6.keys().collect::<Vec<_>>(), ["KEY"]);
+        assert!(long == short, "{long:#?} {short:#?}");
+
+        // A bare policy name protects the whole hostname, and a bare port serves a generated app.
+        let app = "image: nginx\nroutes:\n  w.example.com: {to: 80, access: me}\n  b.example.com: 81\n";
+        let (_d, c) = infra(&[("automata.yml", &short_root), ("apps/web/automata.yml", app)]);
+        assert_eq!(c.apps[0].access["w.example.com"].protect, ["/"]);
+        assert!(c.apps[0].domains.iter().all(|d| d.service.as_deref() == Some("app")));
+        assert_eq!(c.apps[0].domains[0].host, "w.example.com", "file order is kept");
+    }
+
+    #[test]
+    fn mistakes_name_the_line_and_what_was_expected() {
+        for (app, expected) in [
+            ("image: a\nroutes:\n  w.example.com: web\n", "must be a port or service:port"),
+            ("image: a\nroutes:\n  w.example.com: {to: 80, acces: me}\n", "unknown field `acces`"),
+            ("image: a\nbackup: yes please\n", "backup is true, or a mapping"),
+            ("source: myrepo\n", "owner/repo"),
+            ("image: a\nenvs: {}\n", "line 2"),
+        ] {
+            let (_d, c) = infra(&[("apps/web/automata.yml", app)]);
+            assert!(c.invalid["web"].contains(expected), "{app}: {}", c.invalid["web"]);
+        }
     }
 
     #[test]
@@ -1018,7 +1303,8 @@ mod tests {
         assert_eq!((backup("a").mode, backup("a").schedule.as_str()), (BackupMode::Pause, "0 2 * * *"));
         assert_eq!(backup("b").hook.unwrap().service, "db");
         assert_eq!(backup("c").mode, BackupMode::Live);
-        assert_eq!(c.invalid.keys().collect::<Vec<_>>(), ["d", "e", "f"]);
+        assert_eq!(backup("f").mode, BackupMode::Hook, "a hook implies the mode");
+        assert_eq!(c.invalid.keys().collect::<Vec<_>>(), ["d", "e"]);
     }
 
     #[test]
