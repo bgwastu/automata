@@ -1,3 +1,6 @@
+//! Metric samples in SQLite. Host rows have an empty `app`. The `service` and `container` columns
+//! are unused and stay empty, so databases written by 0.16 keep working.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -5,7 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use super::{DAY, Event, FIVE_MINUTES, INTERVAL, LIVE_INTERVAL, Point, Reading, Report, Row, Target};
+use super::{DAY, FIVE_MINUTES, INTERVAL, Point, Reading, Report, Row};
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS metrics (
@@ -15,18 +18,28 @@ const SCHEMA: &str = "
       PRIMARY KEY (resolution, app, service, container, at)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS metrics_expiry ON metrics (resolution, at);
-    CREATE TABLE IF NOT EXISTS batches (at INTEGER PRIMARY KEY, docker_ok INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS restarts (
-      at INTEGER NOT NULL, app TEXT NOT NULL, service TEXT NOT NULL,
-      container TEXT NOT NULL, label TEXT NOT NULL,
-      PRIMARY KEY (at, app, service, container)
-    ) WITHOUT ROWID;";
+    CREATE TABLE IF NOT EXISTS batches (at INTEGER PRIMARY KEY, docker_ok INTEGER NOT NULL);";
+
+/// Delete what 0.16 collected and nothing reads anymore, and give the space back.
+pub fn drop_unused(path: &Path) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    db.execute_batch(SCHEMA)?;
+    let removed = db.execute("DELETE FROM metrics WHERE resolution < ?1 OR service != ''", [INTERVAL])?;
+    db.execute_batch("DROP TABLE IF EXISTS restarts")?;
+    if removed > 0 {
+        db.execute_batch("VACUUM")?;
+    }
+    Ok(())
+}
 
 pub fn write(
     path: &Path,
     at: i64,
-    rows: BTreeMap<Target, Reading>,
-    events: Vec<Event>,
+    rows: BTreeMap<String, Reading>,
     docker_ok: bool,
     rollup: Option<i64>,
 ) -> Result<()> {
@@ -37,15 +50,12 @@ pub fn write(
     tx.execute_batch(SCHEMA)?;
     tx.execute("INSERT OR REPLACE INTO batches VALUES (?1, ?2)", params![at, docker_ok])?;
     {
-        let mut insert =
-            tx.prepare("INSERT OR REPLACE INTO metrics VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?;
-        for (target, value) in rows {
+        let mut insert = tx.prepare("INSERT OR REPLACE INTO metrics VALUES (?1,?2,?3,'','',?4,?5,?6,?7,?8,?9,?10)")?;
+        for (app, value) in rows {
             insert.execute(params![
-                LIVE_INTERVAL,
+                INTERVAL,
                 at,
-                target.app,
-                target.service,
-                target.container,
+                app,
                 value.cpu,
                 value.memory,
                 value.memory_limit,
@@ -56,39 +66,21 @@ pub fn write(
             ])?;
         }
     }
-    // Refresh the current archive bucket so historical views also include recent readings.
-    let bucket = at.div_euclid(INTERVAL) * INTERVAL;
-    tx.execute(
-        "INSERT OR REPLACE INTO metrics
-         SELECT ?1, ?3, app, service, container, avg(cpu), avg(memory), avg(memory_limit),
-           avg(disk), avg(disk_limit), avg(rx), avg(tx)
-         FROM metrics WHERE resolution = ?2 AND at >= ?3 AND at <= ?4
-         GROUP BY app, service, container",
-        params![INTERVAL, LIVE_INTERVAL, bucket, at],
-    )?;
-    for event in events {
-        tx.execute(
-            "INSERT OR REPLACE INTO restarts VALUES (?1,?2,?3,?4,?5)",
-            params![event.at, event.app, event.service, event.container, event.label],
-        )?;
-    }
     if let Some(since) = rollup {
         // Only roll up completed buckets. Start on a full boundary when reopening the database.
         let since = (since + FIVE_MINUTES - 1).div_euclid(FIVE_MINUTES) * FIVE_MINUTES;
         let until = at.div_euclid(FIVE_MINUTES) * FIVE_MINUTES;
         tx.execute(
             "INSERT OR REPLACE INTO metrics
-             SELECT ?1, at / ?1 * ?1, app, service, container, avg(cpu), avg(memory), avg(memory_limit),
+             SELECT ?1, at / ?1 * ?1, app, '', '', avg(cpu), avg(memory), avg(memory_limit),
                avg(disk), avg(disk_limit), avg(rx), avg(tx)
              FROM metrics WHERE resolution = ?2 AND at >= ?3 AND at < ?4
-             GROUP BY at / ?1, app, service, container",
+             GROUP BY at / ?1, app",
             params![FIVE_MINUTES, INTERVAL, since, until],
         )?;
-        tx.execute("DELETE FROM metrics WHERE resolution = ?1 AND at < ?2", params![LIVE_INTERVAL, until - DAY / 24])?;
         tx.execute("DELETE FROM metrics WHERE resolution = ?1 AND at < ?2", params![INTERVAL, until - 2 * DAY])?;
         tx.execute("DELETE FROM metrics WHERE resolution = ?1 AND at < ?2", params![FIVE_MINUTES, until - 30 * DAY])?;
         tx.execute("DELETE FROM batches WHERE at < ?1", [until - 2 * DAY])?;
-        tx.execute("DELETE FROM restarts WHERE at < ?1", [until - 30 * DAY])?;
     }
     tx.commit()?;
     Ok(())
@@ -106,7 +98,7 @@ fn reading(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Reading> {
     })
 }
 
-pub fn read(path: &Path, report: &mut Report, resolution: i64, target: &Target) -> Result<()> {
+pub fn read(path: &Path, report: &mut Report, resolution: i64, app: &str) -> Result<()> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(2))?;
     let tx = db.transaction()?;
@@ -121,64 +113,35 @@ pub fn read(path: &Path, report: &mut Report, resolution: i64, target: &Target) 
     report.latest = tx
         .query_row(
             "SELECT cpu, memory, memory_limit, disk, disk_limit, rx, tx FROM metrics
-         WHERE resolution = ?1 AND at = ?2 AND app = ?3 AND service = ?4 AND container = ?5",
-            params![LIVE_INTERVAL, at, target.app, target.service, target.container],
+             WHERE resolution = ?1 AND at = ?2 AND app = ?3 AND service = ''",
+            params![INTERVAL, at, app],
             |row| reading(row, 0),
         )
         .optional()?;
-    if target.container.is_empty() {
+    if app.is_empty() {
         report.rows = tx
             .prepare(
-                "SELECT app, service, container, cpu, memory, memory_limit, disk, disk_limit, rx, tx
-             FROM metrics WHERE resolution = ?1 AND at = ?2 AND (
-               (?3 = '' AND app != '' AND service = '') OR
-               (?3 != '' AND app = ?3 AND service != '' AND container = '' AND ?4 = '') OR
-               (?4 != '' AND app = ?3 AND service = ?4 AND container != '')
-             )",
+                "SELECT app, cpu, memory, memory_limit, disk, disk_limit, rx, tx
+                 FROM metrics WHERE resolution = ?1 AND at = ?2 AND app != '' AND service = ''",
             )?
-            .query_map(params![LIVE_INTERVAL, at, target.app, target.service], |row| {
-                Ok(Row {
-                    target: Target { app: row.get(0)?, service: row.get(1)?, container: row.get(2)? },
-                    reading: reading(row, 3)?,
-                })
-            })?
+            .query_map(params![INTERVAL, at], |row| Ok(Row { app: row.get(0)?, reading: reading(row, 1)? }))?
             .collect::<rusqlite::Result<_>>()?;
     }
+    // Five-minute buckets only exist once complete, so add the newest samples to them.
     let raw_tail = at.div_euclid(FIVE_MINUTES) * FIVE_MINUTES;
     report.points = tx.prepare(
         "SELECT at / ?1 * ?1, avg(cpu), avg(memory), avg(memory_limit), avg(disk), avg(disk_limit), avg(rx), avg(tx)
          FROM (
            SELECT at, cpu, memory, memory_limit, disk, disk_limit, rx, tx
-           FROM metrics WHERE resolution = ?2 AND app = ?3 AND service = ?4 AND container = ?5
-             AND at >= ?6 AND at <= ?7
+           FROM metrics WHERE resolution = ?2 AND app = ?3 AND service = '' AND at >= ?4 AND at <= ?5
            UNION ALL
-           SELECT at / ?9 * ?9, avg(cpu), avg(memory), avg(memory_limit), avg(disk), avg(disk_limit), avg(rx), avg(tx)
-           FROM metrics WHERE ?2 = ?9 AND resolution = ?8 AND app = ?3 AND service = ?4 AND container = ?5
-             AND at >= ?10 AND at <= ?7
-           GROUP BY at / ?9
+           SELECT at / ?6 * ?6, avg(cpu), avg(memory), avg(memory_limit), avg(disk), avg(disk_limit), avg(rx), avg(tx)
+           FROM metrics WHERE ?2 = ?6 AND resolution = ?7 AND app = ?3 AND service = '' AND at >= ?8 AND at <= ?5
+           GROUP BY at / ?6
          ) GROUP BY at / ?1 ORDER BY at / ?1",
     )?.query_map(params![
-        report.step, resolution, target.app, target.service, target.container,
-        report.from, report.to, INTERVAL, FIVE_MINUTES, raw_tail.max(report.from),
+        report.step, resolution, app, report.from, report.to, FIVE_MINUTES, INTERVAL, raw_tail.max(report.from),
     ], |row| Ok(Point { at: row.get(0)?, reading: reading(row, 1)? }))?
-        .collect::<rusqlite::Result<_>>()?;
-    report.events = tx
-        .prepare(
-            "SELECT at, app, service, container, label FROM restarts WHERE at >= ?1 AND at <= ?2
-         AND (?3 = '' OR app = ?3) AND (?4 = '' OR service = ?4) AND (?5 = '' OR container = ?5)
-         ORDER BY at DESC LIMIT 80",
-        )?
-        .query_map(params![report.from, report.to, target.app, target.service, target.container], |row| {
-            Ok(Event {
-                at: row.get(0)?,
-                app: row.get(1)?,
-                service: row.get(2)?,
-                container: row.get(3)?,
-                label: row.get(4)?,
-                kind: "restart",
-                failed: false,
-            })
-        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(())
 }
@@ -193,39 +156,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("automata-metrics-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("monitoring.sqlite");
-        let app = Target::app("web");
         let at = 21 * DAY;
-        for (offset, cpu) in [
-            (0, Some(40.0)),
-            (LIVE_INTERVAL, Some(60.0)),
-            (INTERVAL, None),
-            (2 * INTERVAL, Some(70.0)),
-            (FIVE_MINUTES, Some(20.0)),
-        ] {
+        for (offset, cpu) in [(0, Some(40.0)), (INTERVAL, Some(60.0)), (2 * INTERVAL, None), (FIVE_MINUTES, Some(20.0))]
+        {
             write(
                 &path,
                 at + offset,
-                BTreeMap::from([(app.clone(), Reading { cpu, ..Reading::default() })]),
-                Vec::new(),
+                BTreeMap::from([("web".into(), Reading { cpu, ..Reading::default() })]),
                 true,
                 (offset == FIVE_MINUTES).then_some(at),
             )
             .unwrap();
         }
-        let mut live = Report::new(Range::Live, at + FIVE_MINUTES);
-        read(&path, &mut live, LIVE_INTERVAL, &app).unwrap();
-        assert_eq!(live.points.len(), 5);
-        assert_eq!(live.points[1].reading.cpu, Some(60.0));
         let mut recent = Report::new(Range::Hour, at + FIVE_MINUTES);
-        read(&path, &mut recent, INTERVAL, &app).unwrap();
+        read(&path, &mut recent, INTERVAL, "web").unwrap();
         assert_eq!(recent.points.len(), 4);
-        assert_eq!(recent.points[0].reading.cpu, Some(50.0));
-        assert_eq!(recent.points[1].reading.cpu, None);
+        assert_eq!(recent.points[1].reading.cpu, Some(60.0));
+        assert_eq!(recent.points[2].reading.cpu, None);
         assert_eq!(recent.latest.unwrap().cpu, Some(20.0));
         let mut week = Report::new(Range::Week, at + FIVE_MINUTES);
-        read(&path, &mut week, FIVE_MINUTES, &app).unwrap();
+        read(&path, &mut week, FIVE_MINUTES, "web").unwrap();
         assert_eq!(week.points.len(), 1);
-        assert_eq!(week.points[0].reading.cpu, Some(40.0));
+        assert_eq!(week.points[0].reading.cpu, Some(35.0));
+
+        // What 0.16 wrote per service and every five seconds goes; the rest stays.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "INSERT INTO metrics VALUES (5000,1,'web','','',1,1,1,1,1,1,1);
+             INSERT INTO metrics VALUES (30000,1,'web','db','',1,1,1,1,1,1,1);
+             CREATE TABLE restarts (at INTEGER);",
+        )
+        .unwrap();
+        drop(db);
+        drop_unused(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM metrics WHERE resolution = 5000 OR service != ''"), 0);
+        assert_eq!(count("SELECT count(*) FROM metrics WHERE resolution = 30000"), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

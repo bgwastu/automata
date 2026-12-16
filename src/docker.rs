@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -47,9 +48,14 @@ pub async fn run(mut cmd: Command, mut on_line: impl FnMut(&str)) -> Result<Outp
     Ok(Output { ok: status.success(), tail: Vec::from(tail).join("\n") })
 }
 
+/// A hung pull, build or daemon must not hold the app, and the queue behind it, forever.
+const MUST_LIMIT: Duration = Duration::from_secs(3600);
+/// Longer than the longest job timeout, which waits on `output`.
+const OUTPUT_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
 /// Run a command and fail with its output if it exits non-zero.
 pub async fn must(cmd: Command, on_line: impl FnMut(&str)) -> Result<()> {
-    let out = run(cmd, on_line).await?;
+    let out = tokio::time::timeout(MUST_LIMIT, run(cmd, on_line)).await.context("docker took over an hour")??;
     if !out.ok {
         bail!("{}", if out.tail.is_empty() { "command failed".into() } else { out.tail });
     }
@@ -58,7 +64,8 @@ pub async fn must(cmd: Command, on_line: impl FnMut(&str)) -> Result<()> {
 
 /// Run a command and return its stdout.
 pub async fn output(mut cmd: Command) -> Result<String> {
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().await.context("starting docker")?;
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+    let out = tokio::time::timeout(OUTPUT_LIMIT, out).await.context("docker timed out")?.context("starting docker")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -169,11 +176,12 @@ pub async fn volumes(project: &str) -> Result<Vec<String>> {
     Ok(out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
-/// Images and build cache unused for this long are deleted by the cleanup job.
+/// Dangling images and build cache older than this are deleted by the cleanup job.
 const UNUSED_FOR: &str = "until=72h";
 
 /// Keep the disk from filling with old images and build cache. Images any container uses, running
-/// or stopped, are kept. Also pulls a new cloudflared, which the next sync starts.
+/// or stopped, and tagged images Automata never deployed are kept. Also pulls a new cloudflared,
+/// which the next sync starts.
 pub async fn cleanup(ctx: &crate::ctx::Ctx) {
     let log = |l: &str| {
         tracing::info!("cleanup: {l}");
@@ -187,9 +195,11 @@ pub async fn cleanup(ctx: &crate::ctx::Ctx) {
     if let Err(error) = crate::history::prune_guards(ctx).await {
         log(&format!("removing expired rollback image guards failed: {error:#}"));
     }
+    // Only dangling images: tagged images that Automata did not create may belong to something
+    // else on this host. Releases that expired were removed with their guards above.
     let steps: [(&str, Vec<&str>); 3] = [
         ("pulling cloudflared", vec!["pull", "--quiet", crate::tunnel::IMAGE]),
-        ("removing unused images", vec!["image", "prune", "-af", "--filter", UNUSED_FOR]),
+        ("removing dangling images", vec!["image", "prune", "-f", "--filter", UNUSED_FOR]),
         ("removing old build cache", vec!["builder", "prune", "-af", "--filter", UNUSED_FOR]),
     ];
     for (what, args) in steps {

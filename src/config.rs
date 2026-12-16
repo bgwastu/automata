@@ -38,7 +38,6 @@ impl Env {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub schema_version: u8,
     pub dashboard: Dashboard,
     pub tunnel: String,
     pub backup: Option<BackupRepo>,
@@ -74,11 +73,13 @@ pub enum Auth {
     Open,
 }
 
-/// Service credentials supplied by the host.
+/// Service credentials from the root `encrypted_env`.
 #[derive(Clone, Default, PartialEq)]
 pub struct Secrets {
     pub cloudflare_token: Option<String>,
     pub password: Option<String>,
+    /// Where to send alerts.
+    pub notify_url: Option<String>,
 }
 
 /// App inputs for Compose interpolation and retained releases.
@@ -86,8 +87,6 @@ pub struct Secrets {
 pub struct Environment {
     pub plain: BTreeMap<String, String>,
     pub encrypted: BTreeMap<String, String>,
-    #[serde(skip)]
-    legacy: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for Environment {
@@ -98,7 +97,7 @@ impl std::fmt::Debug for Environment {
 
 impl Environment {
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.plain.keys().chain(self.encrypted.keys()).chain(self.legacy.keys())
+        self.plain.keys().chain(self.encrypted.keys())
     }
 
     pub fn resolve(&self) -> Result<BTreeMap<String, String>> {
@@ -109,18 +108,7 @@ impl Environment {
                 .context("secret was not decrypted")?;
             resolved.insert(key.clone(), value);
         }
-        resolved.extend(self.legacy.clone());
         Ok(resolved)
-    }
-
-    pub fn snapshot(&self) -> Result<Self> {
-        let mut snapshot = self.clone();
-        for (key, value) in std::mem::take(&mut snapshot.legacy) {
-            let ciphertext =
-                crate::secrets::encrypt(&value).with_context(|| format!("encrypting legacy secret {key}"))?;
-            snapshot.encrypted.insert(key, ciphertext);
-        }
-        Ok(snapshot)
     }
 }
 
@@ -168,36 +156,39 @@ pub struct App {
     pub domains: Vec<Domain>,
     /// Proposed Access settings by hostname. These are independent of deployment history.
     pub access: BTreeMap<String, AccessSpec>,
-    /// The main service: gets `env`, and is the default for routes and backup hooks.
-    pub service: Option<String>,
     pub env: Environment,
-    pub legacy_compose_env: bool,
     pub backup: Option<AppBackup>,
-    pub jobs: Option<Vec<JobSpec>>,
-    /// Revision of the app's infra folder and selected secrets.
+    pub jobs: Vec<JobSpec>,
+    /// Revision of everything that changes what runs. Jobs, backup and Access settings are left
+    /// out, so changing them does not redeploy the app.
     pub hash: String,
+    /// The revision 0.16 computed, so upgrading does not redeploy every app. Remove after 0.17.
+    pub legacy_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Domain {
     pub host: String,
     pub port: u16,
-    /// Defaults to the main service.
+    /// Defaults to the first service.
     pub service: Option<String>,
 }
 
 /// Desired Cloudflare Access rules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AccessSpec {
-    pub allow_emails: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_id: Option<String>,
+    /// Reusable Allow policy. Empty only in records written for the removed inline allowlists.
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub policy_id: String,
     pub protect: Vec<String>,
     #[serde(default)]
     pub public_paths: Vec<String>,
     /// Existing dedicated Cloudflare Access application to adopt during sync.
     pub application_id: Option<String>,
+}
+
+fn nullable_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The name a routed service answers to on the shared network: the app's name for the main
@@ -209,7 +200,7 @@ pub fn alias(app: &str, service: Option<&str>) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Source {
     pub github: String,
     pub branch: String,
@@ -222,8 +213,14 @@ pub struct Source {
 pub struct AppBackup {
     pub schedule: String,
     pub mode: BackupMode,
-    pub before: Option<String>,
-    pub service: Option<String>,
+    pub hook: Option<BackupHook>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupHook {
+    pub service: String,
+    pub command: String,
 }
 
 /// How to get a consistent copy of the volumes.
@@ -231,18 +228,19 @@ pub struct AppBackup {
 #[serde(rename_all = "lowercase")]
 pub enum BackupMode {
     /// Freeze the app's containers while the volumes are copied. Safe for SQLite and most
-    /// databases; requests wait for a few seconds instead of failing.
+    /// databases; requests wait until the copy finishes instead of failing.
     Pause,
-    /// Run `before` in `service` (like a database dump into the volume), then copy while running.
+    /// Run the hook (like a database dump into the volume), then copy while running.
     Hook,
     /// Copy while the app runs. Only for files that are never written mid-change.
     Live,
 }
 
-#[derive(JsonSchema, Deserialize, Default)]
+#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(title = "Automata root config")]
 struct RawRoot {
-    #[schemars(range(min = 1, max = 2))]
+    #[schemars(required, with = "u8", range(min = 2, max = 2))]
     schema_version: Option<u8>,
     dashboard: Option<RawDashboard>,
     tunnel: Option<String>,
@@ -265,6 +263,9 @@ struct RawRootEncryptedEnv {
     cloudflare_token: Option<String>,
     #[serde(rename = "DASHBOARD_PASSWORD")]
     dashboard_password: Option<String>,
+    /// Webhook that receives alerts as JSON. Slack and Discord webhook URLs work.
+    #[serde(rename = "NOTIFY_WEBHOOK_URL")]
+    notify_url: Option<String>,
 }
 
 pub fn schema(kind: &str) -> Result<schemars::Schema> {
@@ -302,24 +303,15 @@ struct RawRepo {
 
 #[derive(JsonSchema, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+#[schemars(title = "Automata app config")]
 struct RawApp {
     source: Option<RawSource>,
     image: Option<String>,
     volumes: Option<Vec<String>>,
-    #[schemars(skip)]
-    domains: Option<Vec<RawDomain>>,
-    #[schemars(skip)]
-    service: Option<String>,
-    #[schemars(skip)]
-    port: Option<u16>,
     #[serde(default)]
     routes: Vec<RawRoute>,
     #[serde(default)]
     env: BTreeMap<String, RawEnv>,
-    #[serde(default)]
-    // Read only for schema 1 repositories during migration.
-    #[schemars(skip)]
-    secret_env: Option<Vec<String>>,
     /// Passphrase-encrypted values stored in Git.
     #[serde(default)]
     encrypted_env: BTreeMap<String, String>,
@@ -345,31 +337,12 @@ struct RawRoute {
     access: Option<RawAccessSpec>,
 }
 
-/// Legacy hostname shorthand.
-#[derive(JsonSchema, Deserialize)]
-#[serde(untagged)]
-enum RawDomain {
-    Short(String),
-    Full(RawDomainFull),
-}
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDomainFull {
-    host: String,
-    port: Option<u16>,
-    service: Option<String>,
-    access: Option<RawAccessSpec>,
-}
-
 /// Desired Cloudflare Access rules.
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields, rename = "AccessSpec")]
 struct RawAccessSpec {
-    /// Inline allowlist. Specify either allow_emails or policy.
-    allow_emails: Option<Vec<String>>,
     /// Name of a reusable policy from the root access_policies map.
-    policy: Option<String>,
+    policy: String,
     protect: Vec<String>,
     #[serde(default)]
     public_paths: Vec<String>,
@@ -379,17 +352,10 @@ struct RawAccessSpec {
 
 impl RawAccessSpec {
     fn resolve(self, policies: &BTreeMap<String, String>) -> Result<AccessSpec> {
-        let (allow_emails, policy_id) = match (self.allow_emails, self.policy) {
-            (Some(emails), None) => (emails, None),
-            (None, Some(name)) => {
-                let id = policies.get(&name).with_context(|| format!("unknown access_policies entry {name:?}"))?;
-                (vec![], Some(id.to_ascii_lowercase()))
-            }
-            _ => bail!("specify exactly one of allow_emails or policy"),
-        };
+        let id =
+            policies.get(&self.policy).with_context(|| format!("unknown access_policies entry {:?}", self.policy))?;
         let mut policy = AccessSpec {
-            allow_emails,
-            policy_id,
+            policy_id: id.to_ascii_lowercase(),
             protect: self.protect,
             public_paths: self.public_paths,
             application_id: self.application_id,
@@ -409,42 +375,23 @@ struct RawSource {
 }
 
 #[derive(JsonSchema, Deserialize)]
-#[serde(untagged)]
-enum RawAppBackup {
-    #[schemars(skip)]
-    On(bool),
-    Options(RawBackupOptions),
-}
-
-#[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawBackupOptions {
+struct RawAppBackup {
     schedule: Option<String>,
     mode: Option<BackupMode>,
-    hook: Option<RawBackupHook>,
-    #[schemars(skip)]
-    before: Option<String>,
-    #[schemars(skip)]
-    service: Option<String>,
-}
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBackupHook {
-    service: String,
-    command: String,
+    hook: Option<BackupHook>,
 }
 
 const DEFAULT_BACKUP: &str = "0 3 * * *";
 const DEFAULT_CLEANUP: &str = "0 4 * * 0";
 
 pub fn load(root: &Path) -> Result<Config> {
-    load_with(root, Some(&secret_dir()), service_secrets())
+    load_with(root, true)
 }
 
+/// Read a config for `automata check`, decrypting secrets only when asked to.
 pub fn load_checked(root: &Path, require_secrets: bool) -> Result<Config> {
-    let dir = secret_dir();
-    let config = load_with(root, require_secrets.then_some(dir.as_path()), service_secrets())?;
+    let config = load_with(root, require_secrets)?;
     if require_secrets
         && config.secrets.cloudflare_token.is_none()
         && (config.dashboard.domain.is_some()
@@ -456,36 +403,39 @@ pub fn load_checked(root: &Path, require_secrets: bool) -> Result<Config> {
     Ok(config)
 }
 
-fn secret_dir() -> PathBuf {
-    var("AUTOMATA_SECRETS_DIR").unwrap_or_else(|| "/etc/automata/secrets".into()).into()
-}
-
-fn service_secrets() -> Secrets {
-    Secrets { cloudflare_token: var("CLOUDFLARE_API_TOKEN"), password: var("DASHBOARD_PASSWORD") }
-}
-
-fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Result<Config> {
+fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
     let metadata = std::fs::metadata(root).with_context(|| format!("reading infra directory {}", root.display()))?;
     anyhow::ensure!(metadata.is_dir(), "{} is not an infra directory", root.display());
-    let raw: RawRoot = yaml(&root.join("automata.yml"))?.unwrap_or_default();
-    let schema_version = raw.schema_version.unwrap_or(1);
-    anyhow::ensure!(matches!(schema_version, 1 | 2), "schema_version must be 1 or 2");
+    // A missing root file means a wrong repo, branch or folder. Reading it as "no apps" would
+    // stop everything that is running.
+    let raw: RawRoot = yaml(&root.join("automata.yml"))?
+        .context("automata.yml is missing or empty, so this is not an Automata infra directory")?;
+    match raw.schema_version {
+        Some(2) => {}
+        Some(1) => bail!("schema_version 1 is no longer supported; upgrade the infra repo to schema_version: 2"),
+        _ => bail!("set schema_version: 2 in automata.yml"),
+    }
     for (name, id) in &raw.access_policies {
         anyhow::ensure!(access_uuid(id), "access_policies.{name} must be a Cloudflare Access policy UUID");
     }
-    if schema_version == 2 {
-        secrets = Secrets::default();
-    }
+    let mut secrets = Secrets::default();
     let password_declared = raw.encrypted_env.dashboard_password.is_some();
     for (key, declared, destination) in [
         ("CLOUDFLARE_API_TOKEN", raw.encrypted_env.cloudflare_token, &mut secrets.cloudflare_token),
         ("DASHBOARD_PASSWORD", raw.encrypted_env.dashboard_password, &mut secrets.password),
+        ("NOTIFY_WEBHOOK_URL", raw.encrypted_env.notify_url, &mut secrets.notify_url),
     ] {
         if let Some(value) = declared {
-            *destination = crate::secrets::read_encrypted(&value, secret_dir.is_some())
-                .with_context(|| format!("encrypted_env.{key}"))?;
+            *destination =
+                crate::secrets::read_encrypted(&value, decrypt).with_context(|| format!("encrypted_env.{key}"))?;
             anyhow::ensure!(destination.as_deref() != Some(""), "encrypted_env.{key} must not be empty");
         }
+    }
+    if let Some(url) = &secrets.notify_url {
+        anyhow::ensure!(
+            url.trim().starts_with("https://") || url.trim().starts_with("http://"),
+            "encrypted_env.NOTIFY_WEBHOOK_URL must be an http or https URL"
+        );
     }
     let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
     sched::parse(&image_check).context("image_check")?;
@@ -520,17 +470,12 @@ fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Re
     if let Some(d) = &dash.domain {
         check_host(d, false).context("dashboard.domain")?;
     }
-    let auth = dash.auth.unwrap_or(if password_declared || secrets.password.is_some() {
-        Auth::Password
-    } else {
-        Auth::Access
-    });
-    if auth == Auth::Password && secret_dir.is_some() && secrets.password.is_none() {
+    let auth = dash.auth.unwrap_or(if password_declared { Auth::Password } else { Auth::Access });
+    if auth == Auth::Password && decrypt && secrets.password.is_none() {
         bail!("dashboard.auth is password, so set encrypted_env.DASHBOARD_PASSWORD in the root automata.yml");
     }
 
     let mut config = Config {
-        schema_version,
         dashboard: Dashboard { domain: dash.domain, auth },
         tunnel: raw.tunnel.unwrap_or_else(|| "automata".into()),
         backup,
@@ -545,6 +490,7 @@ fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Re
 
     let mut names = Vec::new();
     let apps = root.join("apps");
+    // Git keeps no empty folders, so removing the last app removes apps/ too.
     match std::fs::read_dir(&apps) {
         Ok(entries) => {
             for entry in entries {
@@ -564,16 +510,15 @@ fn load_with(root: &Path, secret_dir: Option<&Path>, mut secrets: Secrets) -> Re
         owners.insert(d.clone(), "the dashboard".into());
     }
     for name in names {
-        let app = load_app(&root.join("apps").join(&name), &name, &config, secret_dir, &raw.access_policies).and_then(
-            |app| {
+        let app =
+            load_app(&root.join("apps").join(&name), &name, &config, decrypt, &raw.access_policies).and_then(|app| {
                 for d in &app.domains {
                     if let Some(owner) = owners.get(&d.host) {
                         bail!("{} is also used by {owner}", d.host);
                     }
                 }
                 Ok(app)
-            },
-        );
+            });
         match app {
             Ok(app) => {
                 for d in &app.domains {
@@ -607,7 +552,7 @@ fn load_app(
     dir: &Path,
     name: &str,
     config: &Config,
-    secret_dir: Option<&Path>,
+    decrypt: bool,
     access_policies: &BTreeMap<String, String>,
 ) -> Result<App> {
     let valid = !name.is_empty()
@@ -621,59 +566,27 @@ fn load_app(
         bail!("the name automata is reserved");
     }
     let raw: RawApp = yaml(&dir.join("automata.yml"))?.unwrap_or_default();
-    let legacy = config.schema_version == 1;
-    if !legacy {
-        anyhow::ensure!(
-            raw.domains.is_none() && raw.port.is_none() && raw.service.is_none(),
-            "use routes with explicit host, port and service"
-        );
-    }
-    anyhow::ensure!(raw.domains.is_none() || raw.routes.is_empty(), "use either routes or domains");
-    let fallback = config.backup.as_ref().map_or(DEFAULT_BACKUP, |b| &b.schedule).to_string();
-    let backup = match raw.backup {
-        None => None,
-        Some(RawAppBackup::On(enabled)) => {
-            anyhow::ensure!(legacy, "use backup: {{}} to enable backups, or omit backup to disable them");
-            enabled.then_some(AppBackup { schedule: fallback, mode: BackupMode::Pause, before: None, service: None })
-        }
-        Some(RawAppBackup::Options(o)) => {
-            anyhow::ensure!(
-                legacy || (o.before.is_none() && o.service.is_none()),
-                "use backup.hook.service and backup.hook.command"
-            );
-            anyhow::ensure!(
-                o.hook.is_none() || (o.before.is_none() && o.service.is_none()),
-                "use either backup.hook or the legacy backup fields"
-            );
-            let mode = o.mode.unwrap_or(if o.before.is_some() { BackupMode::Hook } else { BackupMode::Pause });
-            let (before, service) = match o.hook {
-                Some(hook) => {
-                    anyhow::ensure!(
-                        !hook.service.trim().is_empty() && !hook.command.trim().is_empty(),
-                        "backup.hook needs a service and command"
-                    );
-                    (Some(hook.command), Some(hook.service))
-                }
-                None => (o.before, o.service),
-            };
-            Some(AppBackup { schedule: o.schedule.unwrap_or(fallback), mode, before, service })
-        }
-    };
-    if let Some(b) = &backup {
-        if config.backup.is_none() {
-            bail!("backup is on but the root automata.yml has no backup.bucket");
-        }
-        sched::parse(&b.schedule).context("backup.schedule")?;
-        match (b.mode, &b.before) {
-            (BackupMode::Hook, None) => bail!("backup.mode hook needs backup.hook"),
-            (BackupMode::Pause | BackupMode::Live, Some(_)) => bail!("backup hooks require backup.mode: hook"),
-            _ => {}
-        }
-    }
-    let backup = backup.map(|b| AppBackup { service: b.service.or_else(|| raw.service.clone()), ..b });
-    if backup.as_ref().is_some_and(|b| b.before.is_some() && b.service.is_none()) {
-        bail!("backup.before needs backup.service or service");
-    }
+    let backup = raw
+        .backup
+        .map(|o| -> Result<_> {
+            let repo = config.backup.as_ref().context("backup is on but the root automata.yml has no backup.bucket")?;
+            if let Some(hook) = &o.hook {
+                anyhow::ensure!(
+                    !hook.service.trim().is_empty() && !hook.command.trim().is_empty(),
+                    "backup.hook needs a service and command"
+                );
+            }
+            let mode = o.mode.unwrap_or(BackupMode::Pause);
+            match (mode, &o.hook) {
+                (BackupMode::Hook, None) => bail!("backup.mode hook needs backup.hook"),
+                (BackupMode::Pause | BackupMode::Live, Some(_)) => bail!("backup.hook requires backup.mode: hook"),
+                _ => {}
+            }
+            let schedule = o.schedule.unwrap_or_else(|| repo.schedule.clone());
+            sched::parse(&schedule).context("backup.schedule")?;
+            Ok(AppBackup { schedule, mode, hook: o.hook })
+        })
+        .transpose()?;
     let source = raw.source.map(|s| Source {
         github: s.github,
         branch: s.branch.unwrap_or_else(|| "main".into()),
@@ -710,18 +623,12 @@ fn load_app(
             bail!("volume {v:?} must look like name:/path/in/container");
         }
     }
-    let port = raw.port.unwrap_or(3000);
     let mut domains = vec![];
     let mut access = BTreeMap::new();
-    let legacy_routes = raw.domains.into_iter().flatten().map(|route| match route {
-        RawDomain::Short(host) => (host, port, None, None),
-        RawDomain::Full(route) => (route.host, route.port.unwrap_or(port), route.service, route.access),
-    });
-    let routes = raw.routes.into_iter().map(|route| (route.host, route.port, Some(route.service), route.access));
-    for (host, port, service, policy) in legacy_routes.chain(routes) {
+    for RawRoute { host, service, port, access: policy } in raw.routes {
         anyhow::ensure!(port != 0, "route {host} needs a nonzero port");
-        anyhow::ensure!(service.as_deref().is_none_or(|s| !s.trim().is_empty()), "route {host} needs a service");
-        check_host(&host, true).context("domains")?;
+        anyhow::ensure!(!service.trim().is_empty(), "route {host} needs a service");
+        check_host(&host, true).context("routes")?;
         if domains.iter().any(|d: &Domain| d.host == host) {
             bail!("duplicate domain {host}");
         }
@@ -730,18 +637,11 @@ fn load_app(
             let policy = policy.resolve(access_policies).with_context(|| format!("{host} access"))?;
             access.insert(host.clone(), policy);
         }
-        domains.push(Domain { host, port, service });
-    }
-    anyhow::ensure!(config.schema_version == 1 || raw.secret_env.is_none(), "replace secret_env with encrypted_env");
-    let mut declared = BTreeSet::new();
-    for key in raw.secret_env.iter().flatten() {
-        anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in secret_env: {key:?}");
-        anyhow::ensure!(declared.insert(key.clone()), "duplicate variable in secret_env: {key}");
-        anyhow::ensure!(!raw.env.contains_key(key), "{key} is in both env and secret_env");
+        domains.push(Domain { host, port, service: Some(service) });
     }
     for key in raw.encrypted_env.keys() {
         anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in encrypted_env: {key:?}");
-        anyhow::ensure!(!declared.contains(key) && !raw.env.contains_key(key), "{key} is declared more than once");
+        anyhow::ensure!(!raw.env.contains_key(key), "{key} is declared more than once");
     }
     for key in raw.env.keys() {
         anyhow::ensure!(crate::secrets::valid_name(key), "invalid variable name in env: {key:?}");
@@ -759,38 +659,28 @@ fn load_app(
         })
         .collect();
     for (key, ciphertext) in &raw.encrypted_env {
-        crate::secrets::read_encrypted(ciphertext, secret_dir.is_some())
-            .with_context(|| format!("encrypted_env.{key}"))?;
+        crate::secrets::read_encrypted(ciphertext, decrypt).with_context(|| format!("encrypted_env.{key}"))?;
     }
     for (key, value) in &plain {
         anyhow::ensure!(!value.contains('\0'), "env.{key} contains a NUL byte");
     }
-    let mut hash = hash_dir(dir)?;
-    let mut legacy_values = BTreeMap::new();
-    if let Some(secret_dir) = secret_dir.filter(|_| !declared.is_empty()) {
-        let mut file = crate::secrets::read(secret_dir, name)?;
-        for key in declared {
-            let value = file.remove(&key).with_context(|| format!("missing {key} in {name}.env"))?;
-            legacy_values.insert(key, value);
-        }
-        if let Some(fingerprint) = crate::session::secret_revision(name, &serde_json::to_vec(&legacy_values)?) {
-            hash.update(fingerprint);
-        }
+    let mut jobs = raw.jobs.unwrap_or_default();
+    anyhow::ensure!(jobs.len() <= JOB_LIMIT, "an app can define at most {JOB_LIMIT} jobs");
+    let mut names = BTreeSet::new();
+    for job in &mut jobs {
+        let label = format!("jobs.{}", job.name);
+        job.validate().with_context(|| label)?;
+        anyhow::ensure!(names.insert(job.name.clone()), "duplicate job name {:?}", job.name);
     }
-    if config.schema_version == 2 {
-        hash.update(b"automata-schema-2");
-    }
-    let env = Environment { plain, encrypted: raw.encrypted_env, legacy: legacy_values };
-    let mut jobs = if legacy { raw.jobs } else { Some(raw.jobs.unwrap_or_default()) };
-    if let Some(jobs) = &mut jobs {
-        anyhow::ensure!(jobs.len() <= JOB_LIMIT, "an app can define at most {JOB_LIMIT} jobs");
-        let mut names = BTreeSet::new();
-        for job in jobs {
-            let label = format!("jobs.{}", job.name);
-            job.validate().with_context(|| label)?;
-            anyhow::ensure!(names.insert(job.name.clone()), "duplicate job name {:?}", job.name);
-        }
-    }
+    let env = Environment { plain, encrypted: raw.encrypted_env };
+
+    let (mut hash, mut legacy) = hash_dir(dir)?;
+    let deployed = serde_json::json!({
+        "source": source, "image": raw.image, "volumes": volumes, "routes": domains, "env": env,
+    });
+    hash.update(b"automata-deploy-2");
+    hash.update(serde_json::to_vec(&deployed)?);
+    legacy.update(b"automata-schema-2");
     Ok(App {
         name: name.into(),
         dir: dir.into(),
@@ -799,12 +689,11 @@ fn load_app(
         volumes,
         domains,
         access,
-        service: raw.service,
         env,
-        legacy_compose_env: legacy,
         backup,
         jobs,
         hash: hex::encode(hash.finalize()),
+        legacy_hash: hex::encode(legacy.finalize()),
     })
 }
 
@@ -817,17 +706,6 @@ pub fn access_uuid(id: &str) -> bool {
 }
 
 fn validate_access(policy: &mut AccessSpec) -> Result<()> {
-    if policy.policy_id.is_none()
-        && (policy.allow_emails.is_empty()
-            || !policy.allow_emails.iter().all(|email| {
-                let Some((local, domain)) = email.split_once('@') else { return false };
-                !local.is_empty()
-                    && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
-                    && check_host(domain, false).is_ok()
-            }))
-    {
-        bail!("allow_emails must list at least one individual email address");
-    }
     if policy.application_id.as_deref().is_some_and(|id| !access_uuid(id)) {
         bail!("application_id must be a Cloudflare Access application UUID");
     }
@@ -846,7 +724,7 @@ fn validate_access(policy: &mut AccessSpec) -> Result<()> {
     if policy.protect.is_empty() || !policy.protect.iter().all(|path| valid_path(path)) {
         bail!("protect must list hostname paths such as / or /admin");
     }
-    for paths in [&mut policy.allow_emails, &mut policy.protect, &mut policy.public_paths] {
+    for paths in [&mut policy.protect, &mut policy.public_paths] {
         paths.sort();
         if paths.windows(2).any(|pair| pair[0] == pair[1]) {
             bail!("Access lists must not contain duplicates");
@@ -887,17 +765,26 @@ fn check_host(host: &str, wildcard: bool) -> Result<()> {
     Ok(())
 }
 
-fn hash_dir(dir: &Path) -> Result<Sha256> {
-    let mut h = Sha256::new();
+/// Hashes of the app folder: without the app's `automata.yml`, whose settings are hashed
+/// separately, and with every file as 0.16 did.
+fn hash_dir(dir: &Path) -> Result<(Sha256, Sha256)> {
+    let (mut files, mut all) = (Sha256::new(), Sha256::new());
     for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
         let entry = entry?;
-        if entry.file_type().is_file() {
-            h.update(entry.path().strip_prefix(dir)?.to_string_lossy().as_bytes());
-            h.update([0]);
-            h.update(std::fs::read(entry.path())?);
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path().strip_prefix(dir)?;
+        let bytes = std::fs::read(entry.path())?;
+        for (hash, include) in [(&mut files, path != Path::new("automata.yml")), (&mut all, true)] {
+            if include {
+                hash.update(path.to_string_lossy().as_bytes());
+                hash.update([0]);
+                hash.update(&bytes);
+            }
         }
     }
-    Ok(h)
+    Ok((files, all))
 }
 
 fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -921,12 +808,23 @@ fn yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 mod tests {
     use super::{Auth, BackupMode, check_host, load};
 
-    fn infra(files: &[(&str, &str)]) -> (tempdir::Dir, super::Config) {
-        let dir = tempdir::Dir::new();
+    const ROOT: &str = "schema_version: 2\n";
+
+    fn write(dir: &std::path::Path, files: &[(&str, &str)]) {
         for (path, text) in files {
-            let p = dir.0.join(path);
+            let p = dir.join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
+        }
+    }
+
+    /// Load an infra folder, adding the schema version to the root file.
+    fn infra(files: &[(&str, &str)]) -> (tempdir::Dir, super::Config) {
+        let dir = tempdir::Dir::new();
+        write(&dir.0, &[("automata.yml", ROOT)]);
+        for (path, text) in files {
+            let text = if *path == "automata.yml" { format!("{ROOT}{text}") } else { (*text).into() };
+            write(&dir.0, &[(path, &text)]);
         }
         let config = load(&dir.0).unwrap();
         (dir, config)
@@ -948,6 +846,23 @@ mod tests {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_without_a_schema_2_root_file_is_not_an_empty_config() {
+        for (root, error) in [
+            (None, "missing or empty"),
+            (Some(""), "missing or empty"),
+            (Some("self_update: false\n"), "set schema_version: 2"),
+            (Some("schema_version: 1\n"), "no longer supported"),
+        ] {
+            let dir = tempdir::Dir::new();
+            if let Some(root) = root {
+                write(&dir.0, &[("automata.yml", root)]);
+            }
+            let message = format!("{:#}", load(&dir.0).unwrap_err());
+            assert!(message.contains(error), "{root:?}: {message}");
         }
     }
 
@@ -977,80 +892,66 @@ mod tests {
     }
 
     #[test]
-    fn domains() {
-        let r = "dashboard: {domain: automata.example.com, auth: open}\n";
-        let app = "domains:\n  - blog.example.com\n  - {host: api.example.com, port: 8080, service: api}\nport: 80\n";
-        let (_d, c) = infra(&[("automata.yml", r), ("apps/web/automata.yml", app)]);
-        let d = &c.apps[0].domains;
-        assert_eq!((d[0].host.as_str(), d[0].port, d[0].service.as_deref()), ("blog.example.com", 80, None));
-        assert_eq!((d[1].host.as_str(), d[1].port, d[1].service.as_deref()), ("api.example.com", 8080, Some("api")));
-
-        // The same hostname twice, the dashboard's, a path, or not a hostname.
-        let (_d, c) = infra(&[
-            ("automata.yml", r),
-            ("apps/a/automata.yml", "domains: [a.example.com]\n"),
-            ("apps/c/automata.yml", "domains: [a.example.com]\n"),
-            ("apps/d/automata.yml", "domains: [automata.example.com]\n"),
-            ("apps/e/automata.yml", "domains: [/e]\n"),
-            ("apps/f/automata.yml", "path: /f\n"),
-            ("apps/g/automata.yml", "domains: [Upper.example.com]\n"),
+    fn routes() {
+        let root = "dashboard: {domain: automata.example.com, auth: open}\n";
+        let route = |host: &str| format!("routes: [{{host: {host}, service: web, port: 80}}]\n");
+        let (a, c, d, e, g) = (
+            route("a.example.com"),
+            route("a.example.com"),
+            route("automata.example.com"),
+            route("/e"),
+            route("Upper.example.com"),
+        );
+        let (_d, config) = infra(&[
+            ("automata.yml", root),
+            ("apps/a/automata.yml", &a),
+            ("apps/c/automata.yml", &c),
+            ("apps/d/automata.yml", &d),
+            ("apps/e/automata.yml", &e),
+            ("apps/f/automata.yml", "domains: [f.example.com]\n"),
+            ("apps/g/automata.yml", &g),
         ]);
-        assert_eq!(c.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(c.invalid.len(), 5, "{:?}", c.invalid);
+        assert_eq!(config.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(config.apps[0].domains[0].service.as_deref(), Some("web"));
+        assert_eq!(config.invalid.len(), 5, "{:?}", config.invalid);
     }
 
     #[test]
-    fn access_preview_config_validates_scope() {
-        let policy = |host, protect, public_paths| {
+    fn access_config_validates_scope() {
+        let id = "abcdabcd-1111-2222-3333-123456789abc";
+        let root =
+            format!("dashboard: {{domain: automata.example.com, auth: open}}\naccess_policies: {{staff: {id}}}\n");
+        let app = |host, protect, public_paths, policy| {
             format!(
-                "domains:\n  - host: {host}\n    access:\n      allow_emails: [owner@example.com]\n      protect: {protect}\n      public_paths: {public_paths}\n"
+                "routes:\n  - host: {host}\n    service: web\n    port: 80\n    access:\n      policy: {policy}\n      protect: {protect}\n      public_paths: {public_paths}\n"
             )
         };
-        let root = "dashboard: {domain: automata.example.com, auth: open}\n";
-        let good = policy("app.example.com", "[/]", "[/api/*, /api]");
-        let (_d, config) = infra(&[("automata.yml", root), ("apps/web/automata.yml", &good)]);
-        assert_eq!(config.apps[0].access["app.example.com"].public_paths, ["/api", "/api/*"]);
+        let good = app("app.example.com", "[/]", "[/api/*, /api]", "staff");
+        let (_d, config) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &good)]);
+        let spec = &config.apps[0].access["app.example.com"];
+        assert_eq!(spec.public_paths, ["/api", "/api/*"]);
+        assert_eq!(spec.policy_id, id);
         for bad in [
-            policy("'*.example.com'", "[/]", "[]"),
-            policy("automata.example.com", "[/]", "[]"),
-            policy("app.example.com", "[/admin]", "[/api]"),
-            policy("app.example.com", "[/admin, /admin/settings]", "[]"),
-            policy("app.example.com", "[/]", "[/api/../admin]"),
-            policy("app.example.com", "[/]", "[/api, /api]"),
+            app("'*.example.com'", "[/]", "[]", "staff"),
+            app("automata.example.com", "[/]", "[]", "staff"),
+            app("app.example.com", "[/admin]", "[/api]", "staff"),
+            app("app.example.com", "[/admin, /admin/settings]", "[]", "staff"),
+            app("app.example.com", "[/]", "[/api/../admin]", "staff"),
+            app("app.example.com", "[/]", "[/api, /api]", "staff"),
+            app("app.example.com", "[/]", "[]", "missing"),
         ] {
-            let (_d, config) = infra(&[("automata.yml", root), ("apps/web/automata.yml", &bad)]);
+            let (_d, config) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &bad)]);
             assert!(config.invalid.contains_key("web"), "{bad}");
         }
     }
 
     #[test]
-    fn access_policy_resolves_the_root_name() {
-        let id = "abcdabcd-1111-2222-3333-123456789abc";
-        let root = format!("access_policies: {{staff: {id}}}");
-        let app = |rules| format!("domains:\n - host: app.example.com\n   access:\n     protect: [/]\n     {rules}\n");
-        let valid = app("policy: staff");
-        let (_dir, cfg) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &valid)]);
-        let policy = &cfg.apps[0].access["app.example.com"];
-        assert_eq!(policy.policy_id.as_deref(), Some(id));
-        assert!(policy.allow_emails.is_empty());
-
-        for (rules, error) in [
-            ("policy: missing", "unknown access_policies entry"),
-            ("policy: staff\n     allow_emails: [owner@example.com]", "exactly one"),
-        ] {
-            let invalid = app(rules);
-            let (_dir, cfg) = infra(&[("automata.yml", &root), ("apps/web/automata.yml", &invalid)]);
-            assert!(cfg.invalid["web"].contains(error));
-        }
-    }
-
-    #[test]
-    fn yaml_jobs_are_validated_as_part_of_the_app_config() {
+    fn jobs_are_validated_as_part_of_the_app_config() {
         let root = "apps/web/automata.yml";
         let job = "  - name: Refresh\n    service: app\n    schedule: '0 * * * *'\n    command: [true-job]\n";
         let valid = format!("image: alpine:latest\njobs:\n{job}");
         let (_dir, cfg) = infra(&[(root, &valid)]);
-        assert_eq!(cfg.apps[0].jobs.as_ref().unwrap()[0].name, "Refresh");
+        assert_eq!(cfg.apps[0].jobs[0].name, "Refresh");
         let duplicate = format!("{valid}{job}");
         let (_dir, cfg) = infra(&[(root, &duplicate)]);
         assert!(cfg.invalid["web"].contains("duplicate job name"));
@@ -1060,28 +961,20 @@ mod tests {
     }
 
     #[test]
-    fn schema_two_requires_explicit_routes_and_encrypted_secrets() {
-        let (_dir, config) = infra(&[
-            ("automata.yml", "schema_version: 2\nbackup: {bucket: backup}\n"),
-            (
-                "apps/web/automata.yml",
-                "routes: [{host: app.example.com, service: web, port: 80}]\nbackup: {mode: hook, hook: {service: db, command: dump}}\n",
-            ),
-            ("apps/legacy/automata.yml", "secret_env: [API_KEY]\n"),
-            ("apps/duplicate/automata.yml", "env: {VALUE: one, VALUE: two}\n"),
-            ("apps/shorthand/automata.yml", "domains: [short.example.com]\n"),
-            ("apps/bad-hook/automata.yml", "backup: {hook: {service: db, command: dump}}\n"),
-        ]);
-        assert_eq!(config.apps.len(), 1);
-        let app = &config.apps[0];
-        assert_eq!(app.domains[0].service.as_deref(), Some("web"));
-        assert_eq!(app.backup.as_ref().unwrap().service.as_deref(), Some("db"));
-        assert!(!app.legacy_compose_env);
-        assert_eq!(app.jobs.as_deref(), Some(&[][..]));
-        assert_eq!(config.invalid.len(), 4);
-        assert!(config.invalid["legacy"].contains("encrypted_env"));
-        assert!(config.invalid["shorthand"].contains("explicit"));
-        assert!(config.invalid["bad-hook"].contains("backup.mode"));
+    fn only_settings_that_change_what_runs_change_the_revision() {
+        let root = "backup: {bucket: bkp}\n";
+        let app = "image: alpine\nenv: {A: one}\n";
+        let load = |text: &str| {
+            let (_d, c) = infra(&[("automata.yml", root), ("apps/web/automata.yml", text)]);
+            (c.apps[0].hash.clone(), c.apps[0].legacy_hash.clone())
+        };
+        let (hash, legacy) = load(app);
+        let job = "jobs: [{name: j, service: app, schedule: '0 * * * *', command: [ls]}]\n";
+        let (with_job, legacy_with_job) = load(&format!("{app}{job}backup: {{}}\n"));
+        assert_eq!(hash, with_job);
+        assert_ne!(legacy, legacy_with_job);
+        assert_ne!(hash, load("image: alpine\nenv: {A: two}\n").0);
+        assert_ne!(hash, load("image: alpine:3\nenv: {A: one}\n").0);
     }
 
     #[test]
@@ -1101,70 +994,30 @@ mod tests {
             "domain: a.example.com\n",
         ] {
             let dir = tempdir::Dir::new();
-            std::fs::write(dir.0.join("automata.yml"), bad).unwrap();
+            write(&dir.0, &[("automata.yml", &format!("{ROOT}{bad}"))]);
             assert!(load(&dir.0).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn host_secrets_validate_without_files_and_track_only_declared_values() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (repo, _) = infra(&[]);
-        let app = repo.0.join("apps/web");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(app.join("automata.yml"), "secret_env: [API_KEY]\n").unwrap();
-        let host = tempdir::Dir::new();
-        let read = |dir| super::load_with(&repo.0, dir, super::Secrets::default()).unwrap();
-        assert!(read(None).invalid.is_empty());
-        assert!(read(Some(&host.0)).invalid.contains_key("web"));
-
-        std::fs::set_permissions(&host.0, std::fs::Permissions::from_mode(0o700)).unwrap();
-        crate::session::init(&host.0).unwrap();
-        let file = host.0.join("web.env");
-        let write = |value| std::fs::write(&file, value).unwrap();
-        write("API_KEY=$literal#hash\nUNUSED=old\n");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read(Some(&host.0)).invalid["web"].contains("private regular file"));
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let config = read(Some(&host.0));
-        assert_eq!(config.apps[0].env.resolve().unwrap()["API_KEY"], "$literal#hash");
-        assert!(!config.apps[0].env.resolve().unwrap().contains_key("UNUSED"));
-        let revision = &config.apps[0].hash;
-        write("API_KEY=$literal#hash\nUNUSED=changed\n");
-        assert_eq!(&read(Some(&host.0)).apps[0].hash, revision);
-        write("API_KEY=\"first\\nsecond\"\n");
-        let rotated = read(Some(&host.0));
-        assert_eq!(rotated.apps[0].env.resolve().unwrap()["API_KEY"], "first\nsecond");
-        assert_ne!(&rotated.apps[0].hash, revision);
-
-        write("UNUSED=x\n");
-        assert!(read(Some(&host.0)).invalid["web"].contains("missing API_KEY"));
-        write("API_KEY=\"invalid\\q\"\n");
-        let config = read(Some(&host.0));
-        assert!(config.invalid["web"].contains("invalid quoted value for API_KEY"));
-        assert!(!config.invalid["web"].contains("invalid\\q"));
-        std::fs::write(app.join("automata.yml"), "env: {API_KEY: example}\nsecret_env: [API_KEY]\n").unwrap();
-        assert!(read(None).invalid["web"].contains("both env and secret_env"));
-    }
-
-    #[test]
     fn backup_modes() {
-        let r = "backup: {bucket: bkp}\n";
+        let r = "backup: {bucket: bkp, schedule: '0 2 * * *'}\n";
+        let hook = "hook: {service: db, command: dump}";
+        let (b, e) = (format!("backup: {{mode: hook, {hook}}}\n"), format!("backup: {{mode: pause, {hook}}}\n"));
+        let f = format!("backup: {{{hook}}}\n");
         let (_d, c) = infra(&[
             ("automata.yml", r),
-            ("apps/a/automata.yml", "backup: true\n"),
-            ("apps/b/automata.yml", "service: db\nbackup: {before: pg_dump}\n"),
+            ("apps/a/automata.yml", "backup: {}\n"),
+            ("apps/b/automata.yml", &b),
             ("apps/c/automata.yml", "backup: {mode: live, schedule: '0 1 * * *'}\n"),
             ("apps/d/automata.yml", "backup: {mode: hook}\n"),
-            ("apps/e/automata.yml", "backup: {mode: pause, before: x, service: db}\n"),
-            ("apps/f/automata.yml", "backup: {before: x}\n"),
+            ("apps/e/automata.yml", &e),
+            ("apps/f/automata.yml", &f),
         ]);
-        let mode = |n: &str| c.apps.iter().find(|a| a.name == n).unwrap().backup.as_ref().unwrap().mode;
-        assert_eq!(mode("a"), BackupMode::Pause);
-        assert_eq!(mode("b"), BackupMode::Hook);
-        assert_eq!(mode("c"), BackupMode::Live);
+        let backup = |n: &str| c.apps.iter().find(|a| a.name == n).unwrap().backup.clone().unwrap();
+        assert_eq!((backup("a").mode, backup("a").schedule.as_str()), (BackupMode::Pause, "0 2 * * *"));
+        assert_eq!(backup("b").hook.unwrap().service, "db");
+        assert_eq!(backup("c").mode, BackupMode::Live);
         assert_eq!(c.invalid.keys().collect::<Vec<_>>(), ["d", "e", "f"]);
     }
 

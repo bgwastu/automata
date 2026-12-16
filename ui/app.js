@@ -1,4 +1,4 @@
-import { $, appAvatar, appLink, hydrateAppAvatars, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderLogContainers, renderOverview, renderSnapshots, renderDiagnostics, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
+import { $, appAvatar, appLink, renderApps, renderBackupSummary, renderDeployments, renderHeader, renderIssues, renderLogContainers, renderOverview, renderSnapshots, renderDiagnostics, skeleton, snapshotMessage, status, statusHtml, updateHtml } from "/api/dashboard/view.js";
 
 import { followOutput } from "/api/dashboard/logs.js";
 import { dismissToast, toast } from "/api/dashboard/toast.js";
@@ -22,7 +22,7 @@ function route() {
   const hash = new URLSearchParams(location.hash.slice(1));
   const tab = hash.get("view");
   const monitor = monitorRoute();
-  return { name: monitor ? null : hash.get("app"), tab: tab === "task" ? "activity" : tab, container: hash.get("container"), monitor, systemStatus: !!monitor };
+  return { name: monitor ? null : hash.get("app"), tab, container: hash.get("container"), monitor, systemStatus: !!monitor };
 }
 
 function navigate(hash, focus = false) {
@@ -34,10 +34,6 @@ function navigate(hash, focus = false) {
     target.focus();
     window.scrollTo(0, 0);
   }
-}
-
-function goTo(name, tab) {
-  navigate(appLink(name, tab));
 }
 
 const sortValue = {
@@ -72,10 +68,11 @@ function orderedApps() {
 
 function renderInventory() {
   const apps = orderedApps();
+  const query = appSearch.value.trim().toLowerCase();
   appSearch.parentElement.hidden = !view.apps.length;
   $("app-sort").value = `${sortColumn}:${sortDirection}`;
   $("app-order").hidden = !view.apps.length;
-  renderApps(apps, view);
+  renderApps(apps, view, view.invalid.filter((item) => item.name.includes(query)));
 }
 
 function render() {
@@ -100,6 +97,7 @@ function render() {
   activeView = views.includes(tab) && (tab !== "backups" || current?.backup) ? tab : "overview";
 
   renderHeader(view);
+  renderIssues(view, name);
   if (systemStatus) {
     renderDiagnostics(view);
     renderMonitorContext(view, monitor);
@@ -143,8 +141,7 @@ function renderWorkspace(app, container) {
   const runtime = status(app, view.runtime_error);
   $("app-name").textContent = app.name;
   const avatar = $("workspace-avatar");
-  updateHtml(avatar, appAvatar(app, view.demo, "large"));
-  hydrateAppAvatars(avatar);
+  updateHtml(avatar, appAvatar(app, "large"));
   updateHtml($("app-status"), statusHtml(runtime));
   $("app-error").hidden = !app.error && !app.failed;
   $("incident-title").textContent = app.failed ? "Latest deploy failed" : "App needs attention";
@@ -182,7 +179,7 @@ function renderWorkspace(app, container) {
 }
 
 function openPanel(app, tab, id, container) {
-  if (tab === "overview") return openMonitoring($("overview-metrics"), { app: app.name, range: "live" },
+  if (tab === "overview") return openMonitoring($("overview-metrics"), { app: app.name, range: "1h" },
     () => view, { compact: true });
   if (tab === "jobs") return openOperations(app, tab, !view.demo);
   if (tab === "activity") {
@@ -300,23 +297,6 @@ document.addEventListener("click", (event) => {
   navigate(link.hash, !link.matches(".tabs a"));
 });
 window.addEventListener("hashchange", render);
-
-document.addEventListener("keydown", (event) => {
-  if (!view || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
-      event.target.closest("input, textarea, select, [contenteditable]")) return;
-  const key = event.key;
-  const { name, systemStatus } = route();
-  if (key === "Escape" && (name || systemStatus)) return navigate("", true);
-  if (systemStatus) return;
-  if (key === "l" && current) goTo(current.name, "logs");
-  if (key === "t" && current) goTo(current.name, "activity");
-  if (key === "j" || key === "k") {
-    const apps = orderedApps();
-    const index = apps.findIndex((app) => app.name === current?.name);
-    const next = apps[Math.max(0, Math.min(apps.length - 1, index + (key === "j" ? 1 : -1)))];
-    if (next) navigate(appLink(next.name), true);
-  }
-});
 
 async function refresh() {
   if (refreshing) {

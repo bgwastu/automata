@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::{App, Domain};
-use crate::ctx::{AppState, Ctx, Release, now_ms, write_private};
+use crate::ctx::{Ctx, Release, now_ms, write_private};
 use crate::deploy::{self, Target};
 use crate::docker::{self, docker};
 
@@ -44,7 +44,11 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_refs: BTreeMap<String, Vec<String>>,
     pub error: Option<String>,
+    #[serde(default)]
     pub logs: Vec<String>,
+    /// Set when read from the database, where logs are kept apart.
+    #[serde(skip)]
+    pub has_logs: bool,
     /// Present while this attempt's Compose files and images are retained.
     pub release: Option<Release>,
 }
@@ -68,6 +72,7 @@ impl Deployment {
             image_refs: BTreeMap::new(),
             error: None,
             logs: Vec::new(),
+            has_logs: false,
             release: None,
         }
     }
@@ -94,17 +99,31 @@ pub fn domains(ctx: &Ctx, app: &App) -> Vec<Domain> {
         .unwrap_or_else(|| app.domains.clone())
 }
 
-pub fn can_rollback(state: &AppState, entry: &Deployment) -> bool {
+pub fn can_rollback(history: &[Deployment], active: Option<&str>, entry: &Deployment) -> bool {
     entry.release.is_some()
-        && state.deployments.iter().any(|current| {
-            Some(&current.id) == state.active_deployment.as_ref()
-                && current.release.is_some()
-                && !current.same_release(entry)
+        && history.iter().any(|current| {
+            Some(current.id.as_str()) == active && current.release.is_some() && !current.same_release(entry)
         })
 }
 
+/// The app's history, newest first.
+pub fn list(ctx: &Ctx, name: &str) -> Vec<Deployment> {
+    ctx.operations.deployments(name).unwrap_or_else(|error| {
+        tracing::error!("{name}: reading deployment history: {error:#}");
+        Vec::new()
+    })
+}
+
+pub fn get(ctx: &Ctx, name: &str, id: &str) -> Option<Deployment> {
+    ctx.operations.deployment(name, id).unwrap_or_else(|error| {
+        tracing::error!("{name}: reading deployment history: {error:#}");
+        None
+    })
+}
+
 pub fn active(ctx: &Ctx, name: &str) -> Option<Deployment> {
-    ctx.app(name, |app| app.deployments.iter().find(|d| Some(&d.id) == app.active_deployment.as_ref()).cloned())
+    let id = ctx.app(name, |app| app.active_deployment.clone())?;
+    get(ctx, name, &id)
 }
 
 pub async fn seed(ctx: &Ctx, name: &str, domains: Option<&[Domain]>) {
@@ -171,10 +190,14 @@ pub async fn recover(ctx: &Ctx) {
     }
 }
 
-/// Save the new active release and its history together before pruning old build folders.
+/// Record the attempt and, if it now runs, make it the active release before pruning old builds.
 pub async fn finish(ctx: &Ctx, name: &str, mut entry: Deployment, current: Option<Release>, with_logs: bool) {
     if with_logs {
         entry.logs = ctx.log_tail(name, LOG_BYTES);
+    }
+    let recorded = ctx.operations.add_deployment(name, &entry);
+    if let Err(error) = &recorded {
+        tracing::error!("{name}: recording the deployment: {error:#}");
     }
     let replaced = current.is_some();
     ctx.app(name, |app| {
@@ -183,11 +206,33 @@ pub async fn finish(ctx: &Ctx, name: &str, mut entry: Deployment, current: Optio
             app.current = Some(release);
             app.active_deployment = Some(entry.id.clone());
         }
-        app.deployments.insert(0, entry);
-        limit(&mut app.deployments, app.active_deployment.as_deref());
     });
-    if ctx.save_state().await && replaced {
+    if ctx.save_state().await && replaced && recorded.is_ok() {
         prune_builds(ctx, name).await;
+    }
+}
+
+/// Apply the history limits and delete the build folders nothing refers to anymore. Deletes
+/// nothing unless the history could be read and saved.
+async fn prune_builds(ctx: &Ctx, name: &str) {
+    let (active, current) =
+        ctx.app(name, |app| (app.active_deployment.clone(), app.current.as_ref().map(|c| c.dir.clone())));
+    let result = ctx.operations.deployments(name).and_then(|mut history| {
+        limit(&mut history, active.as_deref());
+        ctx.operations.retain_deployments(name, &history)?;
+        Ok(history)
+    });
+    let history = match result {
+        Ok(history) => history,
+        Err(error) => return tracing::error!("{name}: pruning deployment history: {error:#}"),
+    };
+    let keep: BTreeSet<PathBuf> =
+        current.into_iter().chain(history.into_iter().filter_map(|d| d.release).map(|r| r.dir)).collect();
+    let Ok(mut dirs) = tokio::fs::read_dir(ctx.builds(name)).await else { return };
+    while let Ok(Some(dir)) = dirs.next_entry().await {
+        if !keep.contains(&dir.path()) {
+            let _ = tokio::fs::remove_dir_all(dir.path()).await;
+        }
     }
 }
 
@@ -215,22 +260,6 @@ fn limit(history: &mut Vec<Deployment>, active: Option<&str>) {
         let first = d.release.as_ref().is_some_and(|r| represented.insert((r.dir.clone(), d.images.clone())));
         count <= HISTORY_LIMIT || first || Some(d.id.as_str()) == active
     });
-}
-
-async fn prune_builds(ctx: &Ctx, name: &str) {
-    let keep: BTreeSet<PathBuf> = ctx.app(name, |app| {
-        app.current
-            .iter()
-            .chain(app.deployments.iter().filter_map(|d| d.release.as_ref()))
-            .map(|r| r.dir.clone())
-            .collect()
-    });
-    let Ok(mut dirs) = tokio::fs::read_dir(ctx.builds(name)).await else { return };
-    while let Ok(Some(dir)) = dirs.next_entry().await {
-        if !keep.contains(&dir.path()) {
-            let _ = tokio::fs::remove_dir_all(dir.path()).await;
-        }
-    }
 }
 
 pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Release) {
@@ -372,21 +401,18 @@ async fn pin_images(images: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// Docker's image prune also keeps images referenced by stopped containers.
+/// Release the images no retained deployment needs, and delete them if nothing else uses them.
 pub async fn prune_guards(ctx: &Ctx) -> Result<()> {
-    let keep = ctx.state(|s| {
-        s.apps
-            .values()
-            .flat_map(|app| &app.deployments)
-            .filter(|d| d.release.is_some())
-            .flat_map(|d| d.images.values().cloned())
-            .collect::<BTreeSet<_>>()
-    });
+    let keep = ctx.operations.retained_images()?;
     let guards = docker::output(docker(["ps", "-aq", "--filter", &format!("label={IMAGE_GUARD}")])).await?;
     for guard in guards.split_whitespace() {
         let image = docker::output(docker(["container", "inspect", "-f", "{{.Image}}", guard])).await?;
-        if !keep.contains(image.trim()) {
+        let image = image.trim();
+        if !keep.contains(image) {
             docker::output(docker(["container", "rm", "-v", guard])).await?;
+            // Both fail harmlessly while another tag or a container still needs the image.
+            let _ = docker::output(docker(["image", "rm", &format!("automata-retained:{}", image_key(image)?)])).await;
+            let _ = docker::output(docker(["image", "rm", image])).await;
         }
     }
     Ok(())
@@ -421,9 +447,7 @@ pub async fn start(ctx: &Ctx, name: &str, entry: &Deployment) -> Result<()> {
 pub async fn rollback(ctx: &Ctx, name: &str, id: &str) -> Result<()> {
     let previous =
         active(ctx, name).filter(|d| d.release.is_some()).context("the current deployment cannot be restored")?;
-    let selected = ctx
-        .app(name, |app| app.deployments.iter().find(|d| d.id == id && d.release.is_some()).cloned())
-        .context("this release is no longer retained")?;
+    let selected = get(ctx, name, id).filter(|d| d.release.is_some()).context("this release is no longer retained")?;
     if previous.same_release(&selected) {
         bail!("this deployment is already running");
     }
@@ -441,6 +465,7 @@ pub async fn rollback(ctx: &Ctx, name: &str, id: &str) -> Result<()> {
             ctx.app(name, |app| {
                 app.rollback_hold = true;
                 app.failed = None;
+                app.retry = None;
                 app.error = None;
             });
             ctx.log(name, "rollback complete");
@@ -481,7 +506,6 @@ mod tests {
             compose: PathBuf::from("compose.yaml"),
             at: 0,
             domains: None,
-            encrypted_environment: false,
         });
         entry
     }
@@ -501,9 +525,35 @@ mod tests {
         let mut deployments: Vec<_> = (0..40).map(|i| entry(i, Some(i % 2))).collect();
         limit(&mut deployments, Some("0"));
         assert_eq!(deployments.len(), HISTORY_LIMIT);
-        let state = AppState { active_deployment: Some("0".into()), deployments, ..Default::default() };
-        assert!(!can_rollback(&state, &state.deployments[2]));
-        assert!(can_rollback(&state, &state.deployments[1]));
+        assert!(!can_rollback(&deployments, Some("0"), &deployments[2]));
+        assert!(can_rollback(&deployments, Some("0"), &deployments[1]));
+    }
+
+    #[test]
+    fn history_round_trips_through_the_database() {
+        let path = std::env::temp_dir().join(format!("automata-history-test-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let db = crate::operations::Operations::open(&path.join("operations.sqlite")).unwrap();
+        let mut newest = entry(2, Some(2));
+        newest.logs = vec!["one".into(), "two".into()];
+        newest.images = BTreeMap::from([("app".into(), "sha256:two".into())]);
+        let older = entry(1, Some(1));
+        for _ in 0..2 {
+            db.import_deployments("web", &[newest.clone(), older.clone()]).unwrap();
+        }
+        let history = db.deployments("web").unwrap();
+        assert_eq!(history.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+        assert!(history[0].has_logs && !history[1].has_logs && history[0].logs.is_empty());
+        assert_eq!(db.deployment_logs("web", "2").unwrap().as_deref(), Some("one\ntwo"));
+        assert_eq!(db.retained_images().unwrap().into_iter().collect::<Vec<_>>(), ["sha256:two"]);
+
+        let mut pruned = history[0].clone();
+        pruned.release = None;
+        db.retain_deployments("web", &[pruned]).unwrap();
+        let history = db.deployments("web").unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].release.is_none() && history[0].has_logs);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -519,7 +569,7 @@ mod tests {
         .unwrap();
         let app = &state.apps["demo"];
         assert_eq!(app.current.as_ref().unwrap().rev, "previous");
-        assert!(app.deployments.is_empty());
+        assert!(app.deployments.is_empty() && app.retry.is_none());
         assert!(app.pending_deployment.is_none());
         assert!(!app.rollback_hold);
     }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, watch};
 
@@ -28,26 +28,36 @@ pub struct Release {
     pub at: i64,
     #[serde(default)]
     pub domains: Option<Vec<crate::config::Domain>>,
-    #[serde(default)]
-    pub encrypted_environment: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     pub current: Option<Release>,
+    /// Where 0.16 kept history. Moved to the database at startup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deployments: Vec<crate::history::Deployment>,
     pub active_deployment: Option<String>,
     pub rollback_hold: bool,
     pub pending_deployment: Option<crate::history::Deployment>,
     pub pending_restore: Option<crate::backup::PendingRestore>,
-    /// A rev that failed to deploy. Reconcile skips it until the rev changes or an operator requests a sync.
+    /// A rev that failed to deploy. Reconcile skips it until the rev changes, an operator requests
+    /// a sync, or a retry is due.
     pub failed: Option<String>,
+    pub retry: Option<Retry>,
     pub error: Option<String>,
     pub backup: Option<Outcome>,
     pub images: Option<Outcome>,
     /// Image ids that failed after an update, by service, so the next check does not retry them.
     pub bad_images: BTreeMap<String, String>,
+}
+
+/// Retries of a deploy that failed before it touched the running containers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Retry {
+    pub attempts: u32,
+    /// When to try again. `None` once the attempts are used up.
+    pub at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +120,9 @@ pub struct SelfStatus {
     pub version: &'static str,
     pub latest: Option<String>,
     pub error: Option<String>,
+    /// `error` is about installing a release, not only about looking for one.
+    #[serde(skip)]
+    pub install_failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -151,7 +164,6 @@ pub struct Ctx {
     queue: tokio::sync::Mutex<()>,
     logs: Mutex<HashMap<String, Log>>,
     pub changed: watch::Sender<u64>,
-    pub metric_samples: watch::Sender<i64>,
     pub wake: Notify,
     pub scheduler: Scheduler,
     pub operations: crate::operations::Operations,
@@ -169,17 +181,16 @@ impl Ctx {
         // state.json holds the tunnel token, and builds/ holds each app's private environment.
         std::fs::set_permissions(&env.data, std::fs::Permissions::from_mode(0o700))?;
         let state_path = env.data.join("state.json");
-        let state = match std::fs::read(&state_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(_) => State::default(),
-        };
+        let mut state = load_state(&state_path)?;
         let operations = crate::operations::Operations::open(&env.data.join("operations.sqlite"))?;
+        import_history(&state_path, &mut state, &operations)?;
         Ok(Arc::new(Ctx {
             http: reqwest::Client::builder()
                 .user_agent(concat!("automata/", env!("CARGO_PKG_VERSION")))
                 // Servers drop idle keep-alive connections after a while. Dropping ours first means
                 // a sync every few minutes does not reuse one that is already closed.
                 .pool_idle_timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(20))
                 .build()?,
             commits: crate::commits::Catalog::open(&env.data),
             env,
@@ -199,7 +210,6 @@ impl Ctx {
             queue: tokio::sync::Mutex::new(()),
             logs: Mutex::default(),
             changed: watch::channel(0).0,
-            metric_samples: watch::channel(0).0,
             wake: Notify::new(),
             scheduler: Scheduler::default(),
             operations,
@@ -228,12 +238,10 @@ impl Ctx {
     pub async fn save_state(&self) -> bool {
         let _w = self.write.lock().await;
         let json = self.state(|s| serde_json::to_vec_pretty(s)).expect("state serializes");
-        let tmp = self.state_path.with_extension("json.tmp");
-        let res = async {
-            write_private(&tmp, &json).await?;
-            tokio::fs::rename(&tmp, &self.state_path).await
-        };
-        let res = res.await;
+        let path = self.state_path.clone();
+        let res = tokio::task::spawn_blocking(move || replace_file(&path, &json))
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)));
         if let Err(e) = &res {
             tracing::error!("saving state: {e}");
         }
@@ -330,11 +338,30 @@ impl Ctx {
         Ok(Some(id))
     }
 
-    pub async fn try_queue<T>(&self, name: &str, label: &str, task: impl Future<Output = T>) -> Option<T> {
+    /// Start a task for an app without waiting for it, unless the app already has one, so a long
+    /// build never holds up the sync loop. The task returns whether the loop should look again as
+    /// soon as it finishes; after a failure it should not, or it would start it again at once.
+    pub fn spawn<F, T>(self: &Arc<Self>, name: &str, label: &'static str, task: F)
+    where
+        F: FnOnce(Arc<Self>, String) -> T,
+        T: Future<Output = bool> + Send + 'static,
+    {
         if !self.reserve(name, label, true) {
-            return None;
+            return;
         }
-        Some(self.run_reserved(name, label, true, task).await)
+        let name = name.to_string();
+        let task = task(self.clone(), name.clone());
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            if ctx.run_reserved(&name, label, true, task).await {
+                ctx.reconcile();
+            }
+        });
+    }
+
+    /// Whether any task is queued or running.
+    pub fn any_busy(&self) -> bool {
+        !self.busy.lock().unwrap().is_empty()
     }
 
     pub fn dispatch_job(self: &Arc<Self>, run: crate::operations::Pending) {
@@ -435,6 +462,46 @@ impl Ctx {
     pub fn data(&self) -> &Path {
         &self.env.data
     }
+}
+
+/// Only a missing file means a new host. Starting empty after any other error would overwrite the
+/// tunnel, DNS and Access ownership records at the next save.
+fn load_state(path: &Path) -> Result<State> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Move the history 0.16 kept in `state.json` into the database.
+fn import_history(path: &Path, state: &mut State, operations: &crate::operations::Operations) -> Result<()> {
+    if state.apps.values().all(|app| app.deployments.is_empty()) {
+        return Ok(());
+    }
+    std::fs::copy(path, path.with_extension("json.pre-0.17")).context("backing up state.json")?;
+    for (name, app) in &mut state.apps {
+        operations.import_deployments(name, &app.deployments).with_context(|| format!("importing {name} history"))?;
+        app.deployments.clear();
+    }
+    replace_file(path, &serde_json::to_vec_pretty(state)?).context("saving state.json")?;
+    Ok(())
+}
+
+/// Replace a private file so that a crash or power cut leaves the old or the new contents.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    let tmp = PathBuf::from(name);
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
 }
 
 /// Write a file only root can read, whatever the umask.

@@ -1,5 +1,6 @@
-//! Durable job definitions, run history, and backup activity. Deployment history stays in state.json.
+//! Durable history: jobs and their runs, deployments, app activity, operator actions and alerts.
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{Outcome, now_ms};
+use crate::history::Deployment;
 
 pub const JOB_LIMIT: usize = 100;
 const HISTORY_LIMIT: i64 = 100;
@@ -89,7 +91,6 @@ struct StoredJob {
     id: i64,
     spec: JobSpec,
     next_at: Option<i64>,
-    managed: bool,
     deleted: bool,
 }
 
@@ -170,7 +171,7 @@ impl Operations {
              BEGIN;
              CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, name TEXT NOT NULL,
-                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER, managed INTEGER NOT NULL DEFAULT 0
+                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER
              );
              CREATE UNIQUE INDEX IF NOT EXISTS job_names ON jobs(app, name) WHERE deleted_at IS NULL;
              CREATE TABLE IF NOT EXISTS job_runs (
@@ -191,15 +192,14 @@ impl Operations {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, app TEXT, reference INTEGER,
                 status TEXT NOT NULL, created_at INTEGER NOT NULL, finished_at INTEGER, logs TEXT NOT NULL DEFAULT ''
              );
+             CREATE TABLE IF NOT EXISTS deployments (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, id TEXT NOT NULL,
+                data TEXT NOT NULL, logs TEXT NOT NULL DEFAULT ''
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS deployment_ids ON deployments(app, id);
+             CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, title TEXT NOT NULL, at INTEGER NOT NULL);
              COMMIT;",
         )?;
-        let managed: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='managed')", [], |r| {
-                r.get(0)
-            })?;
-        if !managed {
-            conn.execute("ALTER TABLE jobs ADD COLUMN managed INTEGER NOT NULL DEFAULT 0", [])?;
-        }
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -212,37 +212,30 @@ impl Operations {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn reconcile_jobs(&self, app: &str, desired: Option<&[JobSpec]>) -> Result<()> {
+    pub fn reconcile_jobs(&self, app: &str, desired: &[JobSpec]) -> Result<()> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         let stored = {
             let mut stmt = tx.prepare(
-                "SELECT id,spec,next_at,managed,deleted_at IS NOT NULL FROM jobs WHERE app=?
+                "SELECT id,spec,next_at,deleted_at IS NOT NULL FROM jobs WHERE app=?
                  ORDER BY deleted_at IS NOT NULL,id DESC",
             )?;
             stmt.query_map([app], |row| {
-                Ok(StoredJob {
-                    id: row.get(0)?,
-                    spec: parse_spec(row, 1)?,
-                    next_at: row.get(2)?,
-                    managed: row.get(3)?,
-                    deleted: row.get(4)?,
-                })
+                Ok(StoredJob { id: row.get(0)?, spec: parse_spec(row, 1)?, next_at: row.get(2)?, deleted: row.get(3)? })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let specs = desired.unwrap_or_default();
         let mut cancelled = false;
-        for spec in specs {
-            let old = stored.iter().find(|job| job.spec.name == spec.name && (!job.deleted || job.managed));
-            if let Some(old) = old {
-                if old.managed && !old.deleted && old.spec == *spec {
+        for spec in desired {
+            // A job that comes back keeps its id and run history.
+            if let Some(old) = stored.iter().find(|job| job.spec.name == spec.name) {
+                if !old.deleted && old.spec == *spec {
                     continue;
                 }
                 let new_schedule = old.deleted || old.spec.schedule != spec.schedule || old.spec.paused != spec.paused;
                 let next = if new_schedule { spec.next() } else { old.next_at };
                 tx.execute(
-                    "UPDATE jobs SET spec=?1,next_at=?2,managed=1,deleted_at=NULL WHERE id=?3",
+                    "UPDATE jobs SET spec=?1,next_at=?2,deleted_at=NULL WHERE id=?3",
                     params![serde_json::to_string(spec)?, next, old.id],
                 )?;
                 if new_schedule && !old.deleted {
@@ -254,13 +247,13 @@ impl Operations {
                 }
             } else {
                 tx.execute(
-                    "INSERT INTO jobs(app,name,spec,next_at,managed) VALUES(?,?,?,?,1)",
+                    "INSERT INTO jobs(app,name,spec,next_at) VALUES(?,?,?,?)",
                     params![app, spec.name, serde_json::to_string(spec)?, spec.next()],
                 )?;
             }
         }
-        for old in stored.iter().filter(|job| !job.deleted && (job.managed || desired.is_some())) {
-            if specs.iter().any(|spec| spec.name == old.spec.name) {
+        for old in stored.iter().filter(|job| !job.deleted) {
+            if desired.iter().any(|spec| spec.name == old.spec.name) {
                 continue;
             }
             tx.execute("UPDATE jobs SET deleted_at=?,next_at=NULL WHERE id=?", params![now_ms(), old.id])?;
@@ -493,7 +486,8 @@ impl Operations {
             .optional()?)
     }
 
-    pub fn backup(&self, app: &str, kind: &'static str, outcome: &Outcome) -> Result<()> {
+    /// Record a backup, restore or Access change for an app.
+    pub fn record_activity(&self, app: &str, kind: &'static str, outcome: &Outcome) -> Result<()> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute(
@@ -509,7 +503,7 @@ impl Operations {
         Ok(())
     }
 
-    pub fn backups(&self, app: &str) -> Result<Vec<Activity>> {
+    pub fn activity(&self, app: &str) -> Result<Vec<Activity>> {
         let conn = self.0.lock().unwrap();
         let mut stmt =
             conn.prepare("SELECT kind,at,ok,message FROM backup_activity WHERE app=? ORDER BY id DESC LIMIT 50")?;
@@ -535,6 +529,121 @@ impl Operations {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+
+    pub fn add_deployment(&self, app: &str, entry: &Deployment) -> Result<()> {
+        let conn = self.0.lock().unwrap();
+        insert_deployment(&conn, app, entry)
+    }
+
+    /// Take over history that 0.16 kept in `state.json`, given newest first. Safe to repeat.
+    pub fn import_deployments(&self, app: &str, newest_first: &[Deployment]) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        for entry in newest_first.iter().rev() {
+            insert_deployment(&tx, app, entry)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Newest first, without logs.
+    pub fn deployments(&self, app: &str) -> Result<Vec<Deployment>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data, logs != '' FROM deployments WHERE app=? ORDER BY seq DESC")?;
+        Ok(stmt.query_map([app], parse_deployment)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn deployment(&self, app: &str, id: &str) -> Result<Option<Deployment>> {
+        let conn = self.0.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT data, logs != '' FROM deployments WHERE app=? AND id=?", [app, id], parse_deployment)
+            .optional()?)
+    }
+
+    pub fn deployment_logs(&self, app: &str, id: &str) -> Result<Option<String>> {
+        let conn = self.0.lock().unwrap();
+        Ok(conn.query_row("SELECT logs FROM deployments WHERE app=? AND id=?", [app, id], |r| r.get(0)).optional()?)
+    }
+
+    /// Keep exactly these entries, saving what changed in them. Their logs stay.
+    pub fn retain_deployments(&self, app: &str, keep: &[Deployment]) -> Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let stored = {
+            let mut stmt = tx.prepare("SELECT id FROM deployments WHERE app=?")?;
+            stmt.query_map([app], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let kept: BTreeSet<_> = keep.iter().map(|entry| entry.id.as_str()).collect();
+        for id in stored.iter().filter(|id| !kept.contains(id.as_str())) {
+            tx.execute("DELETE FROM deployments WHERE app=? AND id=?", [app, id])?;
+        }
+        for entry in keep {
+            tx.execute(
+                "UPDATE deployments SET data=?3 WHERE app=?1 AND id=?2 AND data != ?3",
+                params![app, entry.id, deployment_json(entry)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_deployments(&self, app: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM deployments WHERE app=?", [app])?;
+        Ok(())
+    }
+
+    /// Image ids that any retained release still needs.
+    pub fn retained_images(&self) -> Result<BTreeSet<String>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT data, 0 FROM deployments")?;
+        let entries = stmt.query_map([], parse_deployment)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(entries.into_iter().filter(|d| d.release.is_some()).flat_map(|d| d.images.into_values()).collect())
+    }
+
+    /// Alerts that were sent and have not been resolved.
+    pub fn alerts(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key, title FROM alerts ORDER BY at")?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_alert(&self, key: &str, title: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO alerts(key,title,at) VALUES(?,?,?)", params![key, title, now_ms()])?;
+        Ok(())
+    }
+
+    pub fn remove_alert(&self, key: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM alerts WHERE key=?", [key])?;
+        Ok(())
+    }
+}
+
+/// The entry as stored; logs have their own column.
+fn deployment_json(entry: &Deployment) -> Result<String> {
+    let mut value = serde_json::to_value(entry)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("logs".into(), serde_json::json!([]));
+    }
+    Ok(value.to_string())
+}
+
+fn insert_deployment(conn: &Connection, app: &str, entry: &Deployment) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO deployments(app,id,data,logs) VALUES(?,?,?,?)",
+        params![app, entry.id, deployment_json(entry)?, entry.logs.join("\n")],
+    )?;
+    Ok(())
+}
+
+fn parse_deployment(row: &Row<'_>) -> rusqlite::Result<Deployment> {
+    let json: String = row.get(0)?;
+    let mut entry: Deployment = serde_json::from_str(&json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
+    entry.has_logs = row.get(1)?;
+    Ok(entry)
 }
 
 fn trim_runs(conn: &Connection, app: &str) -> Result<()> {
@@ -589,40 +698,26 @@ mod tests {
     }
 
     #[test]
-    fn yaml_adopts_a_legacy_job_and_preserves_the_scheduler_and_history() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, name TEXT NOT NULL,
-                spec TEXT NOT NULL, next_at INTEGER, deleted_at INTEGER);",
-        )
-        .unwrap();
+    fn a_job_that_comes_back_keeps_its_id_schedule_and_history() {
+        let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
         let spec = job("0 * * * *");
-        let next = now_ms() + 30_000;
-        conn.execute(
-            "INSERT INTO jobs(app,name,spec,next_at) VALUES('demo',?,?,?)",
-            params![spec.name, serde_json::to_string(&spec).unwrap(), next],
-        )
-        .unwrap();
-        let db = Operations::init(conn).unwrap();
-        db.reconcile_jobs("demo", None).unwrap();
-        let id = db.jobs("demo").unwrap()[0].id;
-        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
-        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
-        let jobs = db.jobs("demo").unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!((jobs[0].id, jobs[0].next_at), (id, Some(next)));
+        let specs = std::slice::from_ref(&spec);
+        db.reconcile_jobs("demo", specs).unwrap();
+        let (id, next) = (db.jobs("demo").unwrap()[0].id, db.jobs("demo").unwrap()[0].next_at);
+        db.reconcile_jobs("demo", specs).unwrap();
+        assert_eq!((db.jobs("demo").unwrap()[0].id, db.jobs("demo").unwrap()[0].next_at), (id, next));
 
         assert!(matches!(db.enqueue("other", id).unwrap(), Edit::Missing));
         let Edit::Done((run, _)) = db.enqueue("demo", id).unwrap() else { panic!("queue") };
         assert!(db.claim(run).unwrap().is_some());
-        db.reconcile_jobs("demo", None).unwrap();
+        db.reconcile_jobs("demo", &[]).unwrap();
         assert!(db.jobs("demo").unwrap().is_empty());
-        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        db.reconcile_jobs("demo", specs).unwrap();
         assert_eq!(db.jobs("demo").unwrap()[0].id, id);
         assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Conflict(_)));
         db.finish("demo", run, "succeeded", None, "output").unwrap();
         let Edit::Done((queued, _)) = db.enqueue("demo", id).unwrap() else { panic!("queue again") };
-        db.reconcile_jobs("demo", Some(&[])).unwrap();
+        db.reconcile_jobs("demo", &[]).unwrap();
         assert!(db.claim(queued).unwrap().is_none());
         assert_eq!(db.runs("demo").unwrap().len(), 2);
         assert_eq!(db.logs("demo", run).unwrap().as_deref(), Some("output"));
@@ -632,14 +727,14 @@ mod tests {
     fn pausing_cancels_a_queued_occurrence_but_allows_manual_runs() {
         let db = Operations::init(Connection::open_in_memory().unwrap()).unwrap();
         let mut spec = job("* * * * *");
-        db.reconcile_jobs("demo", Some(std::slice::from_ref(&spec))).unwrap();
+        db.reconcile_jobs("demo", std::slice::from_ref(&spec)).unwrap();
         let id = db.jobs("demo").unwrap()[0].id;
         db.0.lock().unwrap().execute("UPDATE jobs SET next_at=? WHERE id=?", params![now_ms() - 1, id]).unwrap();
         assert!(db.schedule(|app| app == "demo").unwrap());
         let scheduled = db.runs("demo").unwrap().pop().unwrap();
         assert!(scheduled.scheduled_at.is_some());
         spec.paused = true;
-        db.reconcile_jobs("demo", Some(&[spec])).unwrap();
+        db.reconcile_jobs("demo", &[spec]).unwrap();
         assert_eq!(db.runs("demo").unwrap()[0].status, "cancelled");
         assert!(db.claim(scheduled.id).unwrap().is_none());
         assert!(matches!(db.enqueue("demo", id).unwrap(), Edit::Done(_)));

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "RawApp",
+  "title": "Automata app config",
   "type": "object",
   "properties": {
     "backup": {
@@ -75,16 +75,6 @@
       "description": "Desired Cloudflare Access rules.",
       "type": "object",
       "properties": {
-        "allow_emails": {
-          "description": "Inline allowlist. Specify either allow_emails or policy.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
         "application_id": {
           "description": "Existing dedicated Cloudflare Access application to adopt during sync.",
           "type": [
@@ -94,10 +84,7 @@
         },
         "policy": {
           "description": "Name of a reusable policy from the root access_policies map.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "protect": {
           "type": "array",
@@ -115,19 +102,36 @@
       },
       "additionalProperties": false,
       "required": [
+        "policy",
         "protect"
+      ]
+    },
+    "BackupHook": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "command"
       ]
     },
     "BackupMode": {
       "description": "How to get a consistent copy of the volumes.",
       "oneOf": [
         {
-          "description": "Freeze the app's containers while the volumes are copied. Safe for SQLite and most\ndatabases; requests wait for a few seconds instead of failing.",
+          "description": "Freeze the app's containers while the volumes are copied. Safe for SQLite and most\ndatabases; requests wait until the copy finishes instead of failing.",
           "type": "string",
           "const": "pause"
         },
         {
-          "description": "Run `before` in `service` (like a database dump into the volume), then copy while running.",
+          "description": "Run the hook (like a database dump into the volume), then copy while running.",
           "type": "string",
           "const": "hook"
         },
@@ -176,35 +180,12 @@
       ]
     },
     "RawAppBackup": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/RawBackupOptions"
-        }
-      ]
-    },
-    "RawBackupHook": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "string"
-        },
-        "service": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "service",
-        "command"
-      ]
-    },
-    "RawBackupOptions": {
       "type": "object",
       "properties": {
         "hook": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RawBackupHook"
+              "$ref": "#/$defs/BackupHook"
             },
             {
               "type": "null"

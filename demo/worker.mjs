@@ -3,7 +3,7 @@ import cargo from "../Cargo.toml";
 const version = cargo.match(/^version = "(.+)"$/m)[1];
 
 const minute = 60_000;
-const liveStep = 5_000;
+const sampleEvery = 30_000;
 let scenarioAt;
 const hour = 60 * minute;
 const day = 24 * hour;
@@ -62,11 +62,13 @@ function appState(sample, now) {
     failed: sample.failure ? nextCommit : null, error: sample.failure || null, busy: sample.deploying ? "deploy" : null,
     deployment_phase: sample.deploying ? "running" : null,
     deployment_activity_at: sample.deploying ? now - 2 * minute : sample.failure ? now - 28 * minute : deployed,
-    backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true } } : null,
+    backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true, message: null } } : null,
     running_deploy: {
       id: "current", kind: sample.image ? "image_update" : "deploy",
       git: sourceGit(sample), infra_git: infraGit(), image_names: sample.services, has_logs: true,
+      image_refs: {}, updated_services: [],
     },
+    images: null,
     history_head: sample.failure ? "failed" : "current", rollback_hold: false,
   };
 }
@@ -74,9 +76,11 @@ function appState(sample, now) {
 function status(now) {
   return {
     demo: true, version, latest: null,
-    domain: "automata-demo.wastu.workers.dev", auth: { mode: "demo", access: "off", password: false },
+    domain: "automata-demo.wastu.workers.dev",
+    auth: { mode: "demo", access: "off", password: false, access_error: null, user: null },
     infra: {
-      repo: "example/studio-infra", applied_git: infraGit(), desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
+      repo: "example/studio-infra", commit: infraCommit, applied_git: infraGit(), desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
+      desired_git: infraGit(), error: null, access_blocked: false,
       result: true, synced_at: now - 2 * minute, applied: { commit: infraCommit, at: now - 3 * hour },
       access_management: { checked_at: now - 2 * minute, problem: null },
     },
@@ -86,6 +90,10 @@ function status(now) {
       backup: { bucket: "studio-backups", prefix: "", schedule: "0 3 * * *" },
     },
     apps: samples.map(sample => appState(sample, now)), invalid: [],
+    issues: samples.filter(sample => sample.failure).map(sample => ({
+      key: `app:${sample.name}:error`, app: sample.name, title: `${sample.name}: deploy failed`, detail: sample.failure,
+    })),
+    commit_catalog: 0, self_error: null, runtime_error: null, tunnel_error: null, busy: null,
   };
 }
 
@@ -94,7 +102,7 @@ function deployments(sample, now) {
   const current = {
     id: "current", kind: app.running_deploy.kind, active: true, rev: app.revision, at: app.deployed_at,
     commit: app.source_commit, git: sourceGit(sample), infra_commit: infraCommit, infra_git: infraGit(),
-    images: sample.services, image_names: sample.services, has_logs: true,
+    images: sample.services, image_names: sample.services, has_logs: true, image_refs: {}, updated_services: [],
   };
   const previous = {
     ...current, id: "previous", kind: "deploy", active: false, rev: "8fd652a", at: current.at - 3 * day, can_rollback: true,
@@ -117,15 +125,22 @@ function snapshots(sample, now) {
     });
 }
 
+const run = (id, name, status, finished_at, message) => ({
+  id, job_id: 1, name, status, message, queued_at: finished_at - 2000, started_at: finished_at - 1000, finished_at,
+  scheduled_at: finished_at - 2000,
+});
+
 function jobs(sample, now) {
   const service = Object.keys(sample.services)[0];
   if (!sample.job) return { jobs: [], runs: [], services: [service], timezone: "UTC" };
   return {
-    jobs: [{ id: 1, name: sample.job, service, schedule: "15 * * * *", next_at: now + 19 * minute }],
+    jobs: [{
+      id: 1, name: sample.job, service, schedule: "15 * * * *", next_at: now + 19 * minute,
+      command: ["node", "scripts/refresh.js"], timeout_seconds: 300, paused: false,
+    }],
     runs: [
-      { id: 2, name: sample.job, status: "succeeded", finished_at: now - 41 * minute },
-      { id: 1, name: sample.job, status: "failed", finished_at: now - 101 * minute,
-        message: "The upstream request timed out. The next scheduled run succeeded." },
+      run(2, sample.job, "succeeded", now - 41 * minute, null),
+      run(1, sample.job, "failed", now - 101 * minute, "The upstream request timed out. The next scheduled run succeeded."),
     ],
     services: [service], timezone: "UTC",
   };
@@ -134,72 +149,59 @@ function jobs(sample, now) {
 function activity(sample, now) {
   const entries = deployments(sample, now).map(entry => ({
     kind: "deployment", label: entry.git?.subject || entry.infra_git.subject, at: entry.at,
-    status: entry.error ? "failed" : "succeeded", detail: entry.error,
+    status: entry.error ? "failed" : "succeeded", detail: entry.error, target: "deployments",
   }));
-  if (sample.backup) entries.push({ kind: "backup", label: "Backup", at: now - 17 * hour, status: "succeeded" });
+  if (sample.backup) entries.push({ kind: "backup", label: "Backup", at: now - 17 * hour, status: "succeeded", detail: null, target: "backups" });
   if (sample.managed) entries.push({
     kind: "access_apply", label: "Applied Access policy", at: now - 2 * day, status: "succeeded", detail: sample.managed[0],
+    target: "overview",
   });
   for (const run of jobs(sample, now).runs) {
-    entries.push({ kind: "job", at: run.finished_at, label: run.name, status: run.status, detail: run.message });
+    entries.push({ kind: "job", at: run.finished_at, label: run.name, status: run.status, detail: run.message, target: "jobs" });
   }
   return entries.sort((a, b) => b.at - a.at);
 }
 
-const horizons = { live: [5 * minute, liveStep], "1h": [hour, 30_000], "6h": [6 * hour, 2 * minute], "24h": [day, 5 * minute],
-  "7d": [7 * day, hour], "30d": [30 * day, 4 * hour] };
+const horizons = { "1h": [hour, sampleEvery], "24h": [day, 5 * minute], "7d": [7 * day, hour], "30d": [30 * day, 4 * hour] };
 const mib = 1024 ** 2;
 const gib = 1024 ** 3;
 
-function readings(sample, service, at) {
+function readings(sample, at) {
   const age = scenarioAt - at;
   const shape = (1 + Math.sin(age / (7.2 * minute)) * Math.cos(age / (42 * minute))) / 2;
-  const noise = (1 + Math.sin(at / 13_000)) * 0.5;
+  const noise = (1 + Math.sin(at / 130_000)) * 0.5;
   const isStudio = sample?.name === "studio-api";
-  const spikes = age > 3 * minute && age < 9 * minute ? Math.sin(Math.PI * (age - 3 * minute) / (6 * minute)) : 0;
-  const cpu = sample ? (isStudio ? 9 : 4) * shape + noise + (isStudio ? 60 * spikes : 0) : 28 + shape * 22 + noise * 10 + spikes * 24;
-  const parts = Object.keys(sample?.services || {});
-  const share = service ? (parts.length === 1 ? 1 : service === "web" ? 0.58 : service === "db" ? 0.32 : 0.1) : 1;
+  const spikes = age > 3 * minute && age < 15 * minute ? Math.sin(Math.PI * (age - 3 * minute) / (12 * minute)) : 0;
   return {
-    cpu: cpu * share,
-    memory: (sample ? ((isStudio ? 725 : 180) + shape * 58 + spikes * 220) * share * mib :
-      (5.4 + shape * 1.2 + spikes * 2) * gib),
+    cpu: sample ? (isStudio ? 9 : 4) * shape + noise + (isStudio ? 60 * spikes : 0) : 28 + shape * 22 + noise * 10 + spikes * 24,
+    memory: sample ? ((isStudio ? 725 : 180) + shape * 58 + spikes * 220) * mib : (5.4 + shape * 1.2 + spikes * 2) * gib,
     memory_limit: sample ? null : 16 * gib,
     disk: sample ? null : (71.4 - Math.min(age / day, 29) * 0.16 + shape * 0.35) * gib,
     disk_limit: sample ? null : 96 * gib,
-    rx: (sample ? (isStudio ? 45 : 6) + shape * 43 + spikes * 250 : 330 + shape * 430 + spikes * 1450) * 1024 * share,
-    tx: (sample ? (isStudio ? 28 : 3) + noise * 37 + spikes * 130 : 215 + noise * 260 + spikes * 520) * 1024 * share,
+    rx: (sample ? (isStudio ? 45 : 6) + shape * 43 + spikes * 250 : 330 + shape * 430 + spikes * 1450) * 1024,
+    tx: (sample ? (isStudio ? 28 : 3) + noise * 37 + spikes * 130 : 215 + noise * 260 + spikes * 520) * 1024,
   };
 }
 
 function monitoring(params, now) {
-  const range = params.get("range") || "live";
-  const horizon = Object.hasOwn(horizons, range) && horizons[range];
-  const app = params.get("app"), service = params.get("service"), container = params.get("container");
+  const horizon = horizons[params.get("range") || "1h"];
+  const app = params.get("app");
   const sample = app ? samples.find(item => item.name === app) : undefined;
-  if (!horizon || (service && !app) || (container && !service)) return text("Invalid monitoring scope", 400);
+  if (!horizon) return text("Invalid monitoring range", 400);
   if (app && !sample) return text("App not found", 404);
   const [span, step] = horizon;
-  const missing = (service && !Object.hasOwn(sample.services, service)) || (container && container !== `${app}-${service}`);
-  const points = missing ? [] : Array.from({ length: Math.floor(span / step) + 1 }, (_, index) => {
+  const points = Array.from({ length: Math.floor(span / step) + 1 }, (_, index) => {
     const at = now - index * step;
-    return { at, ...readings(sample, service, at) };
+    return { at, ...readings(sample, at) };
   }).reverse();
-  const rows = missing || container ? [] : service ? [
-    { app, service, container: `${app}-${service}`, ...readings(sample, service, now) },
-  ] : app ? Object.keys(sample.services).map(service => ({ app, service, container: "", ...readings(sample, service, now) }))
-    : samples.map(item => ({ app: item.name, service: "", container: "", ...readings(item, null, now) }));
+  const rows = app ? [] : samples.map(item => ({ app: item.name, ...readings(item, now) }));
   const events = (sample ? [sample] : samples).flatMap(item => deployments(item, scenarioAt).map(entry => ({
     at: entry.at, app: item.name, kind: entry.kind, label: entry.git?.subject || entry.infra_git.subject,
     failed: !!entry.error,
   })));
-  if ((!app || app === "studio-api") && (!service || service === "web")) events.push({
-    at: scenarioAt - 3 * minute, app: "studio-api", service: "web", container: "studio-api-web",
-    kind: "restart", label: "studio-api-web-1 restarted", failed: false,
-  });
   return json({
     from: now - span, to: now, step, collected_at: now, docker_ok: true, points, rows,
-    latest: missing ? null : readings(sample, service, now),
+    latest: readings(sample, now),
     events: events.filter(event => event.at >= now - span).sort((a, b) => b.at - a.at),
   });
 }
@@ -211,24 +213,6 @@ const json = value => Response.json(value, { headers: { "Cache-Control": "no-sto
 const stream = lines => new Response(lines.map(line => `data: ${line}\n\n`).join("") + "event: end\ndata: 1\n\n", {
   headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
 });
-
-function metricEvents() {
-  const encoder = new TextEncoder();
-  let timer;
-  const body = new ReadableStream({
-    start(controller) {
-      const publish = () => {
-        const now = Date.now();
-        const at = Math.floor(now / liveStep) * liveStep;
-        controller.enqueue(encoder.encode(`event: sample\ndata: ${at}\n\n`));
-        timer = setTimeout(publish, liveStep - now % liveStep + 20);
-      };
-      publish();
-    },
-    cancel() { clearTimeout(timer); },
-  });
-  return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
-}
 
 function liveDeployment() {
   const lines = [
@@ -278,11 +262,10 @@ export default {
       return new Response("The Automata demo is read-only.", { status: 405, headers: { Allow: "GET, HEAD" } });
     }
     const url = new URL(request.url);
-    const sampledAt = Math.floor(Date.now() / liveStep) * liveStep;
+    const sampledAt = Math.floor(Date.now() / sampleEvery) * sampleEvery;
     scenarioAt ??= sampledAt;
     const now = scenarioAt;
     if (url.pathname === "/api/monitoring") return monitoring(url.searchParams, sampledAt);
-    if (url.pathname === "/api/monitoring/events") return metricEvents();
     if (url.pathname === "/api/state") return json(status(now));
     if (url.pathname === "/api/events") return new Response(null, { status: 204 });
     const route = /^\/api\/apps\/([a-z0-9-]+)\/(.+)$/.exec(url.pathname);

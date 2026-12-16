@@ -86,23 +86,29 @@ export function renderHeader(view) {
   else synced.removeAttribute("datetime");
   $("logout").hidden = !auth.password;
   $("version").textContent = `Automata ${view.version}${view.latest ? ` / ${view.latest} available` : ""}`;
-  const issues = systemIssues(view);
-  $("alerts").hidden = !issues.length || location.hash === "#status" || location.hash.startsWith("#monitoring");
-  updateHtml($("alerts"), `<li><a href="#monitoring">${issues.length} infrastructure ${issues.length === 1 ? "issue" : "issues"}</a></li>`);
 }
 
-function systemIssues(view) {
-  const { infra, auth } = view;
-  return [
-    view.runtime_error && ["Docker unavailable", view.runtime_error],
-    (infra.error || infra.result === false || infra.access_blocked) && ["Infra sync incomplete", infra.error],
-    view.tunnel_error && ["Tunnel sync failed", view.tunnel_error],
-    view.self_error && ["Automata update failed", view.self_error],
-    auth.mode === "access" && auth.access === "failed" && ["Cloudflare Access check failed", auth.access_error],
-    infra.access_management?.problem && ["Access rules could not be verified", infra.access_management.problem],
-    auth.mode === "open" && ["Dashboard sign-in disabled", "Anyone who can reach the dashboard can view it."],
-    ...view.invalid.map((item) => [`${item.name} has invalid config`, item.error]),
-  ].filter(Boolean);
+// The line that says what went wrong, as the server picks it for alerts.
+function errorSummary(detail) {
+  const [first = "", ...rest] = detail.split("\n").map((line) => line.trim()).filter(Boolean);
+  return first.endsWith("keeps failing after start") ? first : rest.at(-1) || first;
+}
+
+function issueRow(issue, view) {
+  const line = errorSummary(issue.detail);
+  const summary = line.length > 160 ? `${line.slice(0, 160)}…` : line;
+  const linked = issue.app && view.apps.some((app) => app.name === issue.app);
+  return `<li><strong>${linked ? `<a href="${appLink(issue.app)}">${escape(issue.title)}</a>` : escape(issue.title)}</strong>
+    <span>${escape(summary)}</span>
+    ${summary === issue.detail ? "" : `<details class="disclosure-inline" data-event="${escape(issue.key)}">
+      <summary>Details</summary><pre>${escape(issue.detail)}</pre></details>`}</li>`;
+}
+
+/// Every problem on the dashboard's home and monitoring pages; only the app's own on its page.
+export function renderIssues(view, app) {
+  const issues = (view.issues || []).filter((issue) => !app || (issue.app === app && !issue.key.endsWith(":error")));
+  $("alerts").hidden = !issues.length;
+  updateHtml($("alerts"), issues.map((issue) => issueRow(issue, view)).join(""));
 }
 
 export function renderDiagnostics(view) {
@@ -200,83 +206,29 @@ function deployCard(app) {
   </div>`;
 }
 
-const avatarOptions = ["favicon.ico", "favicon.svg", "favicon.png", "apple-touch-icon.png"];
-const faviconCache = new Map();
-
-function faviconCandidates(app) {
-  const candidates = new Set();
-  for (const host of app.urls) {
-    if (host.startsWith("*.")) continue;
-    try {
-      const base = new URL(`https://${host}`);
-      if (base.username || base.password) continue;
-      base.pathname = base.pathname.replace(/\/?$/, "/");
-      for (const file of avatarOptions) candidates.add(new URL(file, base).href);
-    } catch {
-      // Keep initials for routes without a usable URL.
-    }
-  }
-  return [...candidates];
-}
-
-export function appAvatar(app, demo = false, size = "") {
-  const name = app.name;
-  const words = name.match(/[\p{L}\p{N}]+/gu) || [];
+export function appAvatar(app, size = "") {
+  const words = app.name.match(/[\p{L}\p{N}]+/gu) || [];
   const initials = words.length > 1 ? words[0][0] + words.at(-1)[0] : Array.from(words[0] || "?").slice(0, 2).join("");
-  const color = [...name.toLowerCase()].reduce((hash, char) => (Math.imul(hash, 31) + char.codePointAt(0)) >>> 0, 0) % 6;
-  const paths = demo ? [] : faviconCandidates(app);
-  return `<span class="app-avatar avatar-color-${color}${size ? ` avatar-${size}` : ""}" aria-hidden="true"
-    ${paths.length ? `data-favicon-paths="${escape(JSON.stringify(paths))}"` : ""}>
-    <span class="avatar-initials">${escape(initials.toUpperCase())}</span>
-  </span>`;
+  const color = [...app.name.toLowerCase()].reduce((hash, char) => (Math.imul(hash, 31) + char.codePointAt(0)) >>> 0, 0) % 6;
+  return `<span class="app-avatar avatar-color-${color}${size ? ` avatar-${size}` : ""}" aria-hidden="true">
+    ${escape(initials.toUpperCase())}</span>`;
 }
 
-async function findFavicon(paths) {
-  for (const url of paths) {
-    const available = await new Promise((resolve) => {
-      const image = new Image();
-      image.referrerPolicy = "no-referrer";
-      image.onload = () => resolve(true);
-      image.onerror = () => resolve(false);
-      image.src = url;
-    });
-    if (available) return url;
-  }
-  return null;
+function invalidCard({ name, error }) {
+  return `<div class="app-card-heading">
+      ${appAvatar({ name })}
+      <div class="app-identity"><h2>${escape(name)}</h2></div>
+      ${statusHtml({ tone: "bad", label: "Invalid config" })}
+    </div><div class="app-release"><p class="bad invalid-error">${escape(error)}</p>
+      <p class="muted">Nothing changes until it is fixed. A running release keeps running.</p></div>`;
 }
 
-export function hydrateAppAvatars(root) {
-  for (const avatar of root.querySelectorAll("[data-favicon-paths]")) {
-    const key = avatar.dataset.faviconPaths;
-    delete avatar.dataset.faviconPaths;
-    let result = faviconCache.get(key);
-    if (!result) {
-      result = findFavicon(JSON.parse(key));
-      faviconCache.set(key, result);
-    }
-    result.then((url) => {
-      if (!url || !avatar.isConnected) return;
-      const image = new Image();
-      image.alt = "";
-      image.referrerPolicy = "no-referrer";
-      image.decoding = "async";
-      image.hidden = true;
-      image.onload = () => {
-        image.hidden = false;
-        avatar.classList.add("has-app-icon");
-      };
-      image.onerror = () => image.remove();
-      avatar.append(image);
-      image.src = url;
-    });
-  }
-}
-
-export function renderApps(apps, view) {
+export function renderApps(apps, view, invalid = []) {
   const list = $("apps");
   const existing = new Map([...list.children].map((card) => [card.dataset.name, card]));
   const focus = document.activeElement;
-  apps.forEach((app, index) => {
+  const cards = [...invalid.map((item) => ({ ...item, invalid: true })), ...apps];
+  cards.forEach((app, index) => {
     let card = existing.get(app.name);
     if (!card) {
       card = document.createElement("li");
@@ -284,11 +236,16 @@ export function renderApps(apps, view) {
       card.dataset.name = app.name;
     }
     existing.delete(app.name);
+    if (app.invalid) {
+      updateHtml(card, invalidCard(app));
+      if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+      return;
+    }
     const runtime = status(app, view.runtime_error);
     const [primary, ...others] = app.urls;
     const urls = primary ? `<span class="app-host">${routeLink(primary)}${others.length ? `<span class="muted" title="${escape(others.join(", "))}">+${others.length}</span>` : ""}</span>` : "";
     updateHtml(card, `<div class="app-card-heading">
-      ${appAvatar(app, view.demo)}
+      ${appAvatar(app)}
       <div class="app-identity"><h2><a class="app-link" href="${appLink(app.name)}">${escape(app.name)}</a></h2>${urls}</div>
       ${statusHtml(runtime)}
     </div>${deployCard(app)}`);
@@ -296,14 +253,14 @@ export function renderApps(apps, view) {
   });
   for (const card of existing.values()) card.remove();
   if (list.contains(focus) && document.activeElement !== focus) focus.focus({ preventScroll: true });
-  hydrateAppAvatars(list);
   $("inventory-loading").hidden = true;
   $("infra-strip").hidden = false;
-  list.hidden = !apps.length;
+  list.hidden = !cards.length;
   const empty = $("empty");
-  const message = view.apps.length ? "No apps match your search." : "No apps yet. Add an app under apps/ in the infra repository.";
+  const message = view.apps.length || view.invalid.length ? "No apps match your search."
+    : "No apps yet. Add an app under apps/ in the infra repository.";
   if (empty.textContent !== message) empty.textContent = message;
-  empty.hidden = !!apps.length;
+  empty.hidden = !!cards.length;
 }
 
 export function renderLogContainers(app, selected) {
@@ -412,7 +369,7 @@ export function renderBackupSummary({ last, next, schedule }) {
   updateHtml($("backup-summary"), `<div>
     <dt class="${failed ? "bad" : ""}">${icon(failed ? "warning" : last ? "check" : "archive")}${previous}</dt>
     <dd>${last ? calendarTime(last.at, now) : "No backups yet"}</dd>
-    ${failed && last.message ? `<dd class="backup-detail">${escape(last.message)}</dd>` : ""}
+    ${last?.message ? `<dd class="backup-detail${failed ? "" : " busy"}">${escape(last.message)}</dd>` : ""}
   </div><div>
     <dt>${icon("clock")}Next backup</dt>
     <dd>${next != null ? calendarTime(next, now) : "No upcoming run"}</dd>

@@ -6,77 +6,60 @@ use anyhow::{Context, Result, bail};
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 
-use super::{Event, LIVE_INTERVAL, Reading, Target};
+use super::{INTERVAL, Reading};
 use crate::docker::{self, Container};
 
 #[derive(Default)]
 pub struct Collector {
     host: Option<(i64, Host)>,
     containers: HashMap<String, (i64, Stats)>,
-    started: HashMap<String, i64>,
 }
 
 impl Collector {
-    pub async fn collect(
-        &mut self,
-        client: &reqwest::Client,
-        at: i64,
-    ) -> (BTreeMap<Target, Reading>, Vec<Event>, bool) {
+    /// Readings for the host, under the empty name, and each app, and whether Docker answered
+    /// for every running container.
+    pub async fn collect(&mut self, client: &reqwest::Client, at: i64) -> (BTreeMap<String, Reading>, bool) {
         let host = tokio::task::spawn_blocking(Host::read);
         let containers = tokio::time::timeout(Duration::from_secs(5), docker::containers()).await;
-        let (mut rows, events, docker_ok) = match containers {
-            Ok(Ok(containers)) => self.docker(client, containers, at).await,
-            _ => (BTreeMap::new(), Vec::new(), false),
+        let (mut rows, docker_ok) = match containers {
+            Ok(Ok(containers)) => self.apps(client, containers, at).await,
+            _ => (BTreeMap::new(), false),
         };
         if let Ok(Ok(host)) = host.await {
-            rows.insert(Target::default(), host.reading(at, self.host.as_ref()));
+            rows.insert(String::new(), host.reading(at, self.host.as_ref()));
             self.host = Some((at, host));
         }
-        (rows, events, docker_ok)
+        (rows, docker_ok)
     }
 
-    async fn docker(
+    async fn apps(
         &mut self,
         client: &reqwest::Client,
         discovery: Vec<Container>,
         at: i64,
-    ) -> (BTreeMap<Target, Reading>, Vec<Event>, bool) {
+    ) -> (BTreeMap<String, Reading>, bool) {
         let ids: BTreeSet<_> = discovery.iter().map(|c| c.id.as_str()).collect();
         let running = discovery.iter().filter(|c| c.state == "running").collect::<Vec<_>>();
-        let (samples, starts) = tokio::join!(
-            stream::iter(0..running.len())
-                .map(|index| {
-                    let id = &running[index].id;
-                    async move { (index, Stats::get(client, id).await) }
-                })
-                .buffer_unordered(8)
-                .collect::<Vec<_>>(),
-            starts(&running)
-        );
-        let mut rows = BTreeMap::<Target, Reading>::new();
-        let mut events = Vec::new();
+        let samples = stream::iter(0..running.len())
+            .map(|index| {
+                let id = &running[index].id;
+                async move { (index, Stats::get(client, id).await) }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+        let mut rows = BTreeMap::<String, Reading>::new();
         let mut ok = 0;
         self.containers.retain(|id, _| ids.contains(id.as_str()));
-        self.started.retain(|id, _| ids.contains(id.as_str()));
         for (index, sample) in samples {
-            let container = running[index];
-            let Container { app, service, id, name, .. } = container;
-            if let Some(start) = starts.get(id).copied() {
-                let previous = self.started.insert(id.clone(), start);
-                if previous.is_some_and(|old| start > old) {
-                    self.containers.remove(id);
-                    events.push(Event::restart(start, app, service, id, name));
-                }
-            }
+            let Container { app, id, .. } = running[index];
             let Ok(sample) = sample else { continue };
             ok += 1;
             let reading = sample.reading(at, self.containers.get(id));
             self.containers.insert(id.clone(), (at, sample));
-            rows.entry(Target::app(app)).or_default().add(&reading);
-            rows.entry(Target::service(app, service)).or_default().add(&reading);
-            rows.insert(Target::container(app, service, id), reading);
+            rows.entry(app.clone()).or_default().add(&reading);
         }
-        (rows, events, ok == running.len())
+        (rows, ok == running.len())
     }
 }
 
@@ -88,32 +71,9 @@ pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().unix_socket(socket).timeout(Duration::from_secs(3)).build()?)
 }
 
-async fn starts(containers: &[&Container]) -> HashMap<String, i64> {
-    if containers.is_empty() {
-        return HashMap::new();
-    }
-    let command = docker::docker(
-        ["inspect", "--type=container", "--format", "{{.Id}} {{.State.StartedAt}}"]
-            .into_iter()
-            .chain(containers.iter().map(|c| c.id.as_str())),
-    );
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), docker::output(command)).await else {
-        return HashMap::new();
-    };
-    output
-        .lines()
-        .filter_map(|line| {
-            let (id, started) = line.split_once(' ')?;
-            let at = chrono::DateTime::parse_from_rfc3339(started).ok()?.timestamp_millis();
-            let id = containers.iter().find(|c| id.starts_with(&c.id))?.id.clone();
-            Some((id, at))
-        })
-        .collect()
-}
-
 fn elapsed(at: i64, before: i64) -> Option<f64> {
     let millis = at - before;
-    (LIVE_INTERVAL / 2..=3 * LIVE_INTERVAL).contains(&millis).then_some(millis as f64 / 1000.0)
+    (INTERVAL / 2..=3 * INTERVAL).contains(&millis).then_some(millis as f64 / 1000.0)
 }
 
 fn delta(now: u64, before: u64) -> Option<f64> {
@@ -241,7 +201,7 @@ impl Host {
         Ok(Self {
             cpu: (total - fields[3] - fields[4], total),
             memory: (capacity.saturating_sub(memory("MemAvailable")?), capacity),
-            disk: root_disk(),
+            disk: crate::alerts::disk_usage(std::path::Path::new("/")),
             networks: network_interfaces().unwrap_or_default(),
         })
     }
@@ -254,38 +214,26 @@ impl Host {
             disk_limit: self.disk.map(|(_, total)| total as f64),
             ..Reading::default()
         };
-        if let Some((prior_at, prior)) = before {
-            if let Some(seconds) = elapsed(at, *prior_at) {
-                result.cpu = delta(self.cpu.0, prior.cpu.0)
-                    .zip(delta(self.cpu.1, prior.cpu.1))
-                    .filter(|(_, total)| *total > 0.0)
-                    .map(|(used, total)| 100.0 * used / total);
-                if !self.networks.is_empty() && self.networks.keys().eq(prior.networks.keys()) {
-                    let (rx, tx) = self
-                        .networks
-                        .iter()
-                        .map(|(key, &now)| rates(now, prior.networks[key], seconds))
-                        .fold((Some(0.0), Some(0.0)), |(a, b), (rx, tx)| {
-                            (a.zip(rx).map(|(a, b)| a + b), b.zip(tx).map(|(a, b)| a + b))
-                        });
-                    (result.rx, result.tx) = (rx, tx);
-                }
+        if let Some((prior_at, prior)) = before
+            && let Some(seconds) = elapsed(at, *prior_at)
+        {
+            result.cpu = delta(self.cpu.0, prior.cpu.0)
+                .zip(delta(self.cpu.1, prior.cpu.1))
+                .filter(|(_, total)| *total > 0.0)
+                .map(|(used, total)| 100.0 * used / total);
+            if !self.networks.is_empty() && self.networks.keys().eq(prior.networks.keys()) {
+                let (rx, tx) = self
+                    .networks
+                    .iter()
+                    .map(|(key, &now)| rates(now, prior.networks[key], seconds))
+                    .fold((Some(0.0), Some(0.0)), |(a, b), (rx, tx)| {
+                        (a.zip(rx).map(|(a, b)| a + b), b.zip(tx).map(|(a, b)| a + b))
+                    });
+                (result.rx, result.tx) = (rx, tx);
             }
         }
         result
     }
-}
-
-fn root_disk() -> Option<(u64, u64)> {
-    let output = std::process::Command::new("df").args(["-Pk", "/"]).env("LC_ALL", "C").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let line = std::str::from_utf8(&output.stdout).ok()?.lines().nth(1)?;
-    let mut fields = line.split_whitespace().skip(1);
-    let capacity: u64 = fields.next()?.parse().ok()?;
-    let used: u64 = fields.next()?.parse().ok()?;
-    Some((used * 1024, capacity * 1024))
 }
 
 fn network_interfaces() -> Option<BTreeMap<String, (u64, u64)>> {
@@ -328,8 +276,8 @@ mod tests {
 
     #[test]
     fn counter_resets_and_missing_intervals_are_gaps() {
-        assert_eq!(elapsed(LIVE_INTERVAL, 0), Some(5.0));
-        assert_eq!(elapsed(30_000, 0), None);
+        assert_eq!(elapsed(INTERVAL, 0), Some(30.0));
+        assert_eq!(elapsed(10 * INTERVAL, 0), None);
         assert_eq!(rates((25, 120), (100, 60), 30.0), (None, Some(2.0)));
     }
 
@@ -344,7 +292,7 @@ mod tests {
             },
             networks: None,
         };
-        let reading = sample(800, 4000).reading(LIVE_INTERVAL, Some(&(0, sample(200, 1000))));
+        let reading = sample(800, 4000).reading(INTERVAL, Some(&(0, sample(200, 1000))));
         assert_eq!(reading.cpu, Some(20.0));
         assert_eq!(reading.memory, Some(60.0));
         assert_eq!(reading.rx, None);

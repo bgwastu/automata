@@ -12,6 +12,10 @@ case $(uname -m) in
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 command -v systemctl >/dev/null || { echo "Automata requires systemd" >&2; exit 1; }
+command -v openssl >/dev/null && openssl version | grep -q '^OpenSSL [3-9]' || {
+  echo "install OpenSSL 3 or newer, which verifies the release signature" >&2
+  exit 1
+}
 command -v docker >/dev/null || { echo "install Docker first: https://docs.docker.com/engine/install/" >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || {
   echo "install the Docker Compose plugin: https://docs.docker.com/compose/install/linux/" >&2
@@ -23,21 +27,31 @@ url=https://github.com/$repo/releases/latest/download/$name
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -o "$tmp/$name" "$url"
-curl -fsSL -o "$tmp/$name.sha256" "$url.sha256"
-(cd "$tmp" && sha256sum -c "$name.sha256" >/dev/null)
+curl -fsSL -o "$tmp/$name.sig" "$url.sig"
+# The release signing key. Self-updates check the same one.
+cat > "$tmp/release.pem" <<'KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAsaRr21Cxnmgmn8fd9RFmjMGZA9nuCiGN71v3XJVswjw=
+-----END PUBLIC KEY-----
+KEY
+openssl pkeyutl -verify -pubin -inkey "$tmp/release.pem" -rawin -in "$tmp/$name" -sigfile "$tmp/$name.sig" >/dev/null || {
+  echo "the download does not match the release signing key" >&2
+  exit 1
+}
 install -m 755 "$tmp/$name" /usr/local/bin/automata
 
 mkdir -p /etc/automata
 if [ ! -f /etc/automata/env ]; then
   umask 077
   cat > /etc/automata/env <<'ENV'
-# Infra repo with automata.yml and apps/<name>/. Append #branch for a branch other than main.
+# Infra repo with automata.yml and apps/<name>/. Append #branch for a branch other than main,
+# or give the absolute path of a local folder.
 INFRA_REPO=owner/infra
 # Fine-grained token with read access to the infra repo and app repos.
 GITHUB_TOKEN=
 # Unlocks encrypted_env in the infra repo.
 AUTOMATA_PASSWORD=
-# Put Cloudflare and dashboard credentials under encrypted_env in automata.yml.
+# Put Cloudflare, dashboard and alert webhook credentials under encrypted_env in automata.yml.
 ENV
   fresh=1
 fi
