@@ -6,7 +6,13 @@
     <meta name="robots" content="noindex" />
     <title>Automata</title>
     <link rel="icon" href="/favicon.png" type="image/png" sizes="120x120" />
+    <!-- Ask for the data and every module at once, not one after another. -->
+    <script>window.firstState = fetch("/api/state", { cache: "no-store" });</script>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="modulepreload" href="/api/dashboard/view.js" />
+    <link rel="modulepreload" href="/api/dashboard/pages.js" />
+    <link rel="modulepreload" href="/api/dashboard/monitor.js" />
+    <link rel="modulepreload" href="/api/dashboard/logs.js" />
     <script type="module" src="/app.js"></script>
   </head>
   <body class="dashboard">
@@ -51,188 +57,99 @@ SOFTWARE.
     -->
     <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="sprite" aria-hidden="true">
       <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /> <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /> <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
-      <symbol id="i-git" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" /> <circle cx="18" cy="6" r="3" /> <circle cx="6" cy="18" r="3" /> <path d="M18 9a9 9 0 0 1-9 9" /></symbol>
-      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
-      <symbol id="i-warning" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /> <path d="M12 9v4" /> <path d="M12 17h.01" /></symbol>
-      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <polyline points="12 6 12 12 16 14" /></symbol>
-      <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M8 2v4" /> <path d="M16 2v4" /> <rect width="18" height="18" x="3" y="4" rx="2" /> <path d="M3 10h18" /> <path d="M8 14h.01" /> <path d="M12 14h.01" /> <path d="M16 14h.01" /> <path d="M8 18h.01" /> <path d="M12 18h.01" /> <path d="M16 18h.01" /></symbol>
       <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></symbol>
-      <symbol id="i-minus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="M8 12h8" /></symbol>
       <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /> <path d="m3.3 7 8.7 5 8.7-5" /> <path d="M12 22V12" /></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6" /> <path d="M10 14 21 3" /> <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></symbol>
       <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /> <path d="M2 12h20" /></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /> <path d="m9 12 2 2 4-4" /></symbol>
-      <symbol id="i-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="M8 12h8" /></symbol>
       <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
-      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
-      <symbol id="i-sort" viewBox="0 0 24 24"><path d="m7 10 5-5 5 5" /><path d="m7 14 5 5 5-5" /></symbol>
       <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m7 11 2-2-2-2" /> <path d="M11 13h4" /> <rect width="18" height="18" x="3" y="3" rx="2" ry="2" /></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <polyline points="12 6 12 12 16 14" /></symbol>
+      <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M8 2v4" /> <path d="M16 2v4" /> <rect width="18" height="18" x="3" y="4" rx="2" /> <path d="M3 10h18" /> <path d="M8 14h.01" /> <path d="M12 14h.01" /> <path d="M16 14h.01" /> <path d="M8 18h.01" /> <path d="M12 18h.01" /> <path d="M16 18h.01" /></symbol>
       <symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1" /> <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /> <path d="M10 12h4" /></symbol>
-      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /> <path d="m21 21-4.3-4.3" /></symbol>
-      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1" /> <rect x="6" y="4" width="4" height="16" rx="1" /></symbol>
-      <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" /></symbol>
-      <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /> <path d="m21 21-4.3-4.3" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
     </svg>
     <header class="masthead">
-      <div class="shell mast-inner">
-        <a class="brand" href="#" aria-label="Automata home"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>Automata</a>
-        <span id="demo-label" class="pill demo-label" hidden>Demo</span>
-        <nav class="mast-nav" aria-label="Dashboard">
-          <a class="home-link" id="home-link" href="#" hidden><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>All apps</a>
-          <a class="home-link" id="status-link" href="#monitoring"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Monitoring</a>
+      <div class="shell">
+        <a class="brand" href="#"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>Automata</a>
+        <nav aria-label="Dashboard">
+          <a id="nav-apps" href="#"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Apps</a>
+          <a id="nav-server" href="#server"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Server</a>
         </nav>
       </div>
     </header>
-    <main class="shell layout">
-      <ul id="alerts" class="alerts" hidden></ul>
-      <section id="inventory" aria-labelledby="apps-title">
-        <header class="page-heading">
-          <div>
-            <h1 id="apps-title" tabindex="-1">Apps</h1>
-          </div>
-          <div class="app-controls">
-            <label class="app-search" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-              <input id="app-search" type="search" placeholder="Search apps" aria-label="Search apps, hostnames, or deployments" />
-            </label>
-            <label id="app-order" class="app-order" for="app-sort" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg>
-              <select id="app-sort" aria-label="Sort apps">
-                <option value="deployed:descending" selected>Latest deploy or update</option>
-                <option value="deployed:ascending">Oldest deploy or update</option>
-                <option value="runtime:ascending">Needs attention first</option>
-                <option value="runtime:descending">Needs attention last</option>
-                <option value="name:ascending">App name A to Z</option>
-                <option value="name:descending">App name Z to A</option>
-                <option value="routes:ascending">Hostname A to Z</option>
-                <option value="routes:descending">Hostname Z to A</option>
-              </select>
-            </label>
-          </div>
+    <main class="shell">
+      <p id="notice" role="status"></p>
+      <ul id="alerts" class="box rows" role="list" aria-label="Problems" hidden></ul>
+      <p id="message" class="muted" role="status" tabindex="-1"></p>
+
+      <section id="apps-page" aria-labelledby="apps-title" hidden>
+        <header class="heading">
+          <h1 id="apps-title" tabindex="-1">Apps</h1>
+          <label class="field search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search" aria-label="Search apps" aria-keyshortcuts="/" /><kbd aria-hidden="true">/</kbd></label>
         </header>
-        <div id="infra-strip" class="infra-strip" hidden>
-          <div class="repo-line"><svg class="icon" aria-hidden="true"><use href="#i-git"/></svg><span id="infra"></span></div>
-          <div class="sync-meta">
-            <span id="sync-state"></span>
-            <time id="synced"></time>
-          </div>
-        </div>
-        <div id="inventory-loading" role="status">
-          <span class="sr-only">Loading apps</span>
-          <div class="skeleton-list" aria-hidden="true">
-            <div class="skeleton-row"><i></i><i></i><i></i></div>
-            <div class="skeleton-row"><i></i><i></i><i></i></div>
-            <div class="skeleton-row"><i></i><i></i><i></i></div>
-            <div class="skeleton-row"><i></i><i></i><i></i></div>
-          </div>
-        </div>
-        <p id="empty" class="empty" role="status" hidden></p>
-        <ul id="apps" class="app-list" role="list" aria-label="Apps" hidden></ul>
+        <ul id="apps" class="cards" role="list" aria-label="Apps"></ul>
+        <p id="empty" class="muted" role="status" hidden></p>
       </section>
-      <section id="system-status" aria-labelledby="status-title" hidden>
-        <header class="page-heading monitor-heading">
-          <div>
-            <h1 id="status-title" tabindex="-1">Monitoring</h1>
-            <nav id="monitor-scope" class="monitor-scope" aria-label="Monitoring scope" hidden></nav>
+
+      <section id="app-page" aria-labelledby="app-title" hidden>
+        <header class="heading">
+          <span id="app-avatar"></span>
+          <div class="identity">
+            <h1 id="app-title" tabindex="-1"></h1>
+            <ul id="hosts" class="hosts" role="list" aria-label="Hostnames"></ul>
           </div>
-          <label class="monitor-range" for="monitor-range">Time range
-            <select id="monitor-range">
-              <option value="1h" selected>Last hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="7d">Last 7 days</option>
-              <option value="30d">Last 30 days</option>
-            </select>
-          </label>
+          <span id="app-status" class="state"></span>
         </header>
-        <div id="status-content"></div>
-        <details class="disclosure monitor-diagnostics">
-          <summary>Infrastructure diagnostics</summary>
-          <div id="monitor-diagnostics"></div>
-        </details>
-      </section>
-      <section id="workspace-loading" role="status" hidden></section>
-      <section id="workspace" class="workspace" aria-labelledby="app-name" hidden>
-        <header class="page-heading app-heading">
-          <div id="workspace-avatar"></div>
-          <div class="app-title">
-            <h1 id="app-name" tabindex="-1"></h1>
-            <div id="app-status" class="app-runtime"></div>
-          </div>
-        </header>
-        <section id="app-error" class="incident" aria-labelledby="incident-title" hidden>
-          <strong id="incident-title"></strong>
-          <p id="incident-detail"></p>
-          <a id="incident-output"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>View deployments</a>
-        </section>
         <nav class="tabs" aria-label="App views">
-          <a data-view="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
-          <a data-view="logs"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Logs</a>
-          <a data-view="deployments"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Deployments</a>
-          <a data-view="jobs"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>Jobs</a>
-          <a data-view="activity"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Activity</a>
-          <a data-view="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups</a>
+          <a data-tab="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
+          <a data-tab="logs"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Logs</a>
+          <a data-tab="deployments"><i id="deploying" class="spinner" hidden></i><svg id="deploys-icon" class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Deploys</a>
+          <a data-tab="jobs"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>Jobs</a>
+          <a data-tab="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups<span id="backup-dot" hidden><i class="dot warn"></i><span class="sr-only"> need attention</span></span></a>
         </nav>
-        <div id="overview" class="overview" hidden>
-          <section id="overview-release" class="release-panel" aria-labelledby="deployment-title"></section>
-          <section id="overview-metrics"></section>
-          <div id="overview-inventory"></div>
-        </div>
-        <section id="output" class="output" aria-label="Live output" hidden>
-          <div class="log-toolbar">
-            <label id="log-container-label" class="log-container" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>
-              <select id="log-container" aria-label="Container"></select>
-              <svg class="icon select-arrow" aria-hidden="true"><use href="#i-down"/></svg>
-            </label>
-            <label class="log-search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="log-search" type="search" placeholder="Filter" aria-label="Filter output" /></label>
-            <div class="log-actions">
-              <button id="log-pause" type="button"></button>
-              <button id="log-copy" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy</button>
-            </div>
+        <p id="hold" class="warn" hidden></p>
+        <section id="output" aria-label="Output" hidden>
+          <div id="log-tools" class="log-tools">
+            <nav id="log-containers" class="ranges" aria-label="Container"></nav>
+            <label class="field search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="log-search" type="search" placeholder="Filter" aria-label="Filter output" /></label>
+            <button id="log-errors" type="button" aria-pressed="false" hidden></button>
+            <button id="log-copy" type="button" aria-label="Copy output" title="Copy"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
           </div>
-          <div class="log-console">
+          <div class="console">
             <p id="stream-status" role="status"></p>
-            <div id="log-loading" class="log-loading" aria-hidden="true" hidden><i></i><i></i><i></i></div>
-            <div id="log" tabindex="0" aria-label="Output" hidden></div>
+            <div id="log" tabindex="0" role="region" aria-label="Log lines" hidden></div>
+            <button id="log-jump" type="button" hidden></button>
           </div>
         </section>
-        <section id="snapshots" class="snapshots" aria-label="Backups" hidden>
-          <dl id="backup-summary" class="backup-summary"></dl>
-          <div id="snapshot-list"></div>
-        </section>
-        <section id="deployments" class="snapshots" aria-label="Deployments" hidden>
-          <p id="rollback-hold" class="rollback-hold" hidden>Automatic deploys and image updates are paused for this app.</p>
-          <section id="live-deploy" class="live-deploy" aria-labelledby="live-deploy-title" hidden>
-            <header>
-              <h2 id="live-deploy-title">Live deploy logs</h2>
-              <span id="live-deploy-phase"></span>
-            </header>
-            <p id="deploy-queued" class="muted" hidden>Logs will appear when the deployment starts.</p>
-          </section>
-          <div id="deployment-list"></div>
-        </section>
-        <section id="jobs" class="snapshots" aria-label="Jobs" hidden>
-          <div class="jobs-heading"><h2 class="operations-heading">Schedules</h2><span id="job-timezone" class="muted"></span></div>
-          <div id="job-list"></div>
-          <h2 class="operations-heading">Run history</h2>
-          <div id="job-runs"></div>
-        </section>
-        <section id="activity" class="snapshots" aria-label="Activity" hidden>
-          <details id="task-output" class="task-output disclosure">
-            <summary><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Task output</summary>
-          </details>
-          <div id="activity-list"></div>
-        </section>
+        <div id="overview">
+          <div id="release"></div>
+          <header class="section"><h2>Usage</h2><nav id="app-ranges" class="ranges" aria-label="Time range"></nav></header>
+          <div id="app-usage"></div>
+          <header class="section"><h2>Containers</h2></header>
+          <div id="containers"></div>
+        </div>
+        <div id="panel"></div>
       </section>
-      <p id="unavailable" class="unavailable" tabindex="-1" hidden></p>
+
+      <section id="server-page" aria-labelledby="server-title" hidden>
+        <header class="heading">
+          <h1 id="server-title" tabindex="-1">Server</h1>
+          <nav id="server-ranges" class="ranges" aria-label="Time range"></nav>
+        </header>
+        <div id="server-usage"></div>
+        <div id="server-apps"></div>
+        <dl id="about" class="facts"></dl>
+      </section>
     </main>
-    <footer class="shell footer">
+    <footer class="shell">
+      <span id="sync"></span>
       <span id="version"></span>
-      <button id="logout" type="button" hidden>Sign out</button>
+      <button id="logout" type="button" class="plain" hidden>Sign out</button>
     </footer>
-    <div id="toasts" class="toasts" aria-label="Notifications"></div>
-    <div id="toast-status" class="sr-only" role="status" aria-atomic="true"></div>
-    <div id="toast-error" class="sr-only" role="alert" aria-atomic="true"></div>
   </body>
 </html>

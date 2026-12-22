@@ -37,7 +37,7 @@ const samples = [
     name: "notes", image: "ghcr.io/example/notes:0.9.0",
     routes: { "notes.studio.example": { status: "path_scoped", public_paths: [] } },
     services: { web: "ghcr.io/example/notes:0.9.0" }, deployedHours: 32,
-    failure: "The new web container did not pass its health check. The previous release is still running.",
+    failure: "The new web container did not pass its health check.",
   },
 ];
 
@@ -63,11 +63,16 @@ function appState(sample, now) {
     deployment_phase: sample.deploying ? "running" : null,
     deployment_activity_at: sample.deploying ? now - 2 * minute : sample.failure ? now - 28 * minute : deployed,
     backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true, message: null } } : null,
+    jobs: sample.job ? 1 : 0,
     running_deploy: {
       id: "current", kind: sample.image ? "image_update" : "deploy",
       git: sourceGit(sample), infra_git: infraGit(), image_names: sample.services, has_logs: true,
       image_refs: {}, updated_services: [],
     },
+    failed_deploy: sample.failure ? {
+      id: "failed", kind: "deploy", at: now - 28 * minute, error: sample.failure, git: null,
+      infra_git: infraGit(nextCommit, "Upgrade Notes to 0.10.0"), image_names: sample.services, updated_services: [],
+    } : null,
     images: null,
     history_head: sample.failure ? "failed" : "current", rollback_hold: false,
   };
@@ -250,7 +255,10 @@ function containerOutput(sample, selected, now) {
       const action = service === "db" ? ["database system is ready to accept connections", "checkpoint complete"] :
         service === "cache" ? ["Ready to accept connections", "Connected clients: 2"] :
         service === "worker" ? ["Connected to queue", "Processed job #1042 in 18ms"] :
-        ["Listening on port 3000", "GET /health 200 4ms", "GET /v1/projects 200 23ms"];
+        [
+          '{"level":"info","msg":"Listening","port":3000}', '{"level":"info","msg":"request","method":"GET","path":"/v1/projects","status":200,"ms":23}',
+          "WARN Search index is 4 minutes behind", '{"level":"error","msg":"request failed","method":"POST","path":"/v1/exports","status":502,"ms":5012}',
+          '{"level":"info","msg":"request","method":"GET","path":"/v1/projects/42","status":200,"ms":11}'];
       const name = `${sample.name}-${service}-1`;
       return action.map((message, step) => `${name}  | ${new Date(now - (8 - index + 0.1 - step / 2) * minute).toISOString()} ${message}`);
     });
