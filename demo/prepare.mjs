@@ -8,10 +8,9 @@ const assets = {
   "app.js": "app.js",
   "favicon.png": "automata-icon.png",
   "api/dashboard/view.js": "view.js",
-  "api/dashboard/jobs.js": "jobs.js",
   "api/dashboard/logs.js": "logs.js",
+  "api/dashboard/pages.js": "pages.js",
   "api/dashboard/monitor.js": "monitor.js",
-  "api/dashboard/toast.js": "toast.js",
 };
 
 for (const [url, file] of Object.entries(assets)) {

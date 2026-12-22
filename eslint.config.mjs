@@ -15,7 +15,7 @@ export default [
       sourceType: "module",
       globals: names(
         "AbortController AbortSignal Date EventSource Image Intl Map Math Node Set URL URLSearchParams WeakMap " +
-        "cancelAnimationFrame clearInterval clearTimeout document fetch history location navigator " +
+        "cancelAnimationFrame clearInterval clearTimeout document fetch history location navigator performance " +
         "requestAnimationFrame setInterval setTimeout window",
       ),
     },

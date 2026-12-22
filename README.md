@@ -8,7 +8,7 @@ The dashboard is read-only. It shows what is running and what needs attention, w
 
 [Open the demo](https://automata-demo.wastu.workers.dev)
 
-![Automata dashboard showing a sample app's deployment, resources, and containers](ui/dashboard-demo.png)
+![Automata dashboard showing a sample app's latest deploy, resource use, and containers](ui/dashboard-demo.png)
 
 ## What it looks like
 

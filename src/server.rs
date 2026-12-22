@@ -36,8 +36,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/style.css", get(|| async { asset("text/css", include_str!("../ui/style.css")) }))
         .route("/app.js", get(|| async { asset("text/javascript", include_str!("../ui/app.js")) }))
         .route("/api/dashboard/view.js", get(|| async { asset("text/javascript", include_str!("../ui/view.js")) }))
-        .route("/api/dashboard/toast.js", get(|| async { asset("text/javascript", include_str!("../ui/toast.js")) }))
-        .route("/api/dashboard/jobs.js", get(|| async { asset("text/javascript", include_str!("../ui/jobs.js")) }))
+        .route("/api/dashboard/pages.js", get(|| async { asset("text/javascript", include_str!("../ui/pages.js")) }))
         .route(
             "/api/dashboard/monitor.js",
             get(|| async { asset("text/javascript", include_str!("../ui/monitor.js")) }),
@@ -269,11 +268,15 @@ struct AppView {
     deployment_activity_at: Option<i64>,
     deployment_phase: Option<&'static str>,
     running_deploy: Option<Value>,
+    /// The latest attempt, when it failed.
+    failed_deploy: Option<Value>,
     failed: Option<String>,
     error: Option<String>,
     busy: Option<String>,
     containers: Vec<ContainerView>,
     backup: Option<BackupView>,
+    /// How many recurring jobs the app defines.
+    jobs: usize,
     images: Option<Outcome>,
     history_head: Option<String>,
     rollback_hold: bool,
@@ -375,6 +378,14 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                     "has_logs": active.is_some_and(|d| d.has_logs),
                 })
             }),
+            failed_deploy: history.first().filter(|d| d.error.is_some()).map(|d| {
+                json!({
+                    "id": d.id, "kind": d.kind, "at": d.at, "error": d.error,
+                    "git": ctx.commits.describe(d.source.as_ref().or(configured_source.as_ref()), d.commit.as_deref()),
+                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
+                    "image_names": d.image_names, "updated_services": d.updated_services,
+                })
+            }),
             failed: s.failed.clone(),
             error: problems.get(&app.name).cloned().or_else(|| s.error.clone()),
             busy,
@@ -384,6 +395,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 next: crate::sched::next(&b.schedule).map(|t| t.timestamp_millis()),
                 last: s.backup.clone(),
             }),
+            jobs: app.jobs.len(),
             images: s.images.clone(),
             history_head: history.first().map(|d| d.id.clone()),
             rollback_hold: s.rollback_hold,
