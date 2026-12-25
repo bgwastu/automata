@@ -782,6 +782,7 @@ mod tests {
         deny_updates: bool,
         deny_dns_delete: bool,
         tunnel: Option<Value>,
+        dns: Vec<Value>,
     }
 
     async fn request(cloud: Arc<Mutex<Mock>>, request: Request) -> axum::response::Response {
@@ -791,7 +792,7 @@ mod tests {
         let mut cloud = cloud.lock().unwrap();
         let ok = |result: Value| Json(json!({"success":true,"result":result})).into_response();
         let failed = |status| (status, Json(json!({"success":false,"errors":[{"message":"fixture"}]}))).into_response();
-        match (method, path.as_str()) {
+        match (method.clone(), path.as_str()) {
             (Method::GET, p) if p.ends_with("/apps") => ok(json!(cloud.apps)),
             (Method::GET, p) if p.contains("/access/policies/") => cloud
                 .policies
@@ -820,6 +821,18 @@ mod tests {
             (Method::PUT, p) if p.ends_with("/configurations") => {
                 cloud.tunnel = Some(serde_json::from_slice(&data).unwrap());
                 ok(json!({}))
+            }
+            (Method::GET, p) if p.ends_with("/configurations") => {
+                cloud.tunnel.clone().map(ok).unwrap_or_else(|| failed(StatusCode::NOT_FOUND))
+            }
+            (Method::GET, "/zones") => ok(json!([{ "id": "zone" }])),
+            (Method::GET, "/zones/zone/dns_records") => ok(json!(cloud.dns)),
+            (Method::POST | Method::PUT, p) if p.contains("/dns_records") => {
+                cloud.writes.push(method);
+                let mut record: Value = serde_json::from_slice(&data).unwrap();
+                record["id"] = json!("dns");
+                cloud.dns = vec![record.clone()];
+                ok(record)
             }
             (Method::DELETE, p) if p.contains("/dns_records/") => {
                 if cloud.deny_dns_delete {
@@ -1072,6 +1085,53 @@ mod tests {
         update.apply(&ctx, &config, Phase::BeforeRoutes).await.unwrap();
         let settled = plan(&ctx, &config, &routes).await;
         assert!(settled.steps.is_empty() && !settled.blocked() && !settled.held(HOST));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn routes_changed_in_cloudflare_are_put_back() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        let config = config(&dir.0, "staff");
+        ctx.state(|s| {
+            s.tunnel = Some(crate::ctx::Tunnel {
+                id: "fixture".into(),
+                account: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: "fixture".into(),
+                token: String::new(),
+            });
+        });
+        let api = Api::new(&ctx, &config).unwrap();
+        let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: true }];
+        let sync = async |due: bool| {
+            if due {
+                *ctx.routes_checked.lock().unwrap() = None;
+            }
+            crate::tunnel::sync(&ctx, &api, &routes).await.unwrap();
+        };
+        sync(false).await;
+        let applied = cloud.lock().unwrap().tunnel.clone();
+        assert_eq!(cloud.lock().unwrap().writes, [Method::POST]);
+        // What Cloudflare adds to a rule on its own is not a change.
+        cloud.lock().unwrap().tunnel.as_mut().unwrap()["config"]["ingress"][0]["originRequest"] = json!({});
+        sync(true).await;
+        assert_eq!(cloud.lock().unwrap().writes, [Method::POST], "nothing to repair");
+
+        cloud.lock().unwrap().dns.clear();
+        sync(false).await;
+        assert!(cloud.lock().unwrap().dns.is_empty(), "not looked at again yet");
+        sync(true).await;
+        assert_eq!(cloud.lock().unwrap().dns[0]["content"], "fixture.cfargotunnel.com");
+        cloud.lock().unwrap().dns[0]["proxied"] = json!(false);
+        sync(true).await;
+        assert_eq!(cloud.lock().unwrap().dns[0]["proxied"], true);
+
+        cloud.lock().unwrap().tunnel = Some(json!({ "config": { "ingress": [{ "service": "http_status:404" }] } }));
+        sync(true).await;
+        assert_eq!(cloud.lock().unwrap().tunnel, applied);
+        // An answer that cannot be read is not a reason to change anything.
+        cloud.lock().unwrap().tunnel = None;
+        sync(true).await;
+        assert!(cloud.lock().unwrap().tunnel.is_none());
         task.abort();
     }
 
