@@ -108,7 +108,7 @@ SOFTWARE.
           <span id="app-status" class="state"></span>
           <span class="actions">
             <a id="edit" class="button" target="_blank" rel="noopener">Edit</a>
-            <button id="restart" type="button" data-act="restart">Restart</button>
+            <button id="restart" type="button" aria-haspopup="dialog">Restart</button>
           </span>
         </header>
         <nav class="tabs" aria-label="App views">
@@ -152,6 +152,16 @@ SOFTWARE.
         <dl id="about" class="facts"></dl>
       </section>
     </main>
+    <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-text" class="muted">It will be down for a few seconds.</p>
+        <div class="choices">
+          <button value="cancel" autofocus>Cancel</button>
+          <button value="restart" class="danger">Restart</button>
+        </div>
+      </form>
+    </dialog>
     <footer class="shell">
       <span id="version"></span>
       <button id="logout" type="button" class="plain" hidden>Sign out</button>

@@ -83,7 +83,16 @@ footer { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; pad
 #app-status { margin-left: auto; }
 .heading > .actions { display: flex; gap: 8px; margin-left: 8px; }
 .actions :is(button, .button) { min-height: 34px; padding: 4px 11px; font-size: .88rem; }
-.actions .sure { border-color: var(--bad); color: var(--bad); }
+dialog { width: min(400px, 100% - 32px); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: 0 20px 60px #0004; }
+dialog::backdrop { background: #0007; backdrop-filter: blur(2px); }
+dialog[open] { animation: rise .14s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+dialog form { padding: 22px; }
+dialog h2 { font-size: 1.1rem; overflow-wrap: anywhere; }
+dialog p { margin-top: 6px; font-size: .94rem; }
+.choices { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.danger { border-color: transparent; background: #b3313a; color: #fff; }
+.danger:enabled:hover { background: #97262f; }
 .section { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; margin: 22px 0 8px; }
 .identity { min-width: 0; }
 .search { width: min(240px, 60vw); }
@@ -294,6 +303,7 @@ tbody th .name { vertical-align: middle; }
   .hosts { grid-area: 2 / 2 / auto / 4; }
   .heading > .actions { grid-area: 3 / 1 / auto / 4; margin: 8px 0 0; }
   .actions > * { flex: 1; }
+  .choices > * { flex: 1; }
   .facts { grid-template-columns: 72px minmax(0, 1fr); gap: 7px 10px; }
   .masthead nav a { padding: 0 9px; }
   .masthead .icon { display: none; }
@@ -321,4 +331,4 @@ tbody th .name { vertical-align: middle; }
   .ranges a { padding: 9px 12px; }
   button:not(.copy, .plain), .field { min-height: 44px; }
 }
-@media (prefers-reduced-motion: reduce) { .loading { animation: none; } .spinner { animation-duration: 3s; } }
+@media (prefers-reduced-motion: reduce) { .loading, dialog[open] { animation: none; } .spinner { animation-duration: 3s; } }

@@ -120,7 +120,7 @@ function render() {
   const at = route();
   mark($("nav-apps"), at.page === "apps");
   mark($("nav-server"), at.page === "server");
-  if (at.name !== $("restart").dataset.app) unask();
+  if (dialog.open && at.name !== dialog.dataset.app) dialog.close();
   const app = view && at.page === "app" ? view.apps.find((item) => item.name === at.name) : undefined;
   const page = !view || (at.page === "app" && !app) ? null : at.page;
   for (const name of ["apps", "app", "server"]) $(`${name}-page`).hidden = name !== page;
@@ -220,33 +220,34 @@ document.addEventListener("click", async (event) => {
   setTimeout(() => button.classList.remove("copied"), 1500);
 });
 
-// Restarting interrupts the app, so the button asks once more before it does.
-let asked;
-function unask() {
-  clearTimeout(asked);
-  $("restart").textContent = "Restart";
-  $("restart").classList.remove("sure");
-}
-document.addEventListener("click", async (event) => {
-  const button = event.target.closest("[data-act]");
-  if (button !== $("restart")) unask();
-  if (!button) return;
-  if (button === $("restart") && !button.classList.contains("sure")) {
-    button.textContent = "Restart now?";
-    button.classList.add("sure");
-    asked = setTimeout(unask, 4000);
-    return;
-  }
-  const { act, app } = button.dataset;
+async function act(button, what, app) {
   button.disabled = true;
   try {
-    const response = await fetch(`${appApi(app)}/${act}`, { method: "POST", headers: { "x-automata": "1" } });
-    $("notice").textContent = response.ok ? "" : await response.text() || `Could not ${act}`;
+    const response = await fetch(`${appApi(app)}/${what}`, { method: "POST", headers: { "x-automata": "1" } });
+    $("notice").textContent = response.ok ? "" : await response.text() || `Could not ${what}`;
   } catch {
-    $("notice").textContent = `Could not ${act}`;
+    $("notice").textContent = `Could not ${what}`;
   }
-  if (act === "restart") unask();
   refresh();
+}
+
+// Restarting interrupts the app, so it is confirmed first.
+const dialog = $("confirm");
+$("restart").addEventListener("click", ({ currentTarget }) => {
+  dialog.dataset.app = currentTarget.dataset.app;
+  $("confirm-title").textContent = `Restart ${dialog.dataset.app}?`;
+  dialog.returnValue = "";
+  dialog.showModal();
+});
+dialog.addEventListener("close", () => {
+  if (dialog.returnValue === "restart") act($("restart"), "restart", dialog.dataset.app);
+});
+// The dialog fills its own box, so a click on the element itself is on the backdrop.
+dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest('[data-act="retry"]');
+  if (button) act(button, "retry", button.dataset.app);
 });
 
 $("server-apps").addEventListener("click", (event) => {
