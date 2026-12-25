@@ -778,7 +778,7 @@ mod tests {
         let configure = |value: &str| {
             std::fs::write(app.join("automata.yml"), format!("image: {image}\nenv: {{A: '{value}'}}\n")).unwrap();
         };
-        let had_network = docker::output(docker(["network", "inspect", NETWORK])).await.is_ok();
+        share_network().await;
         let ctx = Ctx::new(config::Env {
             data: root.join("state"),
             infra: root.display().to_string(),
@@ -846,12 +846,30 @@ mod tests {
             let _ = docker::output(docker(["rmi", "-f", &image])).await;
         }
         let _ = docker::output(docker(["network", "rm", &format!("{name}_default")])).await;
-        if !had_network {
-            let _ = docker::output(docker(["network", "rm", NETWORK])).await;
-        }
+        leave_network().await;
         let _ = std::fs::remove_dir_all(root);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// How many tests use the shared network now, and whether it was there before them.
+    static NETWORK_USERS: tokio::sync::Mutex<(usize, bool)> = tokio::sync::Mutex::const_new((0, false));
+
+    async fn share_network() {
+        let mut users = NETWORK_USERS.lock().await;
+        if users.0 == 0 {
+            users.1 = docker::output(docker(["network", "inspect", NETWORK])).await.is_ok();
+        }
+        users.0 += 1;
+    }
+
+    /// Only the last test removes the network: another one can be between two containers.
+    async fn leave_network() {
+        let mut users = NETWORK_USERS.lock().await;
+        users.0 -= 1;
+        if *users == (0, false) {
+            let _ = docker::output(docker(["network", "rm", NETWORK])).await;
         }
     }
 
@@ -898,7 +916,7 @@ mod tests {
             )
             .unwrap();
         };
-        let had_network = docker::output(docker(["network", "inspect", NETWORK])).await.is_ok();
+        share_network().await;
         let ctx = Ctx::new(config::Env {
             data: root.join("state"),
             infra: root.display().to_string(),
@@ -1008,9 +1026,7 @@ mod tests {
         }
         let _ = docker::output(docker(["volume", "rm", &format!("{name}_data")])).await;
         let _ = docker::output(docker(["network", "rm", &format!("{name}_default")])).await;
-        if !had_network {
-            let _ = docker::output(docker(["network", "rm", NETWORK])).await;
-        }
+        leave_network().await;
         let _ = std::fs::remove_dir_all(root);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
