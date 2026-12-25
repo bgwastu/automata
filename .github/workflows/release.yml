@@ -7,12 +7,11 @@ permissions:
   contents: write
 
 jobs:
-  # Hosts install releases on their own, so nothing is signed before it passes.
   check:
     uses: ./.github/workflows/ci.yml
 
+  # Runs next to the checks to save time. What it makes goes nowhere until they pass.
   build:
-    needs: check
     strategy:
       matrix:
         include:
@@ -29,6 +28,11 @@ jobs:
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install && rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      # Filled by ci.yml on main, since a tag cannot read what another tag saved.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.arch }}
+          save-if: false
       - run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
       - name: Package
         run: |
@@ -41,8 +45,9 @@ jobs:
           name: ${{ matrix.arch }}
           path: automata-${{ matrix.arch }}-linux*
 
+  # Hosts install releases on their own, so nothing is signed before every check passes.
   release:
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

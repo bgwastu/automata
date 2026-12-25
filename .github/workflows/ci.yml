@@ -17,8 +17,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      # Deploy, fail, roll back, remove and restore against the runner's Docker.
-      - run: cargo test --locked -- --ignored --test-threads=1
       - name: Verify published YAML schemas
         run: |
           set -o pipefail
@@ -30,3 +28,32 @@ jobs:
           npx --yes eslint@10 ui demo
           node --test demo/contract.test.mjs
           sh -n install.sh
+
+  # Deploy, fail, roll back, remove and restore against the runner's Docker.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -- --ignored
+
+  # Release builds restore the dependencies compiled here.
+  cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install && rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.arch }}
+      - run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
