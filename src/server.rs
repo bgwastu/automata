@@ -116,14 +116,16 @@ struct User(Option<String>);
 /// Every change needs a header that another website cannot make a browser send, and a dashboard
 /// that is open to anyone accepts none.
 async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
-    // Until the infra repo is read there is no way to know what is required.
-    let Some(config) = ctx.config() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "starting, the infra repo is not loaded yet").into_response();
-    };
-    let path = req.uri().path();
-    if path == "/style.css" {
+    // The pages that say why the dashboard is not shown need it too.
+    if req.uri().path() == "/style.css" {
         return next.run(req).await;
     }
+    // Until the infra repo is read there is no way to know what is required.
+    let Some(config) = ctx.config() else {
+        let api = req.uri().path() != "/";
+        return page(StatusCode::SERVICE_UNAVAILABLE, api, "Starting", "Ready in a moment.");
+    };
+    let path = req.uri().path();
     let api = path.starts_with("/api/") || req.method() != Method::GET;
     let user = match config.dashboard.auth {
         Auth::Open => None,
@@ -852,13 +854,16 @@ mod tests {
             release_repo: String::new(),
         })
         .unwrap();
-        *ctx.config.write().unwrap() = Some(Arc::new(config::load(&dir.0).unwrap()));
-
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", tcp.local_addr().unwrap());
         let dashboard = router(ctx.clone());
         let web_task = tokio::spawn(async move { axum::serve(tcp, dashboard).await.unwrap() });
         let web = reqwest::Client::builder().no_proxy().build().unwrap();
+        let early = web.get(&origin).send().await.unwrap();
+        assert_eq!(early.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(early.text().await.unwrap().contains("Starting"));
+        assert_eq!(web.get(format!("{origin}/style.css")).send().await.unwrap().status(), StatusCode::OK);
+        *ctx.config.write().unwrap() = Some(Arc::new(config::load(&dir.0).unwrap()));
         let jobs = "/api/apps/sample/jobs";
         assert_eq!(web.get(format!("{origin}{jobs}")).send().await.unwrap().status(), StatusCode::OK);
 

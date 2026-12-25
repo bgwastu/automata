@@ -165,7 +165,7 @@ pub async fn operate(args: &[String]) -> Result<()> {
     }
     let operator = Operator::connect()?;
     match args[..] {
-        ["status"] => print_status(&operator.get("/api/state").await?),
+        ["status"] => print!("{}", status_text(&operator.get("/api/state").await?)),
         ["sync"] => operator.act("/api/sync").await?,
         ["logs", app] => operator.follow(&format!("/api/apps/{app}/logs")).await?,
         ["deployments", app] => {
@@ -250,14 +250,22 @@ fn local(millis: &Value) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-fn print_status(state: &Value) {
-    println!("automata {}", text(state, "version"));
+fn status_text(state: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "automata {}", text(state, "version"));
+    // The settings come from the infra repo, so without them the apps are not known yet either.
+    let starting = state["settings"].is_null();
+    if starting {
+        let _ = writeln!(out, "Starting: the infra repo is not loaded yet. Apps keep running meanwhile.");
+    }
     for app in state["apps"].as_array().into_iter().flatten() {
         let containers: Vec<_> = app["containers"].as_array().into_iter().flatten().collect();
         let running = containers.iter().filter(|c| c["state"] == "running").count();
         let task = app["busy"].as_str().map(|task| format!("  {task}")).unwrap_or_default();
         let held = if app["rollback_hold"] == true { "  held after rollback" } else { "" };
-        println!(
+        let _ = writeln!(
+            out,
             "{:<24} {running}/{} running  {}{task}{held}",
             text(app, "name"),
             containers.len(),
@@ -266,13 +274,16 @@ fn print_status(state: &Value) {
     }
     let issues: Vec<_> = state["issues"].as_array().into_iter().flatten().collect();
     if issues.is_empty() {
-        println!("\nNothing needs attention.");
-        return;
+        if !starting {
+            let _ = writeln!(out, "\nNothing needs attention.");
+        }
+        return out;
     }
-    println!("\nNeeds attention:");
+    let _ = writeln!(out, "\nNeeds attention:");
     for issue in issues {
-        println!("- {}: {}", text(issue, "title"), crate::alerts::summary(text(issue, "detail")));
+        let _ = writeln!(out, "- {}: {}", text(issue, "title"), crate::alerts::summary(text(issue, "detail")));
     }
+    out
 }
 
 const SCHEMAS: &str = "https://raw.githubusercontent.com/bgwastu/automata/main/schemas";
@@ -362,6 +373,15 @@ mod tests {
         for (name, _) in OPERATIONS {
             assert!(help.contains(&format!("\n  {name} ")), "{name}");
         }
+    }
+
+    #[test]
+    fn a_starting_service_does_not_claim_that_all_is_well() {
+        let state =
+            |settings: Value| serde_json::json!({ "version": "1", "settings": settings, "apps": [], "issues": [] });
+        let starting = status_text(&state(Value::Null));
+        assert!(starting.contains("Starting") && !starting.contains("Nothing needs attention"));
+        assert_eq!(status_text(&state(serde_json::json!({}))), "automata 1\n\nNothing needs attention.\n");
     }
 
     #[test]
