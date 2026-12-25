@@ -1,5 +1,5 @@
 //! Metric samples in SQLite. Host rows have an empty `app`. The `service` and `container` columns
-//! are unused and stay empty, so databases written by 0.16 keep working.
+//! are unused and stay empty.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,22 +19,6 @@ const SCHEMA: &str = "
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS metrics_expiry ON metrics (resolution, at);
     CREATE TABLE IF NOT EXISTS batches (at INTEGER PRIMARY KEY, docker_ok INTEGER NOT NULL);";
-
-/// Delete what 0.16 collected and nothing reads anymore, and give the space back.
-pub fn drop_unused(path: &Path) -> Result<()> {
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(10))?;
-    db.execute_batch(SCHEMA)?;
-    let removed = db.execute("DELETE FROM metrics WHERE resolution < ?1 OR service != ''", [INTERVAL])?;
-    db.execute_batch("DROP TABLE IF EXISTS restarts")?;
-    if removed > 0 {
-        db.execute_batch("VACUUM")?;
-    }
-    Ok(())
-}
 
 pub fn write(
     path: &Path,
@@ -179,20 +163,6 @@ mod tests {
         assert_eq!(week.points.len(), 1);
         assert_eq!(week.points[0].reading.cpu, Some(35.0));
 
-        // What 0.16 wrote per service and every five seconds goes; the rest stays.
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "INSERT INTO metrics VALUES (5000,1,'web','','',1,1,1,1,1,1,1);
-             INSERT INTO metrics VALUES (30000,1,'web','db','',1,1,1,1,1,1,1);
-             CREATE TABLE restarts (at INTEGER);",
-        )
-        .unwrap();
-        drop(db);
-        drop_unused(&path).unwrap();
-        let db = Connection::open(&path).unwrap();
-        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT count(*) FROM metrics WHERE resolution = 5000 OR service != ''"), 0);
-        assert_eq!(count("SELECT count(*) FROM metrics WHERE resolution = 30000"), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -17,8 +17,10 @@ Without a command, run the service.
 On any machine:
   init <dir>                    start a new infra repo
   check [dir|owner/repo]        validate an infra repo before pushing it
-  encrypt < secret-file         encrypt a value for encrypted_env
-  reencrypt [dir]               rewrite costly encrypted values with the cheaper cost
+  diff <old> <new>              show what a change deploys, removes or reroutes
+  encrypt [dir] < secret-file   encrypt a value for env in automata.yml
+  keygen                        make an encryption_key, so encrypting needs no password
+  reencrypt [dir]               move encrypted values to the encryption_key
   schema root|app               print a config schema
 
 On the server, with sudo:
@@ -39,6 +41,25 @@ On the server, with sudo:
   notify-test                   send a test alert
   update                        install the newest release
   --version";
+
+/// Commands that need the running service, with how many arguments each takes.
+const OPERATIONS: [(&str, usize); 15] = [
+    ("status", 0),
+    ("sync", 0),
+    ("logs", 1),
+    ("deployments", 1),
+    ("rollback", 2),
+    ("resume", 1),
+    ("restart", 1),
+    ("backup", 1),
+    ("snapshots", 1),
+    ("test-restore", 2),
+    ("restore", 2),
+    ("jobs", 1),
+    ("run", 2),
+    ("cancel", 2),
+    ("notify-test", 0),
+];
 
 /// Talks to the running service over its root-only socket.
 struct Operator {
@@ -129,13 +150,18 @@ impl Operator {
 /// Run an operator command. `args` starts with the command name.
 pub async fn operate(args: &[String]) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // These end up in request paths.
-    if args
-        .iter()
-        .skip(1)
-        .any(|a| a.is_empty() || !a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)))
-    {
-        bail!("{USAGE}");
+    // Check before connecting, so a typo is not reported as an unreachable service.
+    let name = args.first().copied().unwrap_or_default();
+    match OPERATIONS.iter().find(|(known, _)| *known == name) {
+        None => bail!("unknown command {name:?}\n\n{USAGE}"),
+        Some((_, count)) if *count != args.len() - 1 => bail!("{name} takes {count} argument(s)\n\n{USAGE}"),
+        _ => {}
+    }
+    // These end up in request paths. A job goes by its name, which is only compared.
+    let safe = |a: &str| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b));
+    let checked = if name == "run" { &args[1..2] } else { &args[1..] };
+    if let Some(bad) = checked.iter().find(|a| !safe(a)) {
+        bail!("{bad:?} is not a valid argument for {name}");
     }
     let operator = Operator::connect()?;
     match args[..] {
@@ -178,13 +204,23 @@ pub async fn operate(args: &[String]) -> Result<()> {
             let data = operator.get(&format!("/api/apps/{app}/jobs")).await?;
             for job in data["jobs"].as_array().into_iter().flatten() {
                 let paused = if job["paused"] == true { "  paused" } else { "" };
-                println!("job {}  {}  {}{paused}", job["id"], text(job, "schedule"), text(job, "name"));
+                println!("{}  {}{paused}", text(job, "name"), text(job, "schedule"));
             }
             for run in data["runs"].as_array().into_iter().flatten() {
                 println!("run {}  {}  {}", run["id"], text(run, "status"), text(run, "name"));
             }
         }
-        ["run", app, id] => operator.act(&format!("/api/apps/{app}/jobs/{id}/run")).await?,
+        ["run", app, job] => {
+            let jobs = operator.get(&format!("/api/apps/{app}/jobs")).await?["jobs"].take();
+            let id = job_id(&jobs, job).with_context(|| match jobs.as_array().filter(|jobs| !jobs.is_empty()) {
+                Some(jobs) => {
+                    let names: Vec<_> = jobs.iter().map(|job| text(job, "name")).collect();
+                    format!("{app} has no job {job:?}; it has {}", names.join(", "))
+                }
+                None => format!("{app} has no jobs"),
+            })?;
+            operator.act(&format!("/api/apps/{app}/jobs/{id}/run")).await?;
+        }
         ["cancel", app, id] => operator.act(&format!("/api/apps/{app}/job-runs/{id}/cancel")).await?,
         ["notify-test"] => {
             operator.send(operator.http.post("http://automata/api/notify/test")).await?;
@@ -193,6 +229,13 @@ pub async fn operate(args: &[String]) -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+/// A job's id, given its name or the id itself.
+fn job_id(jobs: &Value, wanted: &str) -> Option<i64> {
+    let jobs = jobs.as_array()?;
+    let named = jobs.iter().find(|job| job["name"] == wanted);
+    named.or_else(|| jobs.iter().find(|job| wanted.parse().is_ok_and(|id: i64| job["id"] == id)))?["id"].as_i64()
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -245,6 +288,30 @@ jobs:
       - uses: bgwastu/automata@main
 ";
 
+fn key_yaml(public: &str, private: &str) -> String {
+    format!("encryption_key:\n  public: {public}\n  private: {private}\n")
+}
+
+/// Print a new key pair as YAML for the root config.
+pub fn keygen() -> Result<()> {
+    let (public, private) = secrets::generate_key()?;
+    println!("# Add to the root automata.yml. The private half needs AUTOMATA_PASSWORD to be used.");
+    print!("{}", key_yaml(&public, &private));
+    Ok(())
+}
+
+/// Encrypt standard input for the infra repo at `dir`: with its public key, or with the password.
+pub fn encrypt(dir: &Path) -> Result<()> {
+    let mut value = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
+    let encrypted = match secrets::repo_key(dir)? {
+        Some(public) => secrets::encrypt_for(&public, &value)?,
+        None => secrets::encrypt(&value).context("this folder has no encryption_key, so the password is needed")?,
+    };
+    println!("{encrypted}");
+    Ok(())
+}
+
 /// Write a minimal infra repo with a password-protected dashboard and one app.
 pub fn init(dir: &Path) -> Result<()> {
     let root = dir.join("automata.yml");
@@ -255,12 +322,16 @@ pub fn init(dir: &Path) -> Result<()> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
         .map_err(|_| anyhow::anyhow!("could not generate a password"))?;
     let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let encrypted = secrets::encrypt(&password)?;
+    let (public, private) = secrets::generate_key()?;
+    let encrypted = secrets::encrypt_for(&public, &password)?;
     std::fs::create_dir_all(dir.join("apps/whoami"))?;
     std::fs::create_dir_all(dir.join(".github/workflows"))?;
     std::fs::write(
         &root,
-        format!("# yaml-language-server: $schema={SCHEMAS}/root.json\nenv:\n  DASHBOARD_PASSWORD: {encrypted}\n"),
+        format!(
+            "# yaml-language-server: $schema={SCHEMAS}/root.json\n{}env:\n  DASHBOARD_PASSWORD: {encrypted}\n",
+            key_yaml(&public, &private)
+        ),
     )?;
     std::fs::write(
         dir.join("apps/whoami/automata.yml"),
@@ -271,4 +342,34 @@ pub fn init(dir: &Path) -> Result<()> {
     println!("Dashboard password: {password}");
     println!("Save it now. It is stored only as ciphertext.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mistakes_are_explained_without_a_running_service() {
+        let fail = async |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            format!("{:#}", operate(&args).await.unwrap_err())
+        };
+        assert!(fail(&["statsu"]).await.starts_with("unknown command \"statsu\""));
+        assert!(fail(&["status", "--json"]).await.starts_with("status takes 0"));
+        assert!(fail(&["logs", "a?b"]).await.contains("not a valid argument"));
+        // Every operation in the help is known here, and the other way around.
+        let help = USAGE.split("On the server, with sudo:").nth(1).unwrap();
+        for (name, _) in OPERATIONS {
+            assert!(help.contains(&format!("\n  {name} ")), "{name}");
+        }
+    }
+
+    #[test]
+    fn jobs_go_by_name_or_id() {
+        let jobs = serde_json::json!([{ "id": 7, "name": "Refresh cache" }, { "id": 8, "name": "7" }]);
+        assert_eq!(job_id(&jobs, "Refresh cache"), Some(7));
+        assert_eq!(job_id(&jobs, "7"), Some(8), "a name wins over an id");
+        assert_eq!(job_id(&jobs, "8"), Some(8));
+        assert_eq!(job_id(&jobs, "none"), None);
+    }
 }

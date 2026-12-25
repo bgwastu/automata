@@ -169,6 +169,15 @@ pub async fn ensure_network(name: &str) -> Result<String> {
     out.split_whitespace().find(|ip| ip.contains('.')).map(str::to_string).context("network has no IPv4 gateway")
 }
 
+/// Compose projects that have a named volume.
+pub async fn projects_with_volumes() -> Result<std::collections::BTreeSet<String>> {
+    let label = "com.docker.compose.project";
+    let format = format!("{{{{.Label \"{label}\"}}}}");
+    let filter = format!("label={label}");
+    let out = output(docker(["volume", "ls", "--filter", &filter, "--format", &format])).await?;
+    Ok(out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
 /// Named volumes Compose created for a project.
 pub async fn volumes(project: &str) -> Result<Vec<String>> {
     let filter = format!("label=com.docker.compose.project={project}");

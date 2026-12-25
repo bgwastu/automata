@@ -90,7 +90,11 @@ async fn start_and_wait(ctx: &Ctx, run: &Pending, spec: &JobSpec) -> Result<(&'s
     }
     let release = history::active(ctx, &run.app).context("app has no recorded deployment")?;
     let compose = release.release.as_ref().context("the active deployment has no retained Compose file")?;
-    let image = release.images.get(&spec.service).context("the service is not in the active deployment")?;
+    let service = match spec.service.as_str() {
+        "" => only_service(&release.images).context("the app has several services, so the job must name one")?,
+        service => service,
+    };
+    let image = release.images.get(service).context("the service is not in the active deployment")?;
     let tag = format!("automata-retained:{}", history::image_key(image)?);
     let local: String =
         timeout(DOCKER_TIMEOUT, docker::output(docker(["image", "inspect", "-f", "{{.Id}}", &tag]))).await??;
@@ -98,7 +102,7 @@ async fn start_and_wait(ctx: &Ctx, run: &Pending, spec: &JobSpec) -> Result<(&'s
         bail!("the retained service image does not match the active deployment");
     }
     let file = compose.dir.join(format!("{}.json", run.container));
-    let override_json = json!({ "services": { (&spec.service): {
+    let override_json = json!({ "services": { (service): {
         "image": tag, "restart": "no", "healthcheck": { "disable": true }
     } } });
     write_private(&file, &serde_json::to_vec(&override_json)?).await?;
@@ -116,7 +120,7 @@ async fn start_and_wait(ctx: &Ctx, run: &Pending, spec: &JobSpec) -> Result<(&'s
         &label,
         "--entrypoint",
         &spec.command[0],
-        &spec.service,
+        service,
     ];
     args.extend(spec.command.iter().skip(1).map(String::as_str));
     let start = timeout(DOCKER_TIMEOUT, async {
@@ -150,6 +154,12 @@ async fn start_and_wait(ctx: &Ctx, run: &Pending, spec: &JobSpec) -> Result<(&'s
             }
         }
     }
+}
+
+/// The service a job runs in when it names none.
+pub fn only_service(images: &std::collections::BTreeMap<String, String>) -> Option<&str> {
+    let mut services = images.keys();
+    services.next().filter(|_| services.next().is_none()).map(String::as_str)
 }
 
 async fn owned(run: &Pending) -> Result<Option<String>> {

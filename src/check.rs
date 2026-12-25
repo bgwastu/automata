@@ -9,22 +9,14 @@ use crate::config::{self, App};
 use crate::ctx::Ctx;
 use crate::{deploy, docker, git, reconcile, secrets};
 
-pub struct Options {
-    /// A folder, or `owner/repo[#branch]` on GitHub.
-    pub target: String,
-    pub require_secrets: bool,
-    /// Fail on anything that could not be verified.
-    pub deploy: bool,
-}
-
 /// Private scratch state, so checking never touches the service's data.
-struct Scratch {
+pub struct Scratch {
     dir: PathBuf,
     ctx: Arc<Ctx>,
 }
 
 impl Scratch {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         use ring::rand::SecureRandom;
         use std::os::unix::fs::DirBuilderExt;
         let mut suffix = [0u8; 12];
@@ -57,7 +49,7 @@ impl Drop for Scratch {
 }
 
 /// The folder to check, downloading it first when `target` names a GitHub repo.
-async fn folder(scratch: &Scratch, target: &str) -> Result<PathBuf> {
+pub async fn folder(scratch: &Scratch, target: &str) -> Result<PathBuf> {
     let path = Path::new(target);
     let (repo, branch) = target.split_once('#').unwrap_or((target, "main"));
     let remote = !target.starts_with(['/', '.']) && repo.split('/').count() == 2;
@@ -65,17 +57,19 @@ async fn folder(scratch: &Scratch, target: &str) -> Result<PathBuf> {
         return Ok(path.to_path_buf());
     }
     let commit = git::head(&scratch.ctx, repo, branch).await?;
-    println!("Checking {repo} at {}", &commit[..7]);
-    let dir = scratch.dir.join("infra");
+    eprintln!("Reading {repo} at {}", &commit[..7]);
+    let dir = scratch.dir.join(format!("infra-{commit}"));
     git::download(&scratch.ctx, repo, &commit, &dir).await?;
     Ok(dir)
 }
 
-pub async fn run(options: Options) -> Result<()> {
+/// Check a folder, or `owner/repo[#branch]` on GitHub. `deploy` fails on anything that could not be
+/// verified.
+pub async fn run(target: &str, deploy: bool) -> Result<()> {
     let scratch = Scratch::new()?;
-    let dir = folder(&scratch, &options.target).await?;
+    let dir = folder(&scratch, target).await?;
     let passphrase = std::env::var(secrets::PASSPHRASE_ENV).is_ok_and(|v| !v.is_empty());
-    let decrypt = options.require_secrets || options.deploy || passphrase;
+    let decrypt = deploy || passphrase;
     let config = match config::load_checked(&dir, decrypt) {
         Ok(config) => config,
         Err(error) => {
@@ -83,7 +77,7 @@ pub async fn run(options: Options) -> Result<()> {
             return Err(error);
         }
     };
-    let compose = options.deploy || docker::output(docker::docker(["compose", "version"])).await.is_ok();
+    let compose = deploy || docker::output(docker::docker(["compose", "version"])).await.is_ok();
     println!(
         "dashboard: {} (auth: {:?})",
         config.dashboard.domain.as_deref().unwrap_or("local only"),
@@ -96,15 +90,19 @@ pub async fn run(options: Options) -> Result<()> {
         let mut note = String::new();
         if compose {
             match check_app(&scratch.ctx, app, decrypt).await {
-                Ok(()) => {}
+                Ok(warnings) => {
+                    for warning in warnings {
+                        println!("warn {}: {warning}", app.name);
+                        annotate("warning", &dir, &file, &warning);
+                    }
+                }
                 // A check without the right token cannot read a private source repo.
-                Err(error) if !options.deploy && app.source.is_some() && unreadable(&error) => {
+                Err(error) if !deploy && app.source.is_some() && unreadable(&error) => {
                     note = " (Compose not checked: cannot read the source repo)".into();
                     annotate("warning", &dir, &file, &format!("{error:#}; set GITHUB_TOKEN to check it"));
                 }
                 Err(error) => {
-                    println!("FAIL {}: {error:#}", app.name);
-                    annotate("error", &dir, &file, &format!("{error:#}"));
+                    report(&dir, &app.name, &format!("{error:#}"));
                     failures += 1;
                     continue;
                 }
@@ -117,8 +115,10 @@ pub async fn run(options: Options) -> Result<()> {
         println!("ok   {}: {hosts}{backup}{note}", app.name);
     }
     for (name, error) in &config.invalid {
-        println!("FAIL {name}: {error}");
-        annotate("error", &dir, &format!("apps/{name}/automata.yml"), error);
+        // One mistake a line.
+        for mistake in error.lines() {
+            report(&dir, name, mistake);
+        }
         failures += 1;
     }
 
@@ -134,8 +134,13 @@ pub async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the app's Compose project the way a deployment would.
-async fn check_app(ctx: &Ctx, app: &App, decrypt: bool) -> Result<()> {
+fn report(dir: &Path, app: &str, mistake: &str) {
+    println!("FAIL {app}: {mistake}");
+    annotate("error", dir, &format!("apps/{app}/automata.yml"), mistake);
+}
+
+/// Resolve the app's Compose project the way a deployment would, and return what looks forgotten.
+async fn check_app(ctx: &Ctx, app: &App, decrypt: bool) -> Result<Vec<String>> {
     let mut app = app.clone();
     if !decrypt {
         // Compose only needs each variable to be set.
@@ -145,8 +150,27 @@ async fn check_app(ctx: &Ctx, app: &App, decrypt: bool) -> Result<()> {
     }
     let target = reconcile::target(ctx, &app, None).await.context("reading the source repo")?;
     let dir = ctx.builds(&app.name).join("check");
-    deploy::prepare(ctx, &app, &target, &dir, !decrypt).await?;
-    Ok(())
+    let release = deploy::prepare(ctx, &app, &target, &dir, !decrypt).await?;
+    let mut warnings: Vec<String> = Vec::new();
+    // Automata writes the Compose file of these apps, and passes everything on.
+    if release.compose.extension().is_none_or(|kind| kind != "json") {
+        let context = release.compose.parent().unwrap_or(&dir);
+        warnings.extend(
+            deploy::unused(&app, context)
+                .into_iter()
+                .map(|key| format!("env.{key} is set but no Compose file mentions it")),
+        );
+    }
+    if app.backup.is_none() && !app.backup_declined {
+        let config = deploy::compose(&app.name, &release, &["config", "--volumes"])?;
+        let volumes = docker::output(config).await.unwrap_or_default();
+        let volumes: Vec<_> = volumes.lines().filter(|line| !line.is_empty()).collect();
+        if !volumes.is_empty() && app.image.is_none() | !app.volumes.is_empty() {
+            let names = volumes.join(", ");
+            warnings.push(format!("no backup of {names}; write backup: true, or backup: false if it needs none"));
+        }
+    }
+    Ok(warnings)
 }
 
 fn unreadable(error: &anyhow::Error) -> bool {
@@ -162,18 +186,37 @@ fn annotate(level: &str, root: &Path, file: &str, message: &str) {
     let workspace = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from).unwrap_or_default();
     let full = std::path::absolute(root.join(file)).unwrap_or_else(|_| root.join(file));
     let file = full.strip_prefix(&workspace).map_or_else(|_| file.to_string(), |p| p.display().to_string());
-    println!("{}", annotation(level, &file, message));
+    let text = std::fs::read_to_string(&full).unwrap_or_default();
+    println!("{}", annotation(level, &file, message, &text));
 }
 
-fn annotation(level: &str, file: &str, message: &str) -> String {
+fn annotation(level: &str, file: &str, message: &str, text: &str) -> String {
     let line = message
         .split_once(" at line ")
         .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
         .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .or_else(|| mentioned(text, message).map(|line| line.to_string()))
         .map(|line| format!(",line={line}"))
         .unwrap_or_default();
     let message = message.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
     format!("::{level} file={file}{line}::{message}")
+}
+
+/// The line whose key the message is about: the longest key that it mentions, such as a hostname.
+fn mentioned(text: &str, message: &str) -> Option<usize> {
+    let words: Vec<&str> = message
+        .split(|c: char| !(c.is_alphanumeric() || "-_.*".contains(c)))
+        .map(|w| w.trim_end_matches('.'))
+        .collect();
+    let keys = text.lines().enumerate().filter_map(|(index, line)| {
+        let key = line.split_once(':')?.0.trim().trim_matches(['"', '\'', '-', ' ']);
+        // `env.KEY` and `jobs.name` name the key after a dot.
+        let found = !key.is_empty()
+            && words.iter().any(|w| *w == key || w.strip_suffix(key).is_some_and(|rest| rest.ends_with('.')));
+        found.then_some((key.len(), index + 1))
+    });
+    keys.max_by_key(|(length, line)| (*length, std::cmp::Reverse(*line))).map(|(_, line)| line)
 }
 
 #[cfg(test)]
@@ -183,9 +226,18 @@ mod tests {
     #[test]
     fn annotations_point_at_the_line() {
         assert_eq!(
-            annotation("error", "apps/web/automata.yml", "unknown field `x` at line 3 column 1\n50%"),
+            annotation("error", "apps/web/automata.yml", "unknown field `x` at line 3 column 1\n50%", ""),
             "::error file=apps/web/automata.yml,line=3::unknown field `x` at line 3 column 1%0A50%25"
         );
-        assert_eq!(annotation("warning", "a", "no position"), "::warning file=a::no position");
+        assert_eq!(annotation("warning", "a", "no position", "x: 1"), "::warning file=a::no position");
+        let text = "image: a\nroutes:\n  \"*.example.com\": 80\n  w.example.com: 80\nenv:\n  API_KEY: x\n";
+        for (message, line) in [
+            ("route w.example.com: needs a service", Some(4)),
+            ("route *.example.com: needs a service", Some(3)),
+            ("env.API_KEY is set but no Compose file mentions it", Some(6)),
+            ("no compose.yaml found", None),
+        ] {
+            assert_eq!(mentioned(text, message), line, "{message}");
+        }
     }
 }

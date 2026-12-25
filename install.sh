@@ -49,9 +49,9 @@ if [ ! -f /etc/automata/env ]; then
 INFRA_REPO=owner/infra
 # Fine-grained token with read access to the infra repo and app repos.
 GITHUB_TOKEN=
-# Unlocks encrypted_env in the infra repo.
+# Unlocks the secrets in the infra repo, and backups. Keep a copy somewhere else.
 AUTOMATA_PASSWORD=
-# Put Cloudflare, dashboard and alert webhook credentials under encrypted_env in automata.yml.
+# Cloudflare, dashboard and webhook credentials go under env in automata.yml, encrypted.
 ENV
   fresh=1
 fi

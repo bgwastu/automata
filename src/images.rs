@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::ctx::{Ctx, Outcome, now_ms};
+use crate::ctx::{Ctx, Outcome, Release, now_ms};
 use crate::deploy::{compose, settled};
 use crate::docker::{self, docker};
 use crate::history::{self, Deployment, Kind};
@@ -19,18 +19,13 @@ pub fn is_latest(image: &str) -> bool {
     last.split_once(':').is_none_or(|(_, tag)| tag == "latest")
 }
 
-/// Pull new versions of the app's `:latest` images and recreate the services that use them.
-/// If a service fails to stay up on the new image, put the old image back.
-pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
-    if ctx.restore_pending(name) {
-        return Ok(());
-    }
-    let Some(mut cur) = ctx.app(name, |s| if s.rollback_hold { None } else { s.current.clone() }) else {
-        return Ok(());
-    };
-    history::seed(ctx, name, None).await;
+/// A service whose `:latest` image is newer than what it runs: service, image, old id, new id.
+type Change = (String, String, String, String);
+
+/// Pull the `:latest` images of a release, and compare them with what its services run.
+async fn changes(ctx: &Ctx, name: &str, release: &Release) -> Result<Vec<Change>> {
     let resolved: Value =
-        serde_json::from_str(&docker::output(compose(name, &cur, &["config", "--format", "json"])?).await?)?;
+        serde_json::from_str(&docker::output(compose(name, release, &["config", "--format", "json"])?).await?)?;
     let images: BTreeMap<String, String> = resolved["services"]
         .as_object()
         .into_iter()
@@ -40,26 +35,47 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
         .filter(|(_, image)| is_latest(image))
         .collect();
     if images.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-
-    let services: Vec<&str> = images.keys().map(String::as_str).collect();
-    let pull: Vec<&str> = ["pull", "--quiet"].into_iter().chain(services.iter().copied()).collect();
-    docker::must(compose(name, &cur, &pull)?, |_| {}).await?;
+    let pull: Vec<&str> = ["pull", "--quiet"].into_iter().chain(images.keys().map(String::as_str)).collect();
+    docker::must(compose(name, release, &pull)?, |_| {}).await?;
 
     let running = running_images(name).await?;
     let bad = ctx.app(name, |s| s.bad_images.clone());
     let mut changed = vec![];
     for (svc, image) in &images {
         let local = docker::output(docker(["image", "inspect", "-f", "{{.Id}}", image])).await?.trim().to_string();
-        let old = running.get(svc);
-        if old.is_some_and(|o| *o != local) && bad.get(svc) != Some(&local) {
-            changed.push((svc.clone(), image.clone(), old.cloned().unwrap(), local));
+        if let Some(old) = running.get(svc).filter(|old| **old != local)
+            && bad.get(svc) != Some(&local)
+        {
+            changed.push((svc.clone(), image.clone(), old.clone(), local));
         }
     }
+    Ok(changed)
+}
+
+fn followed(ctx: &Ctx, name: &str) -> Option<Release> {
+    if ctx.restore_pending(name) {
+        return None;
+    }
+    ctx.app(name, |s| if s.rollback_hold { None } else { s.current.clone() })
+}
+
+/// Whether any `:latest` image of the app has a newer version.
+pub async fn outdated(ctx: &Ctx, name: &str) -> Result<bool> {
+    match followed(ctx, name) {
+        Some(current) => Ok(!changes(ctx, name, &current).await?.is_empty()),
+        None => Ok(false),
+    }
+}
+
+/// Recreate the services that have a new `:latest` image. If one fails to stay up on it, put the
+/// old image back.
+pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
+    let Some(mut cur) = followed(ctx, name) else { return Ok(()) };
+    history::seed(ctx, name, None).await;
+    let changed = changes(ctx, name, &cur).await?;
     if changed.is_empty() {
-        ctx.app(name, |s| s.images = Some(Outcome { at: now_ms(), ok: true, message: None }));
-        ctx.save().await;
         return Ok(());
     }
 
@@ -80,7 +96,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
         return Err(error);
     }
     let result = async {
-        docker::must(compose(name, &cur, &up)?, |l| ctx.log(name, l)).await?;
+        crate::deploy::start(ctx, name, compose(name, &cur, &up)?).await?;
         settled(ctx, name).await
     }
     .await;
@@ -108,7 +124,7 @@ pub async fn update(ctx: &Ctx, name: &str) -> Result<()> {
                     for (_, image, old, _) in &changed {
                         docker::output(docker(["tag", old.as_str(), image.as_str()])).await?;
                     }
-                    docker::must(compose(name, &cur, &up)?, |line| ctx.log(name, line)).await
+                    crate::deploy::start(ctx, name, compose(name, &cur, &up)?).await
                 }
                 .await
             };

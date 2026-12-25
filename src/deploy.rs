@@ -27,10 +27,10 @@ pub struct Target {
 
 pub const UP: &[&str] = &["up", "-d", "--build", "--wait", "--wait-timeout", "300", "--remove-orphans"];
 /// `UP` for a release whose images are already here, so switching to it needs no network.
-const SWITCH: &[&str] =
+pub const SWITCH: &[&str] =
     &["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "300", "--remove-orphans"];
 /// Waits before retrying a deploy that failed to fetch or build.
-const RETRY_MINUTES: [i64; 3] = [2, 10, 30];
+pub const RETRY_MINUTES: [i64; 3] = [2, 10, 30];
 
 /// A `docker compose` command for a release, with the app's secrets in its environment
 /// for `${VAR}` interpolation and nothing else from Automata's environment.
@@ -86,7 +86,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
         pending.release = Some(release.clone());
         history::begin(ctx, name, &pending).await?;
         touched = true;
-        docker::must(compose(name, &release, SWITCH)?, |l| ctx.log(name, l)).await?;
+        start(ctx, name, compose(name, &release, SWITCH)?).await?;
         settled(ctx, name).await?;
         Ok::<_, anyhow::Error>(release)
     }
@@ -113,7 +113,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
                 let restored = match prior {
                     Some(prior) => history::start(ctx, name, &prior).await,
                     None => match compose(name, &cur, UP) {
-                        Ok(cmd) => docker::must(cmd, |line| ctx.log(name, line)).await,
+                        Ok(cmd) => start(ctx, name, cmd).await,
                         Err(error) => Err(error),
                     },
                 };
@@ -241,12 +241,20 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path, s
         anyhow::ensure!(services.contains_key(service), "backup hook service {service:?} is not in the compose file");
     }
     for job in &app.jobs {
-        anyhow::ensure!(
-            services.contains_key(&job.service),
-            "job {:?} service {:?} is not in the compose file",
-            job.name,
-            job.service
-        );
+        let (name, service) = (&job.name, &job.service);
+        if service.is_empty() {
+            anyhow::ensure!(services.len() == 1, "jobs.{name}: write service:, naming one of {names}");
+        } else {
+            anyhow::ensure!(
+                services.contains_key(service),
+                "jobs.{name}: service {service:?} is not in the compose file, which has {names}"
+            );
+        }
+    }
+    if !generated {
+        for key in unused(app, &context) {
+            ctx.log(&app.name, format!("warning: {key} is set but no Compose file mentions it"));
+        }
     }
     // Authored Compose files map variables themselves; generated ones get them all.
     let injected = if generated {
@@ -264,12 +272,32 @@ pub(crate) async fn prepare(ctx: &Ctx, app: &App, target: &Target, dir: &Path, s
     Ok(release)
 }
 
+/// Variables that never reach the app, because nothing in its Compose files mentions them.
+pub(crate) fn unused<'a>(app: &'a App, context: &Path) -> Vec<&'a String> {
+    let mut text = std::fs::read_to_string(app.dir.join("compose.override.yaml")).unwrap_or_default();
+    // Compose files can include others, so read every YAML and .env file near them.
+    for entry in walkdir::WalkDir::new(context).max_depth(4).into_iter().filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy();
+        let relevant = name.ends_with(".yml") || name.ends_with(".yaml") || name.starts_with(".env");
+        if relevant && name != "automata.yml" && entry.metadata().is_ok_and(|m| m.len() < 1 << 20) {
+            text.push('\n');
+            text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+        }
+    }
+    let words: std::collections::HashSet<&str> = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    app.env.keys().filter(|key| !words.contains(key.as_str())).collect()
+}
+
+/// Docker waits twice as long after each crash, so this many take about 25 seconds.
+const CRASHES: u64 = if cfg!(test) { 5 } else { 8 };
+const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+
 /// `up --wait` only waits for "running" when a service has no healthcheck, so a crash loop
 /// passes. Give containers a few seconds, then fail if any restarted, are unhealthy or exited non-zero.
 pub async fn settled(ctx: &Ctx, name: &str) -> Result<()> {
     ctx.log(name, "checking containers stay up");
     let before = restarts(name).await?;
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(SETTLE).await;
     let after = restarts(name).await?;
     let bad: Vec<_> = docker::containers()
         .await?
@@ -282,11 +310,38 @@ pub async fn settled(ctx: &Ctx, name: &str) -> Result<()> {
                 || (c.status.starts_with("Exited (") && !c.status.starts_with("Exited (0)"))
         })
         .collect();
-    let Some(first) = bad.first() else { return Ok(()) };
-    let logs = docker::run(docker(["logs", "--tail", "15", &first.id]), |_| {}).await?.tail;
+    if bad.is_empty() { Ok(()) } else { Err(failing(&bad).await) }
+}
+
+/// Run a Compose `up --wait`, and stop waiting once a container is in a crash loop. Compose itself
+/// can take one between two crashes for starting, and wait out its whole limit.
+pub async fn start(ctx: &Ctx, name: &str, up: Command) -> Result<()> {
+    let before = restarts(name).await?;
+    let looping = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Ok(now) = restarts(name).await else { continue };
+            let bad = |id: &str| now.get(id).is_some_and(|count| *count >= before.get(id).unwrap_or(&0) + CRASHES);
+            let containers = docker::containers().await.unwrap_or_default();
+            let bad: Vec<_> = containers.into_iter().filter(|c| c.app == name && bad(&c.id)).collect();
+            if !bad.is_empty() {
+                return failing(&bad).await;
+            }
+        }
+    };
+    tokio::select! {
+        result = docker::must(up, |line| ctx.log(name, line)) => result,
+        error = looping => Err(error),
+    }
+}
+
+/// Name the services that do not stay up, with the end of the first one's output.
+async fn failing(bad: &[docker::Container]) -> anyhow::Error {
+    let logs =
+        docker::run(docker(["logs", "--tail", "15", &bad[0].id]), |_| {}).await.map_or(String::new(), |o| o.tail);
     let names: Vec<_> = bad.iter().map(|c| c.service.as_str()).collect();
     let logs = if logs.trim().is_empty() { String::new() } else { format!("\n{}", logs.trim()) };
-    bail!("{} keeps failing after start{logs}", names.join(", "))
+    anyhow::anyhow!("{} keeps failing after start{logs}", names.join(", "))
 }
 
 /// Restart count of each of the app's containers, by short id.
@@ -309,6 +364,9 @@ async fn restarts(name: &str) -> Result<BTreeMap<String, u64>> {
 
 pub async fn restart(ctx: &Ctx, name: &str) -> Result<()> {
     let cur = ctx.app(name, |s| s.current.clone()).context("not deployed")?;
+    if history::repair(ctx, name, true).await? {
+        return Ok(());
+    }
     ctx.log_clear(name);
     docker::must(compose(name, &cur, &["restart"])?, |l| ctx.log(name, l)).await
 }

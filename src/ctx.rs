@@ -34,9 +34,6 @@ pub struct Release {
 #[serde(default)]
 pub struct AppState {
     pub current: Option<Release>,
-    /// Where 0.16 kept history. Moved to the database at startup.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub deployments: Vec<crate::history::Deployment>,
     pub active_deployment: Option<String>,
     pub rollback_hold: bool,
     pub pending_deployment: Option<crate::history::Deployment>,
@@ -154,6 +151,14 @@ pub struct Ctx {
     pub config: RwLock<Option<Arc<Config>>>,
     pub infra: Mutex<Infra>,
     pub tunnel_error: Mutex<Option<String>>,
+    /// When the routes were last compared with what Cloudflare has.
+    pub routes_checked: Mutex<Option<std::time::Instant>>,
+    /// Failed attempts to recreate an app's missing containers, and when to try again.
+    pub repairs: Mutex<HashMap<String, Retry>>,
+    /// Held while looking for new images, so checks do not pile up.
+    pub image_check: tokio::sync::Mutex<()>,
+    /// Someone asked for an image check while one was running.
+    pub image_check_again: std::sync::atomic::AtomicBool,
     /// S3 credentials for R2, derived from the Cloudflare token it was made from.
     pub r2: tokio::sync::Mutex<Option<(String, crate::tunnel::R2)>>,
     pub self_status: Mutex<SelfStatus>,
@@ -183,7 +188,15 @@ impl Ctx {
         let state_path = env.data.join("state.json");
         let mut state = load_state(&state_path)?;
         let operations = crate::operations::Operations::open(&env.data.join("operations.sqlite"))?;
-        import_history(&state_path, &mut state, &operations)?;
+        // Without its history entry, a running release could be neither rolled back nor run jobs.
+        // Clearing the reference records it again.
+        for (name, app) in &mut state.apps {
+            if let Some(id) = &app.active_deployment
+                && operations.deployment(name, id)?.is_none()
+            {
+                app.active_deployment = None;
+            }
+        }
         Ok(Arc::new(Ctx {
             http: reqwest::Client::builder()
                 .user_agent(concat!("automata/", env!("CARGO_PKG_VERSION")))
@@ -202,6 +215,10 @@ impl Ctx {
             config: RwLock::new(None),
             infra: Mutex::default(),
             tunnel_error: Mutex::default(),
+            routes_checked: Mutex::default(),
+            repairs: Mutex::default(),
+            image_check: tokio::sync::Mutex::new(()),
+            image_check_again: Default::default(),
             r2: tokio::sync::Mutex::default(),
             self_status: Mutex::new(SelfStatus { version: env!("CARGO_PKG_VERSION"), ..Default::default() }),
             access: Default::default(),
@@ -474,22 +491,8 @@ fn load_state(path: &Path) -> Result<State> {
     }
 }
 
-/// Move the history 0.16 kept in `state.json` into the database.
-fn import_history(path: &Path, state: &mut State, operations: &crate::operations::Operations) -> Result<()> {
-    if state.apps.values().all(|app| app.deployments.is_empty()) {
-        return Ok(());
-    }
-    std::fs::copy(path, path.with_extension("json.pre-0.17")).context("backing up state.json")?;
-    for (name, app) in &mut state.apps {
-        operations.import_deployments(name, &app.deployments).with_context(|| format!("importing {name} history"))?;
-        app.deployments.clear();
-    }
-    replace_file(path, &serde_json::to_vec_pretty(state)?).context("saving state.json")?;
-    Ok(())
-}
-
 /// Replace a private file so that a crash or power cut leaves the old or the new contents.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut name = path.as_os_str().to_owned();

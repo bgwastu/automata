@@ -7,7 +7,6 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{Outcome, now_ms};
@@ -19,27 +18,16 @@ const LATE_WINDOW_MS: i64 = 60_000;
 
 pub struct Operations(Mutex<Connection>);
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// A job as it runs, and as it is stored.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct JobSpec {
-    /// Unique within the app. Renaming a job starts a new history.
     pub name: String,
-    /// Compose service whose image runs the command. Image and Dockerfile apps have `app`.
+    /// Compose service whose image runs the command. Empty for the only one the app has.
     pub service: String,
-    /// Five-field cron expression in server time.
     pub schedule: String,
-    /// Executable and arguments, such as `["node", "task.js"]`. No shell is added.
     pub command: Vec<String>,
-    /// Defaults to 300, at most 3600.
-    #[serde(default = "default_timeout")]
     pub timeout_seconds: u32,
-    /// Keep the job but stop scheduling it.
-    #[serde(default)]
     pub paused: bool,
-}
-
-fn default_timeout() -> u32 {
-    300
 }
 
 impl JobSpec {
@@ -49,10 +37,7 @@ impl JobSpec {
         if self.name.is_empty() || self.name.len() > 80 || self.name.chars().any(char::is_control) {
             bail!("job name must be 1–80 bytes of text");
         }
-        if self.service.is_empty()
-            || self.service.len() > 128
-            || !self.service.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        {
+        if self.service.len() > 128 || !self.service.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
             bail!("invalid Compose service name");
         }
         let Some(program) = self.command.first() else { bail!("command must contain an executable") };
@@ -69,7 +54,7 @@ impl JobSpec {
             bail!("command exceeds the argument limit or contains a NUL byte");
         }
         if !(1..=3600).contains(&self.timeout_seconds) {
-            bail!("timeout must be between 1 and 3600 seconds");
+            bail!("timeout must be between 1 second and 1 hour");
         }
         if self.schedule.split_whitespace().count() != 5 || self.schedule.len() > 100 {
             bail!("schedule must be a five-field cron expression");
@@ -509,6 +494,36 @@ impl Operations {
         Ok(())
     }
 
+    /// The last outcome of one kind of activity.
+    pub fn last_activity(&self, app: &str, kind: &str) -> Result<Option<Outcome>> {
+        let conn = self.0.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT at,ok,message FROM backup_activity WHERE app=? AND kind=? ORDER BY id DESC LIMIT 1",
+                [app, kind],
+                |r| Ok(Outcome { at: r.get(0)?, ok: r.get(1)?, message: r.get(2)? }),
+            )
+            .optional()?)
+    }
+
+    /// Jobs whose last finished run did not succeed, with what went wrong.
+    pub fn failing_jobs(&self, app: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT j.spec, r.status, r.message FROM jobs j JOIN job_runs r ON r.id=(
+                SELECT max(id) FROM job_runs WHERE job_id=j.id AND status NOT IN ('queued','running','cancelling','cancelled'))
+             WHERE j.app=? AND j.deleted_at IS NULL AND r.status!='succeeded' ORDER BY j.name",
+        )?;
+        let rows = stmt
+            .query_map([app], |r| Ok((parse_spec(r, 0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(spec, ..)| !spec.paused)
+            .map(|(spec, status, message)| (spec.name, message.unwrap_or_else(|| status.replace('_', " "))))
+            .collect())
+    }
+
     pub fn activity(&self, app: &str) -> Result<Vec<Activity>> {
         let conn = self.0.lock().unwrap();
         let mut stmt =
@@ -518,6 +533,7 @@ impl Operations {
                 let (kind, label) = match r.get::<_, String>(0)?.as_str() {
                     "restore" => ("restore", "Restore"),
                     "restore_test" => ("restore_test", "Test restore"),
+                    "repair" => ("repair", "Recreated missing containers"),
                     "access_apply" => ("access_apply", "Applied Access policy"),
                     "access_adopt" => ("access_adopt", "Recorded Access ownership"),
                     "access_repair" => ("access_repair", "Repaired Access policy"),
@@ -530,7 +546,7 @@ impl Operations {
                     status: if r.get(2)? { "succeeded" } else { "failed" }.into(),
                     label: label.into(),
                     detail: r.get(3)?,
-                    target: if kind.starts_with("access_") { "overview" } else { "backups" },
+                    target: if kind.starts_with("access_") || kind == "repair" { "overview" } else { "backups" },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -539,17 +555,6 @@ impl Operations {
     pub fn add_deployment(&self, app: &str, entry: &Deployment) -> Result<()> {
         let conn = self.0.lock().unwrap();
         insert_deployment(&conn, app, entry)
-    }
-
-    /// Take over history that 0.16 kept in `state.json`, given newest first. Safe to repeat.
-    pub fn import_deployments(&self, app: &str, newest_first: &[Deployment]) -> Result<()> {
-        let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        for entry in newest_first.iter().rev() {
-            insert_deployment(&tx, app, entry)?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     /// Newest first, without logs.

@@ -43,6 +43,9 @@ pub struct Deployment {
     pub updated_services: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub image_refs: BTreeMap<String, Vec<String>>,
+    /// What registry images say about themselves, by service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_info: BTreeMap<String, ImageInfo>,
     pub error: Option<String>,
     #[serde(default)]
     pub logs: Vec<String>,
@@ -51,6 +54,36 @@ pub struct Deployment {
     pub has_logs: bool,
     /// Present while this attempt's Compose files and images are retained.
     pub release: Option<Release>,
+}
+
+/// The version and source an image was built from, as its labels state.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ImageInfo {
+    pub version: Option<String>,
+    pub revision: Option<String>,
+    pub source: Option<crate::commits::Repository>,
+}
+
+impl ImageInfo {
+    /// `image` is the reference the labels belong to. An image inherits the labels of its base, so
+    /// they count only when the source has the same owner as the image.
+    fn from_labels(image: &str, labels: &BTreeMap<String, String>) -> Self {
+        let label = |name: &str| {
+            labels.get(&format!("org.opencontainers.image.{name}")).map(|v| v.trim()).filter(|v| !v.is_empty())
+        };
+        let owner = image_repository(image).rsplit('/').nth(1).unwrap_or_default();
+        let source = label("source").and_then(crate::commits::Repository::from_url);
+        let own = |source: &crate::commits::Repository| {
+            source.repo.split('/').next().is_some_and(|of| of.eq_ignore_ascii_case(owner))
+        };
+        let Some(source) = source.filter(own) else { return Self::default() };
+        // Build tools put the branch or tag here when there is no real version.
+        let version =
+            label("version").filter(|v| v.len() <= 40 && !matches!(*v, "latest" | "main" | "master" | "edge"));
+        let revision = label("revision").filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self { version: version.map(str::to_string), revision: revision.map(str::to_string), source: Some(source) }
+    }
 }
 
 impl Deployment {
@@ -70,6 +103,7 @@ impl Deployment {
             image_names: BTreeMap::new(),
             updated_services: Vec::new(),
             image_refs: BTreeMap::new(),
+            image_info: BTreeMap::new(),
             error: None,
             logs: Vec::new(),
             has_logs: false,
@@ -170,7 +204,7 @@ pub async fn recover(ctx: &Ctx) {
             if let Some(prior) = active(ctx, &name).filter(|d| d.release.is_some()) {
                 start(ctx, &name, &prior).await
             } else if let Some(prior) = current {
-                docker::must(deploy::compose(&name, &prior, deploy::UP)?, log).await
+                deploy::start(ctx, &name, deploy::compose(&name, &prior, deploy::UP)?).await
             } else if let Some(staged) = staged {
                 docker::must(deploy::compose(&name, &staged, &["down", "--remove-orphans"])?, log).await
             } else {
@@ -288,6 +322,12 @@ pub async fn capture(ctx: &Ctx, name: &str, entry: &mut Deployment, release: &Re
     }
 }
 
+#[derive(Deserialize)]
+struct Config {
+    #[serde(rename = "Labels")]
+    labels: Option<BTreeMap<String, String>>,
+}
+
 async fn registry_refs(name: &str, release: &Release, entry: &mut Deployment) -> Result<()> {
     let compose: serde_json::Value =
         serde_json::from_str(&docker::output(deploy::compose(name, release, &["config", "--format", "json"])?).await?)?;
@@ -307,13 +347,20 @@ async fn registry_refs(name: &str, release: &Release, entry: &mut Deployment) ->
         return Ok(());
     }
     let ids: BTreeSet<_> = services.iter().map(|(_, id, _)| *id).collect();
-    let output =
-        docker::output(docker(["image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}}"].into_iter().chain(ids)))
-            .await?;
+    let output = docker::output(docker(
+        ["image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}} {{json .Config}}"].into_iter().chain(ids),
+    ))
+    .await?;
     let mut refs = BTreeMap::new();
     for line in output.lines() {
         let (id, json) = line.split_once(' ').context("unexpected Docker image inspect output")?;
-        let mut digests = serde_json::from_str::<Option<Vec<String>>>(json)?.unwrap_or_default();
+        let mut parts = serde_json::Deserializer::from_str(json);
+        let mut digests = Option::<Vec<String>>::deserialize(&mut parts)?.unwrap_or_default();
+        // Docker leaves the key out for an image without labels, which a template cannot ask for.
+        let labels = Config::deserialize(&mut parts)?.labels.unwrap_or_default();
+        for (service, _, name) in services.iter().filter(|(_, image, _)| *image == id) {
+            entry.image_info.insert((*service).clone(), ImageInfo::from_labels(name, &labels));
+        }
         digests.sort_unstable();
         digests.dedup();
         if !digests.is_empty() {
@@ -419,9 +466,18 @@ pub async fn prune_guards(ctx: &Ctx) -> Result<()> {
 }
 
 pub async fn start(ctx: &Ctx, name: &str, entry: &Deployment) -> Result<()> {
+    up(ctx, name, entry, &[]).await?;
+    if service_images(name).await? != entry.images {
+        bail!("running images do not match the saved deployment");
+    }
+    Ok(())
+}
+
+/// Start the deployment from its retained images: only `services`, or all of it when empty.
+async fn up(ctx: &Ctx, name: &str, entry: &Deployment, services: &[&str]) -> Result<()> {
     let release = entry.release.as_ref().context("this release is no longer retained")?;
     pin_images(&entry.images).await?;
-    let services = entry
+    let images = entry
         .images
         .iter()
         .map(|(service, image)| {
@@ -429,19 +485,65 @@ pub async fn start(ctx: &Ctx, name: &str, entry: &Deployment) -> Result<()> {
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let file = release.dir.join("rollback.json");
-    write_private(&file, &serde_json::to_vec(&json!({ "services": services }))?).await?;
-    let args = ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "300", "--remove-orphans"];
+    write_private(&file, &serde_json::to_vec(&json!({ "services": images }))?).await?;
+    let mut args = deploy::SWITCH.to_vec();
+    if !services.is_empty() {
+        // Containers that are still there stay as they are.
+        args.push("--no-deps");
+        args.extend(services);
+    }
     let result = match deploy::compose_with(name, release, Some(&file), &args) {
-        Ok(command) => docker::must(command, |l| ctx.log(name, l)).await,
+        Ok(command) => deploy::start(ctx, name, command).await,
         Err(error) => Err(error),
     };
     let _ = tokio::fs::remove_file(file).await;
     result?;
-    deploy::settled(ctx, name).await?;
-    if service_images(name).await? != entry.images {
-        bail!("running images do not match the saved deployment");
+    deploy::settled(ctx, name).await
+}
+
+/// Services of the active deployment without any container, as after `docker rm` or
+/// `docker compose down`. A container that stopped is not missing: some are meant to.
+pub fn missing(ctx: &Ctx, name: &str, containers: &[docker::Container]) -> Vec<String> {
+    let present: BTreeSet<_> = containers.iter().filter(|c| c.app == name).map(|c| c.service.as_str()).collect();
+    match active(ctx, name) {
+        Some(entry) if !entry.images.is_empty() => {
+            entry.images.into_keys().filter(|service| !present.contains(service.as_str())).collect()
+        }
+        _ if present.is_empty() => vec!["every service".into()],
+        _ => Vec::new(),
     }
-    Ok(())
+}
+
+/// Bring back what the active deployment ran, without touching the containers that are there.
+/// `false` when nothing was missing after all.
+pub async fn repair(ctx: &Ctx, name: &str, start_stopped: bool) -> Result<bool> {
+    let containers: Vec<_> = docker::containers().await?.into_iter().filter(|c| c.app == name).collect();
+    let missing = missing(ctx, name, &containers);
+    let stopped = !containers.iter().any(|c| c.state == "running");
+    if missing.is_empty() && !(stopped && start_stopped) {
+        return Ok(false);
+    }
+    ctx.log_clear(name);
+    match missing.is_empty() {
+        true => ctx.log(name, "starting the stopped app"),
+        false => ctx.log(name, format!("recreating missing containers: {}", missing.join(", "))),
+    }
+    let current = ctx.app(name, |app| app.current.clone()).context("not deployed")?;
+    let entry = active(ctx, name).filter(|entry| entry.release.is_some());
+    let retained = match &entry {
+        Some(entry) if stopped => start(ctx, name, entry).await,
+        Some(entry) => up(ctx, name, entry, &missing.iter().map(String::as_str).collect::<Vec<_>>()).await,
+        None => Err(anyhow::anyhow!("no retained release")),
+    };
+    let Err(error) = retained else { return Ok(true) };
+    // The retained images can be gone too, as after `docker system prune -a`.
+    ctx.log(name, format!("{error:#}; building and pulling the release again"));
+    deploy::start(ctx, name, deploy::compose(name, &current, deploy::UP)?).await?;
+    deploy::settled(ctx, name).await?;
+    let mut entry = Deployment::from_release(Kind::Deploy, &current);
+    capture(ctx, name, &mut entry, &current).await;
+    finish(ctx, name, entry, Some(current), true).await;
+    Ok(true)
 }
 
 pub async fn rollback(ctx: &Ctx, name: &str, id: &str) -> Result<()> {
@@ -460,6 +562,8 @@ pub async fn rollback(ctx: &Ctx, name: &str, id: &str) -> Result<()> {
         Ok(()) => {
             current.at = now_ms();
             entry.images = selected.images;
+            entry.image_names = selected.image_names;
+            entry.image_info = selected.image_info;
             entry.image_refs = selected.image_refs;
             entry.release = Some(current.clone());
             ctx.app(name, |app| {
@@ -538,8 +642,8 @@ mod tests {
         newest.logs = vec!["one".into(), "two".into()];
         newest.images = BTreeMap::from([("app".into(), "sha256:two".into())]);
         let older = entry(1, Some(1));
-        for _ in 0..2 {
-            db.import_deployments("web", &[newest.clone(), older.clone()]).unwrap();
+        for entry in [&older, &newest, &older] {
+            db.add_deployment("web", entry).unwrap();
         }
         let history = db.deployments("web").unwrap();
         assert_eq!(history.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["2", "1"]);
@@ -557,6 +661,25 @@ mod tests {
     }
 
     #[test]
+    fn labels_inherited_from_a_base_image_are_not_the_apps() {
+        let labels = |source: &str, version: &str| {
+            BTreeMap::from([
+                ("org.opencontainers.image.source".to_string(), format!("https://github.com/{source}")),
+                ("org.opencontainers.image.version".to_string(), version.to_string()),
+                ("org.opencontainers.image.revision".to_string(), "a".repeat(40)),
+            ])
+        };
+        let own = ImageInfo::from_labels("ghcr.io/mag1cfall/api:latest", &labels("Mag1cFall/API", "v0.4.2"));
+        assert_eq!((own.version.as_deref(), own.source.unwrap().repo.as_str()), (Some("v0.4.2"), "Mag1cFall/API"));
+        let branch = ImageInfo::from_labels("ghcr.io/me/web:latest", &labels("me/web", "main"));
+        assert!(branch.version.is_none() && branch.revision.is_some());
+        for image in ["me/frontend:latest", "frontend:latest"] {
+            let base = ImageInfo::from_labels(image, &labels("nginx/docker-nginx", "1.31.7"));
+            assert!(base.version.is_none() && base.revision.is_none() && base.source.is_none());
+        }
+    }
+
+    #[test]
     fn existing_state_loads_without_deployment_history() {
         let state: crate::ctx::State = serde_json::from_value(json!({
             "apps": { "demo": { "current": {
@@ -569,7 +692,7 @@ mod tests {
         .unwrap();
         let app = &state.apps["demo"];
         assert_eq!(app.current.as_ref().unwrap().rev, "previous");
-        assert!(app.deployments.is_empty() && app.retry.is_none());
+        assert!(app.retry.is_none());
         assert!(app.pending_deployment.is_none());
         assert!(!app.rollback_hold);
     }

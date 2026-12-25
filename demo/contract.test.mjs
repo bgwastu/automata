@@ -12,7 +12,7 @@ const source = (await read("./worker.mjs")).replace(
 );
 const { default: worker } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 const contract = JSON.parse(await read("./contract.json"));
-const dynamic = ["images", "image_names", "image_refs", "route_access"];
+const dynamic = ["images", "image_names", "image_refs", "image_info", "route_access"];
 
 function shape(value, path, out) {
   if (Array.isArray(value)) value.forEach((item) => shape(item, `${path}[]`, out));

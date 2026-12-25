@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "backup": {
-      "description": "`true` to back up the app's volumes, or a mapping with options.",
+      "description": "`true` to back up the app's volumes, or a mapping with options. `false` says that they need\nno backup.",
       "anyOf": [
         {
           "$ref": "#/$defs/RawAppBackup"
@@ -14,14 +14,6 @@
           "type": "null"
         }
       ]
-    },
-    "encrypted_env": {
-      "description": "Older form: encrypted values can go in `env`.",
-      "type": "object",
-      "additionalProperties": {
-        "type": "string"
-      },
-      "default": {}
     },
     "env": {
       "description": "Variables for Compose. A value from `automata encrypt` is decrypted on the server.",
@@ -39,14 +31,10 @@
       "default": null
     },
     "jobs": {
-      "description": "Recurring jobs managed by the infra repo.",
-      "type": [
-        "array",
-        "null"
-      ],
-      "default": null,
-      "items": {
-        "$ref": "#/$defs/JobSpec"
+      "description": "Recurring jobs by name. Renaming a job starts a new history.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/RawJob"
       }
     },
     "routes": {
@@ -116,52 +104,13 @@
         }
       ]
     },
-    "JobSpec": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "description": "Executable and arguments, such as `[\"node\", \"task.js\"]`. No shell is added.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "name": {
-          "description": "Unique within the app. Renaming a job starts a new history.",
-          "type": "string"
-        },
-        "paused": {
-          "description": "Keep the job but stop scheduling it.",
-          "type": "boolean",
-          "default": false
-        },
-        "schedule": {
-          "description": "Five-field cron expression in server time.",
-          "type": "string"
-        },
-        "service": {
-          "description": "Compose service whose image runs the command. Image and Dockerfile apps have `app`.",
-          "type": "string"
-        },
-        "timeout_seconds": {
-          "description": "Defaults to 300, at most 3600.",
-          "type": "integer",
-          "format": "uint32",
-          "default": 300,
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "service",
-        "schedule",
-        "command"
-      ]
-    },
     "RawAccess": {
       "description": "A policy name protects the whole hostname.",
       "anyOf": [
+        {
+          "description": "`false`. Automata stops managing the application, which stays in Cloudflare.",
+          "type": "boolean"
+        },
         {
           "type": "string"
         },
@@ -254,7 +203,24 @@
       },
       "additionalProperties": false
     },
+    "RawCommand": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "RawEnv": {
+      "$ref": "#/$defs/RawEnvForms"
+    },
+    "RawEnvForms": {
+      "description": "A variable, as the text the app receives.",
       "anyOf": [
         {
           "type": "string"
@@ -268,58 +234,54 @@
         }
       ]
     },
-    "RawRoute": {
-      "description": "The list form of a route.",
+    "RawJob": {
+      "description": "A command that runs on a schedule, in the image of one of the app's services.",
       "type": "object",
       "properties": {
-        "access": {
+        "command": {
+          "description": "Text runs in `sh`. A list such as `[\"node\", \"task.js\"]` runs without a shell.",
+          "$ref": "#/$defs/RawCommand"
+        },
+        "paused": {
+          "description": "Keep the job but stop scheduling it.",
+          "type": "boolean",
+          "default": false
+        },
+        "schedule": {
+          "description": "Five-field cron expression in server time.",
+          "type": "string"
+        },
+        "service": {
+          "description": "Compose service whose image runs the command. Needed only when the app has several.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "description": "Like `90s`, `5m` or `1h`. Defaults to 5m, at most 1h.",
           "anyOf": [
             {
-              "$ref": "#/$defs/RawAccess"
+              "$ref": "#/$defs/RawTimeout"
             },
             {
               "type": "null"
             }
           ]
-        },
-        "host": {
-          "type": "string"
-        },
-        "port": {
-          "type": "integer",
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 0
-        },
-        "service": {
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "host",
-        "port"
+        "schedule",
+        "command"
       ]
     },
     "RawRoutes": {
-      "anyOf": [
-        {
-          "description": "Kept in file order.",
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/RawTarget"
-          }
-        },
-        {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RawRoute"
-          }
-        }
-      ]
+      "description": "Kept in file order.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/RawTarget"
+      }
     },
     "RawSource": {
       "anyOf": [
@@ -386,7 +348,7 @@
       "type": "object",
       "properties": {
         "access": {
-          "description": "Protect the hostname with Cloudflare Access.",
+          "description": "Protect the hostname with Cloudflare Access, or `false` to stop managing its Access application.",
           "anyOf": [
             {
               "$ref": "#/$defs/RawAccess"
@@ -404,6 +366,18 @@
       "additionalProperties": false,
       "required": [
         "to"
+      ]
+    },
+    "RawTimeout": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        {
+          "type": "string"
+        }
       ]
     },
     "RawTo": {

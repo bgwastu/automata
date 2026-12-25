@@ -69,7 +69,12 @@ pub struct Status {
 pub struct Plan {
     account: String,
     managed: bool,
+    /// Why nothing can be applied.
     problem: Option<String>,
+    /// Hostnames that belong to one app, by that app. A conflict on one holds only its app.
+    owners: BTreeMap<String, String>,
+    /// Why one app's hostname cannot be applied.
+    conflicts: BTreeMap<String, String>,
     observed_apps: BTreeMap<String, Application>,
     shared_policies: BTreeMap<String, SharedPolicy>,
     missing_policies: BTreeSet<String>,
@@ -132,8 +137,30 @@ impl Plan {
         self.problem.is_some()
     }
 
+    /// Whether this hostname must stay as it is.
+    pub fn held(&self, host: &str) -> bool {
+        self.conflicts.contains_key(host)
+    }
+
+    /// What holds each app, by app.
+    pub fn held_apps(&self) -> BTreeMap<&str, String> {
+        let mut apps = BTreeMap::<&str, String>::new();
+        for (host, detail) in &self.conflicts {
+            let text = apps.entry(self.owners[host].as_str()).or_default();
+            text.push_str(&format!(
+                "{}Cloudflare Access for {host}: {detail}",
+                if text.is_empty() { "" } else { "\n" }
+            ));
+        }
+        apps
+    }
+
     fn conflict(&mut self, host: &str, detail: impl std::fmt::Display) {
-        self.problem.get_or_insert_with(|| format!("{host}: {detail}"));
+        if self.owners.contains_key(host) {
+            self.conflicts.entry(host.into()).or_insert_with(|| detail.to_string());
+        } else {
+            self.problem.get_or_insert_with(|| format!("{host}: {detail}"));
+        }
     }
 
     fn step(&mut self, host: &str, owned: Owned, op: Operation, repair: bool) {
@@ -334,7 +361,7 @@ fn evaluate(
 }
 
 pub async fn hold_unverified_routes(ctx: &Ctx, config: &Config) -> Result<()> {
-    if ctx.access.retry_at.lock().unwrap().is_some_and(|at| at > std::time::Instant::now()) {
+    if rate_limited(ctx) {
         return Ok(());
     }
     let (owned, routes) = ctx.state(|s| (s.managed_access.clone(), s.route_specs.clone()));
@@ -403,7 +430,7 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
         return plan;
     }
     plan.managed = true;
-    let read = if ctx.access.retry_at.lock().unwrap().is_some_and(|t| t > std::time::Instant::now()) {
+    let read = if rate_limited(ctx) {
         Err(anyhow::anyhow!("Cloudflare rate limited Access reconciliation. Waiting to retry."))
     } else {
         inventory(ctx, config).await
@@ -426,6 +453,14 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
         return plan;
     }
     plan.account = account;
+    // A hostname that only one app has anything to do with. The dashboard's is shared by all.
+    let routed = config.apps.iter().flat_map(|app| app.domains.iter().map(|d| (d.host.clone(), app.name.clone())));
+    let invalid = owned.iter().filter(|(_, record)| config.invalid.contains_key(&record.owner));
+    plan.owners = routed
+        .chain(invalid.map(|(host, record)| (host.clone(), record.owner.clone())))
+        .filter(|(host, _)| !is_dashboard(host))
+        .collect();
+    let released: BTreeSet<_> = config.apps.iter().flat_map(|app| &app.unmanaged).collect();
     let ids: BTreeSet<_> = proposals
         .iter()
         .flat_map(|(host, (_, spec))| {
@@ -471,13 +506,16 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
     for (host, record) in owned.iter().filter(|(host, r)| !r.retired && !proposals.contains_key(host.as_str())) {
         if is_dashboard(host) {
             plan.conflict(host, "Access management excludes the Automata dashboard hostname.");
-        } else if routes.iter().any(|route| overlaps(&route.hostname, host))
-            || config.invalid.contains_key(&record.owner)
-        {
+        } else if released.contains(host) {
+            plan.step(host, record.clone(), Operation::Retire, false);
+        } else if config.invalid.contains_key(&record.owner) {
+            // The app keeps its running routes, and their protection, until its config is fixed.
+            evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
+        } else if routes.iter().any(|route| overlaps(&route.hostname, host)) {
             evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
             plan.conflict(
                 host,
-                "Keep the Access settings while this hostname is routed. Remove the route to retire it.",
+                "This route lost its access settings. Restore them, or write `access: false` to stop managing the Access application.",
             );
         } else if record.account != plan.account {
             plan.conflict(
@@ -510,36 +548,44 @@ impl Plan {
         status.problem = problem;
     }
 
-    pub async fn apply(&self, ctx: &Ctx, config: &Config, phase: Phase) -> Result<()> {
-        let mut steps = self
-            .steps
-            .iter()
-            .filter(|step| match phase {
+    /// Apply the steps of one phase. A step that fails holds its app and leaves the others alone.
+    pub async fn apply(&mut self, ctx: &Ctx, config: &Config, phase: Phase) -> Result<()> {
+        let steps = std::mem::take(&mut self.steps);
+        let mut result = Ok(());
+        for step in &steps {
+            let wanted = match phase {
                 Phase::RepairsOnly => step.repair,
-                Phase::BeforeRoutes => step.op != Operation::Retire,
+                Phase::BeforeRoutes => step.repair || (step.op != Operation::Retire && !self.held(&step.host)),
                 Phase::AfterRoutes => step.op == Operation::Retire,
-            })
-            .peekable();
-        if steps.peek().is_none() {
-            return Ok(());
-        }
-        let api = Api::new(ctx, config)?;
-        for step in steps {
-            let expected = self.observed_apps.get(&step.host);
-            let policy = self.shared_policies.get(&step.owned.policy.policy_id);
-            if let Err(error) = apply_step(ctx, &api, step, expected, policy).await {
+            };
+            if !wanted {
+                continue;
+            }
+            let applied = async {
+                ensure!(!rate_limited(ctx), "Cloudflare rate limited Access changes. Waiting to retry.");
+                let expected = self.observed_apps.get(&step.host);
+                let policy = self.shared_policies.get(&step.owned.policy.policy_id);
+                apply_step(ctx, &Api::new(ctx, config)?, step, expected, policy).await
+            };
+            if let Err(error) = applied.await {
                 backoff(ctx, &error);
-                return Err(error.context(format!("Access {}", step.host)));
+                self.conflict(&step.host, format!("{error:#}"));
+                if result.is_ok() {
+                    result = Err(error.context(format!("Access {}", step.host)));
+                }
             }
         }
-        Ok(())
+        self.steps = steps;
+        result
     }
 }
 
+fn rate_limited(ctx: &Ctx) -> bool {
+    ctx.access.retry_at.lock().unwrap().is_some_and(|at| at > std::time::Instant::now())
+}
+
 pub async fn repair_last(ctx: &Ctx, config: &Config) {
-    if config.secrets.cloudflare_token.is_none()
-        || ctx.access.retry_at.lock().unwrap().is_some_and(|at| at > std::time::Instant::now())
-    {
+    if config.secrets.cloudflare_token.is_none() || rate_limited(ctx) {
         return;
     }
     let owned = ctx.state(|s| s.managed_access.clone());
@@ -807,11 +853,11 @@ mod tests {
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(
             root.join("automata.yml"),
-            format!("schema_version: 2\naccess_policies: {{staff: {SHARED}, admins: {OTHER}}}\n"),
+            format!("tunnel: automata\naccess_policies: {{staff: {SHARED}, admins: {OTHER}}}\n"),
         )
         .unwrap();
         std::fs::write(app.join("automata.yml"), format!(
-            "routes:\n - host: {HOST}\n   service: web\n   port: 80\n   access:\n     policy: {policy}\n     protect: [\"/\"]\n     public_paths: [\"/api\", \"/api/*\"]\n"
+            "routes:\n  {HOST}:\n   to: web:80\n   access:\n     policy: {policy}\n     protect: [\"/\"]\n     public: [\"/api\", \"/api/*\"]\n"
         )).unwrap();
         let mut config = crate::config::load(root).unwrap();
         config.cloudflare_account = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
@@ -854,8 +900,8 @@ mod tests {
         allow(&cloud, OTHER);
         let original = config(&dir.0, "staff");
         let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
-        let proposal = plan(&ctx, &original, &routes).await;
-        assert!(!proposal.blocked());
+        let mut proposal = plan(&ctx, &original, &routes).await;
+        assert!(!proposal.held(HOST));
         proposal.apply(&ctx, &original, Phase::RepairsOnly).await.unwrap();
         assert!(cloud.lock().unwrap().writes.is_empty());
         proposal.apply(&ctx, &original, Phase::BeforeRoutes).await.unwrap();
@@ -864,23 +910,23 @@ mod tests {
         assert_eq!(stored.managed_access[HOST].id.as_deref(), Some(ID));
 
         let changed = config(&dir.0, "admins");
-        let proposed = plan(&ctx, &changed, &routes).await;
+        let mut proposed = plan(&ctx, &changed, &routes).await;
         cloud.lock().unwrap().apps[0]["policies"] = json!([{"decision":"bypass"}]);
         assert!(proposed.apply(&ctx, &changed, Phase::BeforeRoutes).await.is_err());
         assert_eq!(cloud.lock().unwrap().writes, [Method::POST]);
-        let repairs = plan(&ctx, &changed, &routes).await;
+        let mut repairs = plan(&ctx, &changed, &routes).await;
         assert!(repairs.steps.iter().any(|step| step.repair));
         repairs.apply(&ctx, &changed, Phase::RepairsOnly).await.unwrap();
-        let proposed = plan(&ctx, &changed, &routes).await;
+        let mut proposed = plan(&ctx, &changed, &routes).await;
         proposed.apply(&ctx, &changed, Phase::BeforeRoutes).await.unwrap();
         assert_eq!(cloud.lock().unwrap().writes, [Method::POST, Method::PUT, Method::PUT]);
         let settled = plan(&ctx, &changed, &routes).await;
-        assert!(settled.steps.is_empty() && !settled.blocked());
+        assert!(settled.steps.is_empty() && !settled.blocked() && !settled.held(HOST));
 
         let mut remove = changed;
         remove.apps.clear();
         assert!(plan(&ctx, &remove, &routes).await.blocked(), "keep Access when the route is still live");
-        let retire = plan(&ctx, &remove, &[]).await;
+        let mut retire = plan(&ctx, &remove, &[]).await;
         assert!(!retire.blocked());
         retire.apply(&ctx, &remove, Phase::BeforeRoutes).await.unwrap();
         assert!(ctx.state(|s| s.managed_access[HOST].active()));
@@ -912,30 +958,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_conflict_holds_only_its_own_app_and_access_false_releases_the_hostname() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        let write = |app: &str, text: &str| {
+            std::fs::create_dir_all(dir.0.join("apps").join(app)).unwrap();
+            std::fs::write(dir.0.join("apps").join(app).join("automata.yml"), text).unwrap();
+        };
+        let load = || {
+            let mut config = crate::config::load(&dir.0).unwrap();
+            config.cloudflare_account = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+            config.secrets.cloudflare_token = Some("fixture-read".into());
+            config
+        };
+        // The policy of one app does not exist. The other app has nothing to do with it.
+        write("api", "routes: {api.example.com: {to: 'api:80', access: admins}}\n");
+        config(&dir.0, "staff");
+        allow(&cloud, SHARED);
+        let config = load();
+        let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
+        let mut first = plan(&ctx, &config, &routes).await;
+        assert!(!first.blocked() && !first.held(HOST) && first.held("api.example.com"));
+        assert!(first.held_apps()["api"].contains("was not found"));
+        first.apply(&ctx, &config, Phase::BeforeRoutes).await.unwrap();
+        assert!(ctx.state(|s| s.managed_access[HOST].active()));
+
+        // Leaving `access` out holds the app. An app that no longer loads keeps its protection.
+        write("web", &format!("routes: {{{HOST}: 'web:80'}}\n"));
+        assert!(plan(&ctx, &load(), &routes).await.held_apps()["web"].contains("access: false"));
+        write("web", "nonsense: 1\n");
+        let broken = plan(&ctx, &load(), &routes).await;
+        assert!(!broken.blocked() && !broken.held(HOST) && broken.steps.is_empty());
+
+        write("web", &format!("routes: {{{HOST}: {{to: 'web:80', access: false}}}}\n"));
+        let config = load();
+        let mut release = plan(&ctx, &config, &routes).await;
+        assert!(!release.blocked() && !release.held(HOST));
+        release.apply(&ctx, &config, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[HOST].active()));
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "the Cloudflare application itself stays");
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn shared_policy_applies_by_reference() {
         let (dir, ctx, cloud, task) = fixture().await;
         let mut config = config(&dir.0, "staff");
         let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
 
-        assert!(plan(&ctx, &config, &routes).await.blocked());
+        assert!(plan(&ctx, &config, &routes).await.held(HOST));
         cloud.lock().unwrap().policies.insert(
             SHARED.into(),
             json!({
                 "id":SHARED, "name":"Staff", "decision":"bypass", "reusable":true
             }),
         );
-        assert!(plan(&ctx, &config, &routes).await.blocked());
+        assert!(plan(&ctx, &config, &routes).await.held(HOST));
         cloud.lock().unwrap().policies.get_mut(SHARED).unwrap()["decision"] = json!("allow");
-        let proposed = plan(&ctx, &config, &routes).await;
-        assert!(!proposed.blocked());
+        let mut proposed = plan(&ctx, &config, &routes).await;
+        assert!(!proposed.held(HOST));
         cloud.lock().unwrap().policies.get_mut(SHARED).unwrap()["updated_at"] = json!("2026-12-01T00:00:00Z");
         assert!(proposed.apply(&ctx, &config, Phase::BeforeRoutes).await.is_err());
         assert!(cloud.lock().unwrap().writes.is_empty());
 
-        let fresh = plan(&ctx, &config, &routes).await;
+        let mut fresh = plan(&ctx, &config, &routes).await;
         fresh.apply(&ctx, &config, Phase::BeforeRoutes).await.unwrap();
         let settled = plan(&ctx, &config, &routes).await;
-        assert!(settled.steps.is_empty() && !settled.blocked());
+        assert!(settled.steps.is_empty() && !settled.blocked() && !settled.held(HOST));
 
         // Membership is managed in Cloudflare. It does not require another Automata write.
         {
@@ -944,10 +1032,10 @@ mod tests {
             cloud.apps[0]["policies"] = json!([cloud.policies[SHARED]]);
         }
         let current = plan(&ctx, &config, &routes).await;
-        assert!(current.steps.is_empty() && !current.blocked());
+        assert!(current.steps.is_empty() && !current.held(HOST));
 
         cloud.lock().unwrap().apps[0]["policies"] = json!([{"decision":"allow"}]);
-        let repair = plan(&ctx, &config, &routes).await;
+        let mut repair = plan(&ctx, &config, &routes).await;
         assert!(repair.steps.iter().any(|step| step.repair));
         repair.apply(&ctx, &config, Phase::RepairsOnly).await.unwrap();
         assert_eq!(cloud.lock().unwrap().writes, [Method::POST, Method::PUT]);
@@ -971,7 +1059,7 @@ mod tests {
             );
             cloud.apps[0]["policies"] = json!([]);
         }
-        assert!(plan(&ctx, &config, &routes).await.blocked());
+        assert!(plan(&ctx, &config, &routes).await.held(HOST));
         hold_unverified_routes(&ctx, &config).await.unwrap();
         assert_eq!(
             cloud.lock().unwrap().tunnel.as_ref().unwrap()["config"]["ingress"][0]["service"],
@@ -979,11 +1067,11 @@ mod tests {
         );
 
         config.apps[0].access.get_mut(HOST).unwrap().policy_id = replacement.into();
-        let update = plan(&ctx, &config, &routes).await;
-        assert!(!update.blocked());
+        let mut update = plan(&ctx, &config, &routes).await;
+        assert!(!update.held(HOST));
         update.apply(&ctx, &config, Phase::BeforeRoutes).await.unwrap();
         let settled = plan(&ctx, &config, &routes).await;
-        assert!(settled.steps.is_empty() && !settled.blocked());
+        assert!(settled.steps.is_empty() && !settled.blocked() && !settled.held(HOST));
         task.abort();
     }
 
@@ -997,10 +1085,10 @@ mod tests {
             Route { hostname: "unrelated.example.com".into(), service: "http://other:80".into(), dns: false },
         ];
         cloud.lock().unwrap().lost_create_response = true;
-        let create = plan(&ctx, &config, &routes).await;
+        let mut create = plan(&ctx, &config, &routes).await;
         assert!(create.apply(&ctx, &config, Phase::BeforeRoutes).await.is_err());
         assert!(ctx.state(|s| s.managed_access[HOST].id.is_none()));
-        let recovered = plan(&ctx, &config, &routes).await;
+        let mut recovered = plan(&ctx, &config, &routes).await;
         assert!(recovered.steps.iter().any(|step| step.op == Operation::Recover));
         recovered.apply(&ctx, &config, Phase::RepairsOnly).await.unwrap();
         assert_eq!(cloud.lock().unwrap().writes, [Method::POST]);

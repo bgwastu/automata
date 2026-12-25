@@ -150,10 +150,6 @@ pub async fn run(ctx: Arc<Ctx>) {
         }
     };
     let path = ctx.data().join(FILE);
-    let trim = path.clone();
-    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || store::drop_unused(&trim)).await {
-        tracing::warn!("removing unused metrics: {error:#}");
-    }
     let mut collector = collect::Collector::default();
     let mut interval = tokio::time::interval(Duration::from_millis(INTERVAL as u64));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -209,7 +205,7 @@ pub async fn report(ctx: &Ctx, range: Range, app: String) -> Result<Report> {
             let label = ctx
                 .commits
                 .describe(entry.source.as_ref().or(source.as_ref()), entry.commit.as_deref())
-                .or_else(|| ctx.commits.describe(infra.as_ref(), entry.infra.as_deref()))
+                .or_else(|| ctx.commits.describe_app(infra.as_ref(), entry.infra.as_deref(), &configured.name))
                 .and_then(|commit| commit.subject)
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| fallback.into());

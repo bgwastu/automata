@@ -1,8 +1,8 @@
 // Routing, data loading and refresh. The dashboard only reads; it never changes the server.
 import { $, appApi, appLink, cached, getJson, prefetch, serverLink, updateHtml } from "/api/dashboard/view.js";
 import {
-  backupProblem, backupsHtml, deploymentsHtml, jobsHtml, renderAbout, renderAlerts, renderApp, renderApps, renderFooter,
-  logSources, openLogs, renderLogContainers, renderServerApps,
+  backupsHtml, deploymentsHtml, jobsHtml, renderAbout, renderAlerts, renderApp, renderApps, renderFrame,
+  logSources, openLogs, renderLogContainers, renderServerApps, tabProblem,
 } from "/api/dashboard/pages.js";
 import { drawUsage, fresh, ranges, usagePath } from "/api/dashboard/monitor.js";
 import { followOutput } from "/api/dashboard/logs.js";
@@ -94,7 +94,7 @@ function openList(app, name, wanted) {
   return live($("panel"), paths(appApi(app.name)), (answers) => {
     redrawList = () => {
       const latest = view.apps.find((item) => item.name === app.name) || app;
-      updateHtml($("panel"), html(latest, answers.length > 1 ? answers : answers[0]));
+      updateHtml($("panel"), html(latest, answers.length > 1 ? answers : answers[0], view));
     };
     redrawList();
     // A link to one deploy opens it, once.
@@ -128,7 +128,7 @@ function render() {
   if (!view) return;
 
   document.title = at.page === "apps" ? "Automata" : `${at.page === "app" ? at.name : "Server"} | Automata`;
-  renderFooter(view);
+  renderFrame(view);
   renderAlerts(view, app);
   if (page === "apps") renderApps(view);
   if (page === "server") {
@@ -146,7 +146,8 @@ function render() {
       }));
   panel("usage", tab === "overview" ? [app.name, at.range] : null, () =>
     openUsage($("app-usage"), { app: app.name, range: at.range }, ["cpu", "memory", "network"]));
-  panel("list", lists[tab] ? [app.name, tab, app.history_head, app.revision, app.backup?.last, view.commit_catalog, at.deploy] : null,
+  panel("list", lists[tab] ? [app.name, tab, app.history_head, app.revision, app.backup?.last, view.commit_catalog, at.deploy,
+    view.issues.filter((issue) => issue.app === app.name)] : null,
     () => openList(app, tab, at.deploy));
   const deploying = tab === "deployments" && app.deployment_phase === "running";
   const container = tab === "logs" && at.container ? app.containers.find((item) => item.id === at.container) : null;
@@ -171,7 +172,8 @@ function renderAppPage(app, tab, { container, range }) {
     link.hidden = tabOf(app, name) !== name;
     mark(link, name === tab);
   }
-  $("backup-dot").hidden = !backupProblem(app);
+  $("backup-dot").hidden = !tabProblem(app, view, "backups");
+  $("job-dot").hidden = !tabProblem(app, view, "jobs");
   $("deploying").hidden = !app.deployment_phase;
   $("deploys-icon").toggleAttribute("hidden", !!app.deployment_phase);
   $("overview").hidden = tab !== "overview";
@@ -204,6 +206,17 @@ $("panel").addEventListener("click", async (event) => {
     button.disabled = false;
     button.textContent = "Could not load. Try again";
   }
+});
+
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-copy]");
+  if (!button) return;
+  event.preventDefault();
+  let done = true;
+  await navigator.clipboard.writeText(button.dataset.copy).catch(() => { done = false; });
+  button.classList.toggle("copied", done);
+  $("notice").textContent = done ? "" : "Could not copy";
+  setTimeout(() => button.classList.remove("copied"), 1500);
 });
 
 $("server-apps").addEventListener("click", (event) => {

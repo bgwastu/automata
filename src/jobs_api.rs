@@ -68,13 +68,14 @@ fn edit<T>(ctx: &Ctx, result: Edit<T>, render: impl FnOnce(T) -> Response) -> Re
 
 async fn list(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
     check_app(&ctx, &app)?;
-    let services = history::active(&ctx, &app)
-        .and_then(|d| d.release.map(|_| d.images.into_keys().collect::<Vec<_>>()))
-        .unwrap_or_default();
+    let images = history::active(&ctx, &app).map(|d| d.images).unwrap_or_default();
+    let mut jobs = serde_json::to_value(ctx.operations.jobs(&app)?).map_err(anyhow::Error::from)?;
+    for job in jobs.as_array_mut().into_iter().flatten().filter(|job| job["service"] == "") {
+        job["service"] = json!(crate::jobs::only_service(&images));
+    }
     Ok(Json(json!({
-        "jobs": ctx.operations.jobs(&app)?,
+        "jobs": jobs,
         "runs": ctx.operations.runs(&app)?,
-        "services": services,
         "timezone": chrono::Local::now().format("%Z").to_string(),
     }))
     .into_response())
@@ -132,7 +133,7 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
                 label: ctx
                     .commits
                     .describe(d.source.as_ref().or(source.as_ref()), d.commit.as_deref())
-                    .or_else(|| ctx.commits.describe(infra.as_ref(), d.infra.as_deref()))
+                    .or_else(|| ctx.commits.describe_app(infra.as_ref(), d.infra.as_deref(), &app))
                     .and_then(|c| c.subject)
                     .filter(|subject| !subject.is_empty())
                     .unwrap_or_else(|| label.into()),

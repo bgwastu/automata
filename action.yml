@@ -1,5 +1,5 @@
 name: Check an Automata infra repo
-description: Validate the YAML and Compose files that Automata deploys, before the server sees them.
+description: Validate the YAML and Compose files that Automata deploys, and show in pull requests what they change.
 inputs:
   path:
     description: Folder of the infra repo.
@@ -18,6 +18,7 @@ runs:
         AUTOMATA_PASSWORD: ${{ inputs.password }}
         GITHUB_TOKEN: ${{ inputs.token }}
         INFRA_PATH: ${{ inputs.path }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: |
         set -euo pipefail
         case $(uname -m) in
@@ -35,4 +36,17 @@ runs:
           -in "$dir/automata" -sigfile "$dir/automata.sig" > /dev/null
         chmod +x "$dir/automata"
         "$dir/automata" --version
+        # In a pull request, list what merging it does to the server on the run's summary page.
+        if [ -n "$BASE_SHA" ] && "$dir/automata" help | grep -q '^  diff '; then
+          root=$(git -C "$INFRA_PATH" rev-parse --show-toplevel)
+          folder=$(git -C "$INFRA_PATH" rev-parse --show-prefix)
+          mkdir "$dir/base"
+          if git -C "$root" fetch --quiet --depth=1 origin "$BASE_SHA" &&
+            git -C "$root" archive "$BASE_SHA" | tar -x -C "$dir/base" &&
+            "$dir/automata" diff "$dir/base/$folder" "$INFRA_PATH" > "$dir/diff.md"; then
+            { echo "### What this changes on the server"; cat "$dir/diff.md"; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::could not compare with the base branch"
+          fi
+        fi
         "$dir/automata" check "$INFRA_PATH"

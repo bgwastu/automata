@@ -71,11 +71,13 @@ SOFTWARE.
       <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
       <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /> <path d="m21 21-4.3-4.3" /></symbol>
+      <symbol id="i-commit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /> <path d="M3 12h6" /> <path d="M15 12h6" /></symbol>
       <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
     </svg>
     <header class="masthead">
       <div class="shell">
         <a class="brand" href="#"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>Automata</a>
+        <span id="sync" role="status"></span>
         <nav aria-label="Dashboard">
           <a id="nav-apps" href="#"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Apps</a>
           <a id="nav-server" href="#server"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Server</a>
@@ -109,7 +111,7 @@ SOFTWARE.
           <a data-tab="overview"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Overview</a>
           <a data-tab="logs"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>Logs</a>
           <a data-tab="deployments"><i id="deploying" class="spinner" hidden></i><svg id="deploys-icon" class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Deploys</a>
-          <a data-tab="jobs"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>Jobs</a>
+          <a data-tab="jobs"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>Jobs<span id="job-dot" hidden><i class="dot warn"></i><span class="sr-only"> need attention</span></span></a>
           <a data-tab="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg>Backups<span id="backup-dot" hidden><i class="dot warn"></i><span class="sr-only"> need attention</span></span></a>
         </nav>
         <p id="hold" class="warn" hidden></p>
@@ -147,7 +149,6 @@ SOFTWARE.
       </section>
     </main>
     <footer class="shell">
-      <span id="sync"></span>
       <span id="version"></span>
       <button id="logout" type="button" class="plain" hidden>Sign out</button>
     </footer>

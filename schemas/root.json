@@ -53,6 +53,17 @@
         }
       ]
     },
+    "encryption_key": {
+      "description": "Key pair from `automata keygen`. With it, anyone can encrypt a value without the password.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "env": {
       "description": "Credentials, each encrypted with `automata encrypt`.",
       "$ref": "#/$defs/RawRootEnv"
@@ -64,14 +75,6 @@
         "null"
       ],
       "default": null
-    },
-    "schema_version": {
-      "description": "Optional. Only 2 is valid.",
-      "type": "integer",
-      "format": "uint8",
-      "default": null,
-      "maximum": 2,
-      "minimum": 2
     },
     "self_update": {
       "description": "Install new releases automatically. Defaults to `true`.",
@@ -169,6 +172,24 @@
       },
       "additionalProperties": false
     },
+    "RawKey": {
+      "type": "object",
+      "properties": {
+        "private": {
+          "description": "The other half, encrypted with AUTOMATA_PASSWORD.",
+          "type": "string"
+        },
+        "public": {
+          "description": "Starts with `age1`. Used by `automata encrypt`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "public",
+        "private"
+      ]
+    },
     "RawRepo": {
       "anyOf": [
         {
@@ -202,6 +223,17 @@
             "string",
             "null"
           ]
+        },
+        "test_restore": {
+          "description": "Cron schedule for restoring each app's newest backup into a throwaway volume, or `false`.\nDefaults to 05:00 on Sundays.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSchedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -221,6 +253,13 @@
         },
         "DASHBOARD_PASSWORD": {
           "description": "Password for `dashboard.auth: password`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "GITHUB_WEBHOOK_SECRET": {
+          "description": "Secret of the GitHub webhook that reports pushes to `/hooks/github`.",
           "type": [
             "string",
             "null"

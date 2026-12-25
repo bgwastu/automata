@@ -82,7 +82,7 @@ export function followOutput(url, refresh, { app, containers = [], only, unavail
   let cursor = 0, frame = 0, unseen = 0;
   let connected = false, reconnecting = false, closed = false, following = true;
   let ended = "", copied = "";
-  let sortUntil = 0, top = 0;
+  let sortUntil = 0, unordered = false, top = 0;
   log.style.setProperty("--source", `${Math.min(16, Math.max(0, ...containers.map((item) => item.service.length)))}ch`);
 
   // Filters survive changing container, not changing app.
@@ -169,6 +169,8 @@ export function followOutput(url, refresh, { app, containers = [], only, unavail
   stream.addEventListener("log-error", (event) => end(event.data));
   stream.onmessage = ({ data }) => {
     if (known.has(data)) return;
+    // Decided when a line arrives. A page in a background tab may not draw it until much later.
+    unordered ||= showSource && performance.now() < sortUntil;
     const record = parse(data, containers, only);
     // Docker repeats its last lines after a reconnect; lines without a time may repeat for real.
     if (record.at) known.add(data);
@@ -184,8 +186,8 @@ export function followOutput(url, refresh, { app, containers = [], only, unavail
       cursor = Math.max(0, cursor - removed.length);
       if (!following) log.scrollTop -= before - log.scrollHeight;
       // Docker sends each container's history as a block. Put those in order; after that, lines arrive in order.
-      const late = showSource && performance.now() < sortUntil &&
-        records.some((item, index) => index && item.at < records[index - 1].at);
+      const late = unordered && records.some((item, index) => index && item.at < records[index - 1].at);
+      unordered = false;
       if (late) records.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
       draw(late);
     });

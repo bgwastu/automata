@@ -1,5 +1,6 @@
 //! Volume backups: each run uploads a gzipped tar of the app's volumes to R2 as one object,
-//! `<prefix><tier>/<app>/<time>.tar.gz`. R2 expires each tier by age, so a backup is a plain file you can download.
+//! `<prefix><tier>/<app>/<time>.tar.gz.age`, encrypted with AUTOMATA_PASSWORD. R2 expires each tier
+//! by age. A backup is one file that `age -d` and `tar -xz` can read without Automata.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -69,9 +70,14 @@ fn staging(ctx: &Ctx, file: &str) -> Result<PathBuf> {
 /// The longest the app may stay paused while its volumes are copied.
 const PAUSE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
-/// Tar and gzip the volumes into `file`. With `pause`, the app's running containers are frozen
+/// Tar, gzip and encrypt the volumes into `file`. With `pause`, the app's running containers are frozen
 /// for the copy, so databases like SQLite are captured at one instant, as after a power cut.
 async fn archive(ctx: &Ctx, name: &str, vols: &[String], file: &Path, pause: bool) -> Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
+    // Deriving the key takes a moment, which the app need not be paused for.
+    let mut out =
+        tokio::task::spawn_blocking(move || crate::secrets::encrypt_stream(std::io::BufWriter::new(out))).await??;
     let paused: Vec<String> = if pause {
         let ids: Vec<String> = docker::containers()
             .await?
@@ -90,7 +96,6 @@ async fn archive(ctx: &Ctx, name: &str, vols: &[String], file: &Path, pause: boo
         vec![]
     };
     let copied = async {
-        let out = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file).await?;
         let mounts: Vec<String> = vols.iter().map(|v| format!("{v}:/volumes/{v}:ro")).collect();
         let mut child = helper(&mounts, "set -o pipefail; cd /volumes && tar -c . | gzip -6")
             .stdin(Stdio::null())
@@ -99,18 +104,23 @@ async fn archive(ctx: &Ctx, name: &str, vols: &[String], file: &Path, pause: boo
             .spawn()?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         docker::forward(child.stderr.take().unwrap(), tx);
-        let mut stdout = child.stdout.take().unwrap();
-        let mut out = tokio::io::BufWriter::new(out);
-        let size = tokio::time::timeout(PAUSE_LIMIT, tokio::io::copy(&mut stdout, &mut out)).await;
-        out.flush().await?;
+        let mut tar = std::fs::File::from(child.stdout.take().unwrap().into_owned_fd()?);
+        let mut copy = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let size = std::io::copy(&mut tar, &mut out)?;
+            std::io::Write::flush(&mut out.finish()?)?;
+            Ok(size)
+        });
+        let size = tokio::time::timeout(PAUSE_LIMIT, &mut copy).await;
         if size.is_err() {
+            // Ends the copy too, since its input closes.
             let _ = child.kill().await;
+            let _ = copy.await;
         }
         let status = child.wait().await?;
         while let Ok(l) = rx.try_recv() {
             ctx.log(name, l);
         }
-        let size = size.map_err(|_| anyhow::anyhow!("copying the volumes took over 15 minutes"))??;
+        let size = size.map_err(|_| anyhow::anyhow!("copying the volumes took over 15 minutes"))???;
         if !status.success() {
             bail!("tar exited with {status}");
         }
@@ -258,7 +268,7 @@ pub fn record_activity(ctx: &Ctx, name: &str, kind: &'static str, outcome: &Outc
 }
 
 fn key(repo: &BackupRepo, tier: &str, name: &str, at: chrono::DateTime<Utc>) -> String {
-    format!("{}{tier}/{name}/{}.tar.gz", repo.prefix, at.format(TIME))
+    format!("{}{tier}/{name}/{}.tar.gz.age", repo.prefix, at.format(TIME))
 }
 
 async fn upload_file(ctx: &Ctx, r2: &R2, key: &str, file: &Path) -> Result<u64> {
@@ -384,7 +394,10 @@ pub async fn snapshots(ctx: &Ctx, repo: &BackupRepo, name: &str) -> Result<Vec<S
                 .map_err(|e| e.without_url())?;
             let page = ListObjectsV2::parse_response(&res)?;
             for o in page.contents {
-                let Some(stamp) = o.key.strip_prefix(&prefix).and_then(|k| k.strip_suffix(".tar.gz")) else { continue };
+                let Some(stamp) = o.key.strip_prefix(&prefix).map(|k| k.trim_end_matches(".age")) else {
+                    continue;
+                };
+                let Some(stamp) = stamp.strip_suffix(".tar.gz") else { continue };
                 let Ok(t) = chrono::NaiveDateTime::parse_from_str(stamp, TIME) else { continue };
                 out.push(Snapshot { id: format!("{tier}/{stamp}"), time: t.and_utc().to_rfc3339(), size: o.size });
             }
@@ -422,7 +435,7 @@ pub async fn restore(ctx: &Ctx, repo: &BackupRepo, name: &str, snapshot: &str, t
     ctx.log_clear(name);
     let config = ctx.config().context("the infra repo is not loaded")?;
     let r2 = crate::tunnel::r2(ctx, &config, repo, false).await?;
-    let key = format!("{}{tier}/{name}/{stamp}.tar.gz", repo.prefix);
+    let key = format!("{}{tier}/{name}/{stamp}.tar.gz.age", repo.prefix);
     let file = staging(ctx, &format!("{name}.restore.tar.gz"))?;
     let mut salt = [0u8; 12];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
@@ -431,7 +444,13 @@ pub async fn restore(ctx: &Ctx, repo: &BackupRepo, name: &str, snapshot: &str, t
     let pending = PendingRestore { release, volumes, stage: stage.clone(), undo_ready: false };
     let result = async {
         ctx.log(name, format!("downloading {key}"));
-        download(ctx, &r2, &key, &file).await?;
+        match download(ctx, &r2, &key, &file).await {
+            Err(error) if not_found(&error) => {
+                // Backups made by 0.19 and earlier are not encrypted.
+                download(ctx, &r2, key.trim_end_matches(".age"), &file).await?;
+            }
+            result => result?,
+        }
         docker::must(docker(["volume", "create", "--label", "automata.restore-stage", &stage]), |_| {}).await?;
         stage_snapshot(ctx, name, &pending, &file, false).await?;
         if test {
@@ -448,6 +467,24 @@ pub async fn restore(ctx: &Ctx, repo: &BackupRepo, name: &str, snapshot: &str, t
     result
 }
 
+/// Check that the newest backup can be restored.
+pub async fn test_latest(ctx: &Ctx, repo: &BackupRepo, name: &str) {
+    let result = async {
+        let snapshots = snapshots(ctx, repo, name).await?;
+        let newest = snapshots.first().context("there is no backup to test")?;
+        restore(ctx, repo, name, &newest.id, true).await?;
+        anyhow::Ok(newest.id.clone())
+    }
+    .await;
+    let outcome = Outcome {
+        at: now_ms(),
+        ok: result.is_ok(),
+        message: Some(result.unwrap_or_else(|error| format!("{error:#}"))),
+    };
+    record_activity(ctx, name, "restore_test", &outcome);
+    ctx.changed();
+}
+
 fn undo_file(ctx: &Ctx, name: &str) -> Result<PathBuf> {
     staging(ctx, &format!("{name}.restore-undo.tar.gz"))
 }
@@ -461,8 +498,19 @@ async fn stage_snapshot(ctx: &Ctx, name: &str, pending: &PendingRestore, snapsho
 find /staging -mindepth 1 -delete
 tar --numeric-owner -xz -C /staging"#,
     );
-    check.stdin(Stdio::from(std::fs::File::open(snapshot)?));
-    docker::must(check, |l| ctx.log(name, l)).await.context("extracting the snapshot")?;
+    let snapshot = std::fs::File::open(snapshot)?;
+    let mut archive = tokio::task::spawn_blocking(move || crate::secrets::decrypt_stream(snapshot)).await??;
+    let (reader, mut writer) = std::io::pipe()?;
+    check.stdin(Stdio::from(reader));
+    let feed = tokio::task::spawn_blocking(move || std::io::copy(&mut archive, &mut writer));
+    let extracted = docker::must(check, |l| ctx.log(name, l)).await.context("extracting the snapshot");
+    // A damaged archive ends the stream early, so its own error says more than tar's.
+    match (feed.await?, extracted) {
+        (Err(error), _) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            return Err(error).context("reading the snapshot");
+        }
+        (_, extracted) => extracted?,
+    }
     let mount = format!("{}:/staging:ro", pending.stage);
     let mut scan = helper(
         &[mount],
@@ -658,6 +706,11 @@ fn key_now(repo: &BackupRepo, name: &str) -> String {
     key(repo, "daily", name, Utc::now())
 }
 
+fn not_found(error: &anyhow::Error) -> bool {
+    let status = error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status);
+    status == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
 async fn download(ctx: &Ctx, r2: &R2, key: &str, file: &Path) -> Result<()> {
     let url = r2.bucket.get_object(Some(&r2.creds), key).sign(SIGNED);
     let request = ctx.http.get(url).send();
@@ -718,6 +771,7 @@ mod tests {
         std::fs::write(root.join("environment.json"), br#"{"plain":{},"encrypted":{}}"#).unwrap();
         let muted = |_: &str| {};
         let stage = format!("{name}-stage");
+        crate::secrets::test_passphrase();
         let result: Result<()> = async {
             let ctx = Ctx::new(env())?;
             docker::must(compose(&name, &release, &["up", "-d"])?, muted).await?;

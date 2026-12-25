@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -17,6 +17,9 @@ use crate::docker::{self, docker};
 const CONTAINER: &str = "automata-cloudflared";
 pub const IMAGE: &str = "cloudflare/cloudflared:latest";
 const OWNER: &str = "managed by automata";
+/// How often to look for changes made in Cloudflare by hand.
+const VERIFY_EVERY: Duration = Duration::from_secs(10 * 60);
+const RECORDS_PER_PAGE: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct Route {
@@ -67,7 +70,7 @@ impl<'a> Api<'a> {
             .secrets
             .cloudflare_token
             .as_deref()
-            .context("set CLOUDFLARE_API_TOKEN in the root encrypted_env or service environment")?;
+            .context("set env.CLOUDFLARE_API_TOKEN in the root automata.yml")?;
         Ok(Self::with_token(ctx, token))
     }
 
@@ -215,7 +218,21 @@ pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
         if seeded {
             ctx.save().await;
         }
-        return Ok(());
+        let due = ctx.routes_checked.lock().unwrap().is_none_or(|at| at.elapsed() > VERIFY_EVERY);
+        if !due {
+            return Ok(());
+        }
+        *ctx.routes_checked.lock().unwrap() = Some(Instant::now());
+        match drift(ctx, api, &account, &id, routes).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(what)) => tracing::warn!("{what} changed in Cloudflare; applying the routes again"),
+            Err(error) => {
+                tracing::warn!("checking the routes in Cloudflare: {error:#}");
+                return Ok(());
+            }
+        }
+        // Until the push below succeeds, the next sync must try again.
+        ctx.state(|s| s.routes = None);
     }
     let mut ingress: Vec<Value> =
         routes.iter().map(|r| json!({ "hostname": r.hostname, "service": r.service })).collect();
@@ -246,6 +263,7 @@ pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     }
     if errors.is_empty() {
         ctx.state(|s| s.routes = Some(hash));
+        *ctx.routes_checked.lock().unwrap() = Some(Instant::now());
     }
     ctx.save().await;
     if !errors.is_empty() {
@@ -254,9 +272,42 @@ pub async fn sync(ctx: &Ctx, api: &Api<'_>, routes: &[Route]) -> Result<()> {
     Ok(())
 }
 
+/// What someone changed in Cloudflare since the routes were applied, if anything.
+async fn drift(ctx: &Ctx, api: &Api<'_>, account: &str, id: &str, routes: &[Route]) -> Result<Option<String>> {
+    let live: Value = api.get(&format!("/accounts/{account}/cfd_tunnel/{id}/configurations")).await?;
+    let ingress = live["config"]["ingress"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let wanted = routes.iter().map(|r| (r.hostname.as_str(), r.service.as_str())).chain([("", "http_status:404")]);
+    let found = ingress.iter().map(|rule| {
+        let text = |key: &str| rule[key].as_str().unwrap_or_default();
+        // A rule for one path leaves the rest of its hostname out.
+        (text("hostname"), if text("path").is_empty() { text("service") } else { "" })
+    });
+    if !wanted.eq(found) {
+        return Ok(Some("The tunnel's routes".into()));
+    }
+    let target = format!("{id}.cfargotunnel.com");
+    let ours: Vec<DnsRecord> =
+        ctx.state(|s| s.dns.iter().filter(|d| routes.iter().any(|r| r.dns && r.hostname == d.name)).cloned().collect());
+    let zones: BTreeSet<&str> = ours.iter().map(|d| d.zone.as_str()).collect();
+    for zone in zones {
+        let records: Vec<Record> =
+            api.get(&format!("/zones/{zone}/dns_records?type=CNAME&per_page={RECORDS_PER_PAGE}")).await?;
+        if records.len() >= RECORDS_PER_PAGE {
+            continue;
+        }
+        let live =
+            |d: &DnsRecord| records.iter().any(|r| r.id == d.id && r.content == target && r.proxied != Some(false));
+        if let Some(missing) = ours.iter().find(|d| d.zone == zone && !live(d)) {
+            return Ok(Some(format!("The DNS record for {}", missing.name)));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Deserialize)]
 struct Record {
     id: String,
+    proxied: Option<bool>,
     #[serde(rename = "type")]
     kind: String,
     content: String,
@@ -269,7 +320,7 @@ async fn ensure_record(ctx: &Ctx, api: &Api<'_>, name: &str, target: &str) -> Re
     let existing = found.into_iter().next();
     let ours = existing.as_ref().is_some_and(|r| r.comment.as_deref() == Some(OWNER));
     if let Some(r) = &existing {
-        if r.kind == "CNAME" && r.content == target {
+        if r.kind == "CNAME" && r.content == target && !(ours && r.proxied == Some(false)) {
             if ours {
                 remember(ctx, &zone, &r.id, name);
             }
@@ -385,18 +436,7 @@ fn lifecycle_rules(existing: &[Value], prefix: &str, keep: &Keep) -> Vec<Value> 
         .iter()
         .filter(|rule| {
             let id = rule["id"].as_str().unwrap_or("");
-            let scope = rule["conditions"]["prefix"].as_str();
-            let legacy_abort = id == "automata: abort stale uploads" && scope == Some(prefix);
-            // Early builds used unscoped tier rules even when given backup.prefix.
-            // Only an unprefixed installation can safely claim and migrate those rules.
-            let legacy_tier = prefix.is_empty()
-                && ["daily", "weekly", "monthly"].iter().any(|tier| {
-                    scope == Some(format!("{tier}/").as_str())
-                        && id
-                            .strip_prefix(&format!("automata: keep {tier} for "))
-                            .is_some_and(|n| n.parse::<u32>().is_ok())
-                });
-            !id.starts_with(&owner) && !legacy_abort && !legacy_tier
+            !id.starts_with(&owner)
         })
         .cloned()
         .collect();
@@ -426,16 +466,15 @@ mod tests {
     #[test]
     fn lifecycle_keeps_other_rules_and_uses_the_full_object_prefix() {
         let custom = json!({"id":"photos","conditions":{"prefix":"photos/"},"enabled":false});
-        let legacy = json!({"id":"automata: keep daily for 7","conditions":{"prefix":"daily/"},"enabled":true});
-        let first = lifecycle_rules(&[custom.clone(), legacy.clone()], "apollo/", &Keep::default());
-        assert_eq!(&first[..2], &[custom.clone(), legacy.clone()]);
-        assert_eq!(first[3]["conditions"]["prefix"], "apollo/daily/");
+        let first = lifecycle_rules(std::slice::from_ref(&custom), "apollo/", &Keep::default());
+        assert_eq!(first[0], custom);
+        assert_eq!(first[2]["conditions"]["prefix"], "apollo/daily/");
         assert_eq!(lifecycle_rules(&first, "apollo/", &Keep::default()), first);
         let second = lifecycle_rules(&first, "mars/", &Keep::default());
         assert_eq!(&second[..first.len()], first.as_slice());
         assert_eq!(second[first.len() + 1]["conditions"]["prefix"], "mars/daily/");
         let root = lifecycle_rules(&second, "", &Keep::default());
-        assert!(root.contains(&custom) && !root.contains(&legacy));
+        assert!(root.contains(&custom));
         assert!(root.iter().any(|r| r["conditions"]["prefix"] == "apollo/monthly/"));
     }
 }

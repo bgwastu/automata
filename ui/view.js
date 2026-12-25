@@ -67,8 +67,8 @@ const timeTag = (at, text) =>
 
 export function age(at) {
   const minutes = Math.max(0, Math.floor((Date.now() - at) / 60_000));
-  return timeTag(at, !minutes ? "now" : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.floor(minutes / 60)}h`
-    : `${Math.floor(minutes / 1440)}d`);
+  return timeTag(at, !minutes ? "just now" : minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.floor(minutes / 60)}h ago`
+    : `${Math.floor(minutes / 1440)}d ago`);
 }
 
 function dayName(at) {
@@ -101,15 +101,48 @@ export function commit(git, sha, label = sha?.slice(0, 7)) {
 /// `ghcr.io/owner/name:tag` as `name:tag`.
 export const shortImage = (image) => image.split("/").at(-1).replace(/@sha256:([a-f0-9]{12})[a-f0-9]*/, "@$1");
 
-export function deployTitle(entry, fallback) {
-  const names = entry?.image_names || {};
-  const updated = (entry?.updated_services || []).map((service) => names[service]).filter(Boolean);
-  const images = updated.length ? updated : Object.values(names);
-  const image = images[0] || fallback;
-  const subject = entry?.kind === "image_update" ? null : (entry?.git || entry?.infra_git)?.subject;
-  if (subject) return subject;
-  return image ? shortImage(image) + (images.length > 1 ? ` +${images.length - 1}` : "") : "Deployment";
+/// A version people can compare: what the image calls itself, or the start of its digest.
+export function imageVersion(entry, service) {
+  const info = entry?.image_info?.[service];
+  const tag = /:([^/:@]+)$/.exec(entry?.image_names?.[service] || "")?.[1];
+  return info?.version || (tag && tag !== "latest" ? tag : null) || info?.revision?.slice(0, 7) ||
+    entry?.images?.[service]?.replace("sha256:", "").slice(0, 7) || "";
 }
+
+const imageName = (image) => shortImage(image).replace(/[:@].*$/, "");
+
+/// What a deployment changed: a commit, or an image and its version.
+export function deployed(entry, fallback) {
+  const names = entry?.image_names || {};
+  const updated = entry?.kind === "image_update" ? (entry.updated_services || []).filter((service) => names[service]) : [];
+  // An image without a version can say which commit it was built from.
+  const info = entry?.image_info?.[updated[0]];
+  const git = entry?.kind === "image_update" ? (info?.version ? null : info?.git) : entry?.git || entry?.infra_git;
+  if (git?.subject) return { kind: "commit", text: git.subject, git };
+  const services = updated.length ? updated : Object.keys(names);
+  if (services.length) {
+    const more = services.length > 1 ? ` +${services.length - 1}` : "";
+    return { kind: "image", text: imageName(names[services[0]]) + more, version: imageVersion(entry, services[0]) };
+  }
+  return fallback ? { kind: "image", text: shortImage(fallback), version: "" } : { kind: "deploy", text: "Deployment", version: "" };
+}
+
+export const deployTitle = (entry, fallback) => {
+  const { text, version } = deployed(entry, fallback);
+  return version ? `${text} ${version}` : text;
+};
+
+/// The same as HTML. The type of a conventional commit and the version step back from the words.
+export function deployHtml(entry, fallback) {
+  const { kind, text, version } = deployed(entry, fallback);
+  const [, type, rest] = (kind === "commit" && /^(\w+(?:\([^)]*\))?!?:)\s+(.+)$/.exec(text)) || [null, "", text];
+  return `${type ? `<span class="type">${escape(type)}</span> ` : ""}${escape(rest)}${version ? ` <code class="version">${escape(version)}</code>` : ""}`;
+}
+export const deployIcon = (entry, fallback) => icon(deployed(entry, fallback).kind === "commit" ? "commit" : "box");
+
+/// A command to run on the server, with a button that copies it. The dashboard itself changes nothing.
+export const command = (text) => `<span class="command"><code>${escape(text)}</code><button type="button" class="copy" data-copy="${
+  escape(text)}" aria-label="Copy ${escape(text)}" title="Copy">${icon("copy")}</button></span>`;
 
 const failing = (container) => container.health === "unhealthy" || container.state === "restarting" ||
   (container.state === "exited" && !container.status.startsWith("Exited (0)"));

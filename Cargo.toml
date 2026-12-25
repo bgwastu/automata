@@ -40,3 +40,9 @@ walkdir = "2"
 lto = true
 codegen-units = 1
 strip = true
+
+# Unoptimized password hashing makes the tests take ten times as long.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3

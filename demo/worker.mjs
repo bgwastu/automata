@@ -37,9 +37,15 @@ const samples = [
     name: "notes", image: "ghcr.io/example/notes:0.9.0",
     routes: { "notes.studio.example": { status: "path_scoped", public_paths: [] } },
     services: { web: "ghcr.io/example/notes:0.9.0" }, deployedHours: 32,
-    failure: "The new web container did not pass its health check.",
+    unsaved: true, failure: "The new web container did not pass its health check.",
   },
 ];
+
+const digest = (image) => `sha256:${[...image].reduce((sum, char) => (sum * 33 + char.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, "0").repeat(8)}`;
+// Images built from a repository say so in their labels.
+const byService = (sample, value) => Object.fromEntries(Object.entries(sample.services).map(([service, image]) => [service, value(image)]));
+const imageInfo = (sample) => byService(sample, (image) => image.startsWith("ghcr.io/") && sample.commit
+  ? { version: null, revision: sample.commit, git: sourceGit(sample) } : { version: null, revision: null, git: null });
 
 const infraGit = (sha = infraCommit, subject = "Refresh service images and backup schedules") =>
   ({ repo: "example/studio-infra", branch: "main", sha, subject });
@@ -55,25 +61,23 @@ function appState(sample, now) {
     status: `Up ${sample.deployedHours} hours${index === 0 ? " (healthy)" : ""}`,
   }));
   return {
-    name: sample.name, source: sample.repository ? sample.repository + "#main" : null,
-    urls: Object.keys(sample.routes), route_access: sample.routes, managed_access: sample.managed || [],
-    revision: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), source_commit: sample.commit || null,
-    deployed_infra_commit: infraCommit, image: sample.image || null, containers, deployed_at: deployed,
-    failed: sample.failure ? nextCommit : null, error: sample.failure || null, busy: sample.deploying ? "deploy" : null,
+    name: sample.name,
+    urls: Object.keys(sample.routes), route_access: sample.routes,
+    revision: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), image: sample.image || null, containers, deployed_at: deployed,
+    failed: sample.failure ? nextCommit : null, busy: sample.deploying ? "deploy" : null,
     deployment_phase: sample.deploying ? "running" : null,
     deployment_activity_at: sample.deploying ? now - 2 * minute : sample.failure ? now - 28 * minute : deployed,
     backup: sample.backup ? { schedule: "0 3 * * *", next: now + 7 * hour, last: { at: now - 17 * hour, ok: true, message: null } } : null,
-    jobs: sample.job ? 1 : 0,
+    no_backup: !!sample.unsaved, jobs: sample.job ? 1 : 0,
     running_deploy: {
       id: "current", kind: sample.image ? "image_update" : "deploy",
       git: sourceGit(sample), infra_git: infraGit(), image_names: sample.services, has_logs: true,
-      image_refs: {}, updated_services: [],
+      images: byService(sample, digest), image_info: imageInfo(sample), updated_services: sample.image ? ["web"] : [],
     },
     failed_deploy: sample.failure ? {
       id: "failed", kind: "deploy", at: now - 28 * minute, error: sample.failure, git: null,
-      infra_git: infraGit(nextCommit, "Upgrade Notes to 0.10.0"), image_names: sample.services, updated_services: [],
+      infra_git: infraGit(nextCommit, "Upgrade Notes to 0.10.0"), image_names: sample.services, image_info: imageInfo(sample), updated_services: [],
     } : null,
-    images: null,
     history_head: sample.failure ? "failed" : "current", rollback_hold: false,
   };
 }
@@ -81,24 +85,20 @@ function appState(sample, now) {
 function status(now) {
   return {
     demo: true, version, latest: null,
-    domain: "automata-demo.wastu.workers.dev",
-    auth: { mode: "demo", access: "off", password: false, access_error: null, user: null },
+    auth: { mode: "demo", access: "off", password: false },
     infra: {
-      repo: "example/studio-infra", commit: infraCommit, applied_git: infraGit(), desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
-      desired_git: infraGit(), error: null, access_blocked: false,
-      result: true, synced_at: now - 2 * minute, applied: { commit: infraCommit, at: now - 3 * hour },
-      access_management: { checked_at: now - 2 * minute, problem: null },
+      repo: "example/studio-infra", desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
+      access_blocked: false, result: true, synced_at: now - 2 * minute,
     },
     settings: {
-      automatic_updates: true, timezone: "UTC", image_check_schedule: "* * * * *",
-      cleanup_schedule: "0 4 * * 0", tunnel_name: "studio-edge", cloudflare_api_configured: false,
+      automatic_updates: true, tunnel_name: "studio-edge",
       backup: { bucket: "studio-backups", prefix: "", schedule: "0 3 * * *" },
     },
     apps: samples.map(sample => appState(sample, now)), invalid: [],
     issues: samples.filter(sample => sample.failure).map(sample => ({
       key: `app:${sample.name}:error`, app: sample.name, title: `${sample.name}: deploy failed`, detail: sample.failure,
     })),
-    commit_catalog: 0, self_error: null, runtime_error: null, tunnel_error: null, busy: null,
+    commit_catalog: 0, runtime_error: null, busy: null,
   };
 }
 
@@ -106,8 +106,9 @@ function deployments(sample, now) {
   const app = appState(sample, now);
   const current = {
     id: "current", kind: app.running_deploy.kind, active: true, rev: app.revision, at: app.deployed_at,
-    commit: app.source_commit, git: sourceGit(sample), infra_commit: infraCommit, infra_git: infraGit(),
-    images: sample.services, image_names: sample.services, has_logs: true, image_refs: {}, updated_services: [],
+    commit: sample.commit || null, git: sourceGit(sample), infra_commit: infraCommit, infra_git: infraGit(),
+    images: byService(sample, digest), image_names: sample.services, image_info: imageInfo(sample), has_logs: true, image_refs: {},
+    updated_services: app.running_deploy.updated_services,
   };
   const previous = {
     ...current, id: "previous", kind: "deploy", active: false, rev: "8fd652a", at: current.at - 3 * day, can_rollback: true,
@@ -126,7 +127,7 @@ function snapshots(sample, now) {
   return [["daily", 17 * hour, 88_034_000], ["daily", 41 * hour, 86_662_000], ["weekly", 6 * day, 81_403_000]]
     .map(([tier, age, size]) => {
       const time = new Date(now - age).toISOString();
-      return { id: `${tier}/${time.slice(0, 10)}`, time, size };
+      return { id: `${tier}/${time.replace(/\.\d+|[-:]/g, "")}`, time, size };
     });
 }
 
@@ -137,7 +138,7 @@ const run = (id, name, status, finished_at, message) => ({
 
 function jobs(sample, now) {
   const service = Object.keys(sample.services)[0];
-  if (!sample.job) return { jobs: [], runs: [], services: [service], timezone: "UTC" };
+  if (!sample.job) return { jobs: [], runs: [], timezone: "UTC" };
   return {
     jobs: [{
       id: 1, name: sample.job, service, schedule: "15 * * * *", next_at: now + 19 * minute,
@@ -147,7 +148,7 @@ function jobs(sample, now) {
       run(2, sample.job, "succeeded", now - 41 * minute, null),
       run(1, sample.job, "failed", now - 101 * minute, "The upstream request timed out. The next scheduled run succeeded."),
     ],
-    services: [service], timezone: "UTC",
+    timezone: "UTC",
   };
 }
 

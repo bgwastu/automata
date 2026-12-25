@@ -11,12 +11,14 @@ use serde_json::json;
 
 use crate::access;
 use crate::config::Auth;
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, now_ms};
 use crate::docker::{self, Container};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const DISK_FULL_PERCENT: u64 = 90;
 const DETAIL_LIMIT: usize = 300;
+/// Backups run one at a time, so the last of them starts well after the schedule says.
+const BACKUP_GRACE_MS: i64 = 3 * 3_600_000;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Issue {
@@ -32,6 +34,12 @@ pub struct Issue {
 
 fn issue(key: impl Into<String>, app: Option<&str>, title: impl Into<String>, detail: impl Into<String>) -> Issue {
     Issue { key: key.into(), app: app.map(str::to_string), title: title.into(), detail: detail.into(), alert: true }
+}
+
+fn local_time(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at)
+        .map(|at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 pub fn unhealthy(container: &Container) -> bool {
@@ -136,6 +144,34 @@ pub fn issues(ctx: &Ctx, containers: Result<&[Container], &str>, disk: Option<(u
             } else if !message.is_empty() {
                 let title = format!("{name}: backup is incomplete");
                 found.push(issue(format!("app:{name}:coverage"), Some(name), title, message));
+            }
+        }
+        if let Some(plan) = &app.backup {
+            // Counted from the last attempt, or from the deploy when there has been none.
+            let last = state.backup.as_ref().map(|b| b.at);
+            let since = last.or(state.current.as_ref().map(|c| c.at));
+            let due = since.and_then(|at| crate::sched::next_after(&plan.schedule, at));
+            if let Some(due) = due.filter(|due| !busy && now_ms() - due > BACKUP_GRACE_MS) {
+                let last = last.map_or("None yet".into(), |at| format!("Last: {}", local_time(at)));
+                let detail = format!("{last}. Due: {}", local_time(due));
+                found.push(issue(
+                    format!("app:{name}:overdue"),
+                    Some(name),
+                    format!("{name}: backup is overdue"),
+                    detail,
+                ));
+            }
+            if let Ok(Some(test)) = ctx.operations.last_activity(name, "restore_test")
+                && !test.ok
+            {
+                let title = format!("{name}: test restore failed");
+                found.push(issue(format!("app:{name}:restore"), Some(name), title, test.message.unwrap_or_default()));
+            }
+        }
+        if !app.jobs.is_empty() {
+            for (job, detail) in ctx.operations.failing_jobs(name).unwrap_or_default() {
+                let title = format!("{name}: job {job} failed");
+                found.push(issue(format!("app:{name}:job:{job}"), Some(name), title, detail));
             }
         }
         if let Some(images) = state.images.as_ref().filter(|outcome| !outcome.ok) {
@@ -244,6 +280,7 @@ pub async fn send(ctx: &Ctx, url: &str, status: &str, title: &str, detail: &str,
 mod tests {
     use super::*;
     use crate::config::{self, Env};
+    use crate::ctx::Outcome;
 
     #[test]
     fn the_summary_is_the_error_and_never_container_output() {
@@ -260,7 +297,7 @@ mod tests {
     async fn alerts_are_sent_once_after_two_checks_and_resolved_once() {
         let dir = std::env::temp_dir().join(format!("automata-alerts-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("apps/web")).unwrap();
-        std::fs::write(dir.join("automata.yml"), "schema_version: 2\n").unwrap();
+        std::fs::write(dir.join("automata.yml"), "tunnel: automata\n").unwrap();
         std::fs::write(dir.join("apps/web/automata.yml"), "image: alpine\n").unwrap();
         let ctx = Ctx::new(Env {
             data: dir.join("data"),
@@ -309,6 +346,51 @@ mod tests {
         assert_eq!(received.lock().unwrap().len(), 2);
         assert_eq!(received.lock().unwrap()[1]["status"], "resolved");
         server.abort();
+        drop(ctx);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_jobs_and_missed_backups_are_problems() {
+        let dir = std::env::temp_dir().join(format!("automata-issues-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("apps/web")).unwrap();
+        std::fs::write(dir.join("automata.yml"), "backup: bkp\n").unwrap();
+        let app = "image: alpine\nbackup: true\njobs: {tidy: {schedule: '0 0 1 1 *', command: ls}}\n";
+        std::fs::write(dir.join("apps/web/automata.yml"), app).unwrap();
+        let ctx = Ctx::new(Env {
+            data: dir.join("data"),
+            infra: dir.display().to_string(),
+            github_token: None,
+            port: 0,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let config = config::load(&dir).unwrap();
+        ctx.operations.reconcile_jobs("web", &config.apps[0].jobs).unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(config));
+        let keys = || issues(&ctx, Err("off"), None).into_iter().map(|i| i.key).collect::<Vec<_>>();
+        let hour = 3_600_000;
+        ctx.app("web", |a| a.backup = Some(Outcome { at: now_ms() - hour, ok: true, message: None }));
+        assert_eq!(keys(), ["docker"]);
+
+        ctx.app("web", |a| a.backup = Some(Outcome { at: now_ms() - 48 * hour, ok: true, message: None }));
+        let failed = Outcome { at: 1, ok: false, message: Some("damaged".into()) };
+        ctx.operations.record_activity("web", "restore_test", &failed).unwrap();
+        let run = |status: &str| {
+            let id = serde_json::to_value(ctx.operations.jobs("web").unwrap()).unwrap()[0]["id"].as_i64().unwrap();
+            ctx.operations.enqueue("web", id).unwrap();
+            let run = ctx.operations.pending(false).unwrap().remove(0);
+            ctx.operations.claim(run.id).unwrap();
+            ctx.operations.finish("web", run.id, status, None, "").unwrap();
+        };
+        run("timed_out");
+        assert_eq!(keys(), ["docker", "app:web:overdue", "app:web:restore", "app:web:job:tidy"]);
+
+        // A cancelled run says nothing about the job; a good one clears it.
+        run("cancelled");
+        assert!(keys().contains(&"app:web:job:tidy".into()));
+        run("succeeded");
+        assert!(!keys().contains(&"app:web:job:tidy".into()));
         drop(ctx);
         std::fs::remove_dir_all(dir).unwrap();
     }

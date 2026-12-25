@@ -49,6 +49,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
+        // GitHub signs what it sends, and cannot sign in.
+        .route("/hooks/github", post(github_hook))
         .route(
             "/favicon.png",
             get(|| async { asset("image/png", include_bytes!("../ui/automata-icon.png").as_slice()) }),
@@ -99,10 +101,6 @@ fn asset(kind: &'static str, body: impl IntoResponse) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-/// Who is signed in, from the Cloudflare Access token. `None` without Access.
-#[derive(Clone)]
-struct User(Option<String>);
-
 /// `dashboard.auth` picks exactly one lock, and a lock that cannot be checked keeps the door shut:
 ///
 /// - `access`: every request needs a token from the Cloudflare Access application covering the
@@ -111,7 +109,7 @@ struct User(Option<String>);
 /// - `open`: anyone who can reach the dashboard. Only on purpose.
 ///
 /// Signing out needs a header a cross-site form cannot send.
-async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
+async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
     // Until the infra repo is read there is no way to know what is required.
     let Some(config) = ctx.config() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "starting, the infra repo is not loaded yet").into_response();
@@ -121,8 +119,8 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let api = path.starts_with("/api/") || req.method() != Method::GET;
-    let user = match config.dashboard.auth {
-        Auth::Open => None,
+    match config.dashboard.auth {
+        Auth::Open => {}
         Auth::Password => {
             let password = config.secrets.password.as_deref().unwrap_or_default();
             if path != "/login" && !session::signed_in(req.headers(), password) {
@@ -131,7 +129,6 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
                 }
                 return Redirect::to("/login").into_response();
             }
-            None
         }
         Auth::Access => match ctx.access.mode() {
             access::Mode::On { team, aud } => {
@@ -141,20 +138,14 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
                         "This request did not come through Cloudflare Access. Open the dashboard at its domain to sign in.",
                     );
                 };
-                match access::verify(&ctx, &team, &aud, token).await {
-                    Ok(user) => Some(user),
-                    Err(e) => {
-                        tracing::warn!(
-                            "cloudflare access token from {} rejected: {e:#}",
-                            session::client(req.headers())
-                        );
-                        return denied(
-                            api,
-                            &format!(
-                                "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
-                            ),
-                        );
-                    }
+                if let Err(e) = access::verify(&ctx, &team, &aud, token).await {
+                    tracing::warn!("cloudflare access token from {} rejected: {e:#}", session::client(req.headers()));
+                    return denied(
+                        api,
+                        &format!(
+                            "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
+                        ),
+                    );
                 }
             }
             mode => {
@@ -173,11 +164,10 @@ async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
                 return page(StatusCode::SERVICE_UNAVAILABLE, api, "Not available", &why);
             }
         },
-    };
+    }
     if path == "/logout" && req.method() == Method::POST && !req.headers().contains_key("x-automata") {
         return StatusCode::FORBIDDEN.into_response();
     }
-    req.extensions_mut().insert(User(user));
     next.run(req).await
 }
 
@@ -254,15 +244,10 @@ async fn logout(headers: HeaderMap) -> Response {
 #[derive(Serialize)]
 struct AppView {
     name: String,
-    source: Option<String>,
     /// Where the app is reachable, without the scheme.
     urls: Vec<String>,
     route_access: BTreeMap<String, access::RouteStatus>,
-    managed_access: Vec<String>,
     revision: Option<String>,
-    source_commit: Option<String>,
-    /// Infra repo commit the running release came from.
-    deployed_infra_commit: Option<String>,
     image: Option<String>,
     deployed_at: Option<i64>,
     deployment_activity_at: Option<i64>,
@@ -271,13 +256,13 @@ struct AppView {
     /// The latest attempt, when it failed.
     failed_deploy: Option<Value>,
     failed: Option<String>,
-    error: Option<String>,
     busy: Option<String>,
     containers: Vec<ContainerView>,
     backup: Option<BackupView>,
+    /// It has volumes, and nothing in Git says whether they need a backup.
+    no_backup: bool,
     /// How many recurring jobs the app defines.
     jobs: usize,
-    images: Option<Outcome>,
     history_head: Option<String>,
     rollback_hold: bool,
 }
@@ -300,16 +285,23 @@ struct BackupView {
     last: Option<Outcome>,
 }
 
-async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Value> {
-    let (containers, runtime_error) = match docker::containers().await {
+/// What the images of a deployment say they were built from.
+fn image_info(ctx: &Ctx, entry: &history::Deployment) -> Value {
+    let info = entry.image_info.iter().map(|(service, info)| {
+        let git = ctx.commits.describe(info.source.as_ref(), info.revision.as_deref());
+        (service.clone(), json!({ "version": info.version, "revision": info.revision, "git": git }))
+    });
+    Value::Object(info.collect())
+}
+
+async fn state(State(ctx): Ctxt) -> Json<Value> {
+    let (containers, volumes) = tokio::join!(docker::containers(), docker::projects_with_volumes());
+    let volumes = volumes.unwrap_or_default();
+    let (containers, runtime_error) = match containers {
         Ok(containers) => (containers, None),
         Err(e) => (Vec::new(), Some(format!("{e:#}"))),
     };
     let config = ctx.config();
-    let managed_access = ctx.state(|s| {
-        s.managed_access.iter().filter(|(_, record)| record.active()).map(|(host, _)| host.clone()).collect::<Vec<_>>()
-    });
-    let problems = ctx.problems.lock().unwrap().clone();
     let view = |c: &Container| ContainerView {
         id: c.id.clone(),
         name: c.name.clone(),
@@ -324,11 +316,6 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     for app in config.iter().flat_map(|c| &c.apps) {
         let urls: Vec<_> = history::domains(&ctx, app).into_iter().map(|d| d.host).collect();
         let route_access = urls.iter().map(|host| (host.clone(), ctx.access.route(host))).collect();
-        let managed = urls.iter().filter(|host| managed_access.contains(host)).cloned().collect();
-        let source = app.source.as_ref().map(|s| match &s.commit {
-            Some(c) => format!("{}@{}", s.github, &c[..7]),
-            None => format!("{}#{}", s.github, s.branch),
-        });
         let task = ctx.busy_task(&app.name);
         let configured_source = Repository::app(app);
         let history = history::list(&ctx, &app.name);
@@ -354,13 +341,9 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 .or_else(|| s.pending_restore.is_some().then(|| "Restore recovery required".into()));
             AppView {
             name: app.name.clone(),
-            source,
             urls,
             route_access,
-            managed_access: managed,
             revision: s.current.as_ref().map(|c| c.rev.clone()),
-            source_commit: s.current.as_ref().and_then(|c| c.commit.clone()),
-            deployed_infra_commit: s.current.as_ref().and_then(|c| c.infra.clone()),
             image: app.image.clone(),
             deployed_at: s.current.as_ref().map(|c| c.at),
             deployment_activity_at,
@@ -371,8 +354,9 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                     "id": active.map(|d| &d.id),
                     "kind": active.map(|d| d.kind),
                     "git": ctx.commits.describe(c.source.as_ref().or(configured_source.as_ref()), c.commit.as_deref()),
-                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), c.infra.as_deref()),
-                    "image_refs": active.map(|d| &d.image_refs),
+                    "infra_git": ctx.commits.describe_app(infra_repo.as_ref(), c.infra.as_deref(), &app.name),
+                    "images": active.map(|d| &d.images),
+                    "image_info": active.map(|d| image_info(&ctx, d)),
                     "image_names": active.map(|d| &d.image_names),
                     "updated_services": active.map(|d| &d.updated_services),
                     "has_logs": active.is_some_and(|d| d.has_logs),
@@ -382,12 +366,12 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 json!({
                     "id": d.id, "kind": d.kind, "at": d.at, "error": d.error,
                     "git": ctx.commits.describe(d.source.as_ref().or(configured_source.as_ref()), d.commit.as_deref()),
-                    "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
+                    "infra_git": ctx.commits.describe_app(infra_repo.as_ref(), d.infra.as_deref(), &app.name),
+                    "image_info": image_info(&ctx, d),
                     "image_names": d.image_names, "updated_services": d.updated_services,
                 })
             }),
             failed: s.failed.clone(),
-            error: problems.get(&app.name).cloned().or_else(|| s.error.clone()),
             busy,
             containers: containers.iter().filter(|c| c.app == app.name).map(view).collect(),
             backup: app.backup.as_ref().map(|b| BackupView {
@@ -395,8 +379,8 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 next: crate::sched::next(&b.schedule).map(|t| t.timestamp_millis()),
                 last: s.backup.clone(),
             }),
+            no_backup: app.backup.is_none() && !app.backup_declined && volumes.contains(&app.name),
             jobs: app.jobs.len(),
-            images: s.images.clone(),
             history_head: history.first().map(|d| d.id.clone()),
             rollback_hold: s.rollback_hold,
             }
@@ -411,11 +395,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
     let settings = config.as_ref().map(|c| {
         json!({
             "automatic_updates": c.self_update,
-            "image_check_schedule": c.image_check,
-            "cleanup_schedule": c.cleanup,
-            "timezone": chrono::Local::now().format("%Z").to_string(),
             "tunnel_name": tunnel_name,
-        "cloudflare_api_configured": c.secrets.cloudflare_token.is_some(),
             "backup": c.backup.as_ref().map(|backup| json!({
                 "bucket": backup.bucket, "prefix": backup.prefix, "schedule": backup.schedule,
             })),
@@ -429,21 +409,16 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
         "version": me.version,
         "commit_catalog": ctx.commits.revision(),
         "latest": me.latest,
-        "self_error": me.error,
         "infra": {
             "desired_commit": infra.commit,
             "applied_commit": applied.as_ref().and_then(|a| a.commit.as_ref()),
-            "repo": ctx.env.infra, "commit": infra.commit, "error": infra.error, "synced_at": infra.synced_at,
-            "applied_git": ctx.commits.describe(infra_repo.as_ref(), applied.as_ref().and_then(|a| a.commit.as_deref())),
-            "desired_git": ctx.commits.describe(infra_repo.as_ref(), infra.commit.as_deref()),
+            "repo": ctx.env.infra, "synced_at": infra.synced_at,
             "syncing": infra.syncing, "requested": infra.requested, "completed": infra.completed,
-            "result": infra.result, "applied": applied,
+            "result": infra.result,
             "access_blocked": infra.access_blocked,
-            "access_management": ctx.access.management.lock().unwrap().clone(),
         },
         "runtime_error": runtime_error,
         "settings": settings,
-        "domain": config.as_ref().and_then(|c| c.dashboard.domain.clone()),
         "auth": {
             "mode": config.as_ref().map(|c| c.dashboard.auth),
             "password": config.as_ref().is_some_and(|c| c.dashboard.auth == Auth::Password),
@@ -453,10 +428,7 @@ async fn state(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Json<Va
                 access::Mode::Unknown => "checking",
                 access::Mode::Failed(_) => "failed",
             },
-            "access_error": match ctx.access.mode() { access::Mode::Failed(e) => Some(e), _ => None },
-            "user": user.and_then(|u| u.0.0.clone()),
         },
-        "tunnel_error": ctx.tunnel_error.lock().unwrap().clone(),
         "busy": ctx.busy("automata"),
         "apps": apps,
         "invalid": invalid,
@@ -487,12 +459,46 @@ async fn monitoring(State(ctx): Ctxt, Query(query): Query<MonitorQuery>) -> Resp
 /// Send a test message to the alert webhook.
 async fn notify_test(State(ctx): Ctxt) -> Response {
     let Some(url) = ctx.config().and_then(|c| c.secrets.notify_url.clone()) else {
-        return (StatusCode::CONFLICT, "set encrypted_env.NOTIFY_WEBHOOK_URL in the root automata.yml").into_response();
+        return (StatusCode::CONFLICT, "set env.NOTIFY_WEBHOOK_URL in the root automata.yml").into_response();
     };
     match alerts::send(&ctx, &url, "test", "Automata test alert", "Alerts are working.", None).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     }
+}
+
+/// What GitHub reports: a push syncs now, and a new package or finished workflow looks for new
+/// images. Only the timing comes from the request, so nothing in it needs to be trusted.
+async fn github_hook(State(ctx): Ctxt, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Some(secret) = ctx.config().and_then(|c| c.secrets.webhook.clone()) else {
+        return (StatusCode::NOT_FOUND, "set env.GITHUB_WEBHOOK_SECRET in the root automata.yml").into_response();
+    };
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    if !signed(&secret, &body, text("x-hub-signature-256")) {
+        return (StatusCode::UNAUTHORIZED, "the signature does not match GITHUB_WEBHOOK_SECRET").into_response();
+    }
+    match text("x-github-event") {
+        "push" => ctx.reconcile(),
+        "registry_package" | "package" => look_for_images(&ctx),
+        "workflow_run" if serde_json::from_slice::<Value>(&body).is_ok_and(|b| b["action"] == "completed") => {
+            look_for_images(&ctx);
+        }
+        _ => {}
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn look_for_images(ctx: &Arc<Ctx>) {
+    let ctx = ctx.clone();
+    tokio::spawn(async move { crate::reconcile::check_images(&ctx).await });
+}
+
+fn signed(secret: &str, body: &[u8], signature: &str) -> bool {
+    use hmac::Mac;
+    let Some(signature) = signature.strip_prefix("sha256=").and_then(|hex| hex::decode(hex).ok()) else { return false };
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    mac.update(body);
+    mac.verify_slice(&signature).is_ok()
 }
 
 /// A "change" event whenever anything the dashboard shows may have changed, at most four a second.
@@ -653,7 +659,8 @@ async fn deployments(State(ctx): Ctxt, Path(name): Path<String>) -> Response {
                 "images": d.images, "image_names": d.image_names, "image_refs": d.image_refs,
                 "updated_services": d.updated_services, "error": d.error, "has_logs": d.has_logs,
                 "git": ctx.commits.describe(d.source.as_ref().or(configured.as_ref()), d.commit.as_deref()),
-                "infra_git": ctx.commits.describe(infra_repo.as_ref(), d.infra.as_deref()),
+                "infra_git": ctx.commits.describe_app(infra_repo.as_ref(), d.infra.as_deref(), &name),
+                "image_info": image_info(&ctx, d),
                 "active": Some(&d.id) == active.as_ref(),
                 "can_rollback": history::can_rollback(&history, active.as_deref(), d),
             })
@@ -796,7 +803,7 @@ mod tests {
         let dir = TestDir(std::env::temp_dir().join(format!("automata-http-{}", std::process::id())));
         fs::create_dir(&dir.0).unwrap();
         fs::create_dir_all(dir.0.join("apps/sample")).unwrap();
-        fs::write(dir.0.join("automata.yml"), "schema_version: 2\ndashboard: { auth: open }\n").unwrap();
+        fs::write(dir.0.join("automata.yml"), "tunnel: automata\ndashboard: { auth: open }\n").unwrap();
         fs::write(dir.0.join("apps/sample/automata.yml"), "image: traefik/whoami:latest\n").unwrap();
         let ctx = Ctx::new(Env {
             data: dir.0.join("data"),
@@ -876,11 +883,52 @@ mod tests {
         web_task.abort();
     }
 
+    #[tokio::test]
+    async fn github_hooks_need_a_signature_and_sync() {
+        // The example in GitHub's documentation.
+        let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(signed("It's a Secret to Everybody", b"Hello, World!", signature));
+        assert!(!signed("It's a Secret to Everybody", b"Hello, World.", signature));
+        assert!(!signed("another", b"Hello, World!", signature) && !signed("another", b"", ""));
+
+        let dir = TestDir(std::env::temp_dir().join(format!("automata-hook-{}", std::process::id())));
+        fs::create_dir(&dir.0).unwrap();
+        // The dashboard itself is locked: no Access application covers it.
+        fs::write(dir.0.join("automata.yml"), "dashboard: a.example.com\n").unwrap();
+        let ctx = Ctx::new(Env {
+            data: dir.0.join("data"),
+            infra: dir.0.display().to_string(),
+            port: 0,
+            github_token: None,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let mut config = config::load(&dir.0).unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(config.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(ctx.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |signature: &'static str| {
+            let request = client.post(format!("{origin}/hooks/github")).header("x-github-event", "push");
+            request.header("x-hub-signature-256", signature).body("Hello, World!").send()
+        };
+        assert_eq!(send(signature).await.unwrap().status(), StatusCode::NOT_FOUND, "off without a secret");
+        config.secrets.webhook = Some("It's a Secret to Everybody".into());
+        *ctx.config.write().unwrap() = Some(Arc::new(config));
+        assert_eq!(send("sha256=00").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(signature).await.unwrap().status(), StatusCode::NO_CONTENT);
+        tokio::time::timeout(Duration::from_secs(1), ctx.wake.notified()).await.expect("the push wakes the sync");
+        assert_eq!(client.get(format!("{origin}/api/state")).send().await.unwrap().status(), 503);
+        server.abort();
+    }
+
     /// Every key path in a response. Maps keyed by service or host names count as one key.
     fn shape(value: &Value, path: &str, out: &mut std::collections::BTreeSet<String>) {
         match value {
             Value::Object(object) => {
-                let dynamic = ["images", "image_names", "image_refs", "route_access"]
+                let dynamic = ["images", "image_names", "image_refs", "image_info", "route_access"]
                     .iter()
                     .any(|name| path.ends_with(&format!(".{name}")));
                 for (key, value) in object {
@@ -902,12 +950,12 @@ mod tests {
         let name = "contract-fixture";
         fs::create_dir_all(dir.0.join("apps").join(name)).unwrap();
         fs::create_dir_all(dir.0.join("apps/broken")).unwrap();
-        fs::write(dir.0.join("automata.yml"), "schema_version: 2\ndashboard: { auth: open }\nbackup: {bucket: bkp}\n")
+        fs::write(dir.0.join("automata.yml"), "tunnel: automata\ndashboard: { auth: open }\nbackup: {bucket: bkp}\n")
             .unwrap();
         fs::write(
             dir.0.join("apps").join(name).join("automata.yml"),
-            "source: {github: example/app}\nbackup: {}\nroutes: [{host: a.example.com, service: web, port: 80}]\n\
-             jobs: [{name: tidy, service: web, schedule: '0 * * * *', command: [ls]}]\n",
+            "source: {github: example/app}\nbackup: {}\nroutes: {a.example.com: web:80}\n\
+             jobs: {tidy: {service: web, schedule: '0 * * * *', command: ls}}\n",
         )
         .unwrap();
         fs::write(dir.0.join("apps/broken/automata.yml"), "unknown: 1\n").unwrap();
@@ -938,6 +986,14 @@ mod tests {
         entry.release = Some(release.clone());
         entry.images = BTreeMap::from([("web".into(), "sha256:one".into())]);
         entry.image_names = BTreeMap::from([("web".into(), "nginx".into())]);
+        entry.image_info = BTreeMap::from([(
+            "web".into(),
+            history::ImageInfo {
+                version: Some("1.0".into()),
+                revision: Some("c".repeat(40)),
+                source: Repository::from_url("https://github.com/example/web"),
+            },
+        )]);
         entry.logs = vec!["done".into()];
         history::finish(&ctx, name, entry, Some(release), false).await;
         ctx.app(name, |s| {

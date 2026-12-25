@@ -7,6 +7,7 @@ mod commits;
 mod config;
 mod ctx;
 mod deploy;
+mod diff;
 mod docker;
 mod git;
 mod history;
@@ -42,15 +43,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("update") => update().await,
-        Some("encrypt") => {
-            if args.len() > 1 {
-                bail!("usage: automata encrypt < secret-file");
-            }
-            let mut value = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)?;
-            println!("{}", secrets::encrypt(&value)?);
-            Ok(())
+        Some("encrypt") if args.len() <= 2 => {
+            cli::encrypt(std::path::Path::new(args.get(1).map_or(".", String::as_str)))
         }
+        Some("keygen") if args.len() == 1 => cli::keygen(),
+        Some("diff") if args.len() == 3 => diff::run(&args[1], &args[2]).await,
         Some("reencrypt") if args.len() <= 2 => {
             let dir = args.get(1).map_or(".", String::as_str);
             let count = secrets::reencrypt(std::path::Path::new(dir))?;
@@ -60,23 +57,26 @@ async fn main() -> Result<()> {
         Some("init") if args.len() == 2 => cli::init(std::path::Path::new(&args[1])),
         Some("check") => {
             let mut target = None;
-            let mut require_secrets = false;
             let mut deploy = false;
             for arg in &args[1..] {
-                if arg == "--require-secrets" {
-                    require_secrets = true;
-                } else if arg == "--deploy" {
+                if arg == "--deploy" {
                     deploy = true;
+                } else if arg == "--help" || arg == "-h" {
+                    println!("usage: automata check [infra-dir | owner/repo[#branch]] [--deploy]");
+                    return Ok(());
                 } else if arg.starts_with('-') || target.replace(arg.clone()).is_some() {
                     bail!("usage: automata check [infra-dir | owner/repo[#branch]] [--deploy]");
                 }
             }
-            check::run(check::Options { target: target.unwrap_or_else(|| ".".into()), require_secrets, deploy }).await
+            check::run(target.as_deref().unwrap_or("."), deploy).await
         }
         Some("schema") => {
             let kind = args.get(1).context("usage: automata schema root|app")?;
             println!("{}", serde_json::to_string_pretty(&config::schema(kind)?)?);
             Ok(())
+        }
+        Some(command @ ("init" | "encrypt" | "keygen" | "reencrypt" | "diff")) => {
+            bail!("wrong arguments for {command}\n\n{}", cli::USAGE)
         }
         Some(_) => cli::operate(&args).await,
     }
@@ -94,6 +94,7 @@ async fn serve() -> Result<()> {
     }
     let ctx = ctx::Ctx::new(config::Env::load()?)?;
     session::init(&ctx.env.data)?;
+    secrets::load_keys(&ctx.env.data);
     ctx.operations.recover_operator_operations()?;
 
     // Docker may still be starting at boot.
