@@ -44,8 +44,8 @@ pub struct Config {
     pub dashboard: Dashboard,
     pub tunnel: String,
     pub backup: Option<BackupRepo>,
-    /// When to look for new `:latest` images.
-    pub image_check: String,
+    /// When to look for new versions of followed images. `None` turns it off.
+    pub image_check: Option<String>,
     /// When to delete unused images and build cache. `None` turns it off.
     pub cleanup: Option<String>,
     pub self_update: bool,
@@ -85,8 +85,6 @@ pub struct Secrets {
     pub password: Option<String>,
     /// Where to send alerts.
     pub notify_url: Option<String>,
-    /// Signs the pushes GitHub reports.
-    pub webhook: Option<String>,
 }
 
 /// App inputs for Compose interpolation and retained releases.
@@ -262,8 +260,9 @@ struct RawRoot {
     tunnel: Option<String>,
     /// Back up to Cloudflare R2: a bucket name, or a bucket with options.
     backup: Option<RawRepo>,
-    /// Cron schedule for new `:latest` images. Defaults to hourly.
-    image_check: Option<String>,
+    /// Cron schedule for new versions of images with a moving tag, such as `latest` or `main`, or
+    /// `false`. Defaults to every minute.
+    image_check: Option<RawSchedule>,
     /// Cron schedule for removing unused images and build cache, or `false`.
     cleanup: Option<RawSchedule>,
     /// Install new releases automatically. Defaults to `true`.
@@ -297,9 +296,6 @@ struct RawRootEnv {
     /// Webhook that receives alerts as JSON. Slack and Discord webhook URLs work.
     #[serde(rename = "NOTIFY_WEBHOOK_URL")]
     notify_url: Option<String>,
-    /// Secret of the GitHub webhook that reports pushes to `/hooks/github`.
-    #[serde(rename = "GITHUB_WEBHOOK_SECRET")]
-    webhook: Option<String>,
 }
 
 pub fn schema(kind: &str) -> Result<schemars::Schema> {
@@ -734,6 +730,7 @@ struct RawBackupOptions {
 }
 
 const DEFAULT_BACKUP: &str = "0 3 * * *";
+const DEFAULT_IMAGE_CHECK: &str = "* * * * *";
 const DEFAULT_CLEANUP: &str = "0 4 * * 0";
 const DEFAULT_TEST_RESTORE: &str = "0 5 * * 0";
 const DEFAULT_TIMEOUT: u32 = 300;
@@ -776,7 +773,6 @@ fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
         ("CLOUDFLARE_API_TOKEN", raw.env.cloudflare_token, &mut secrets.cloudflare_token),
         ("DASHBOARD_PASSWORD", raw.env.dashboard_password, &mut secrets.password),
         ("NOTIFY_WEBHOOK_URL", raw.env.notify_url, &mut secrets.notify_url),
-        ("GITHUB_WEBHOOK_SECRET", raw.env.webhook, &mut secrets.webhook),
     ] {
         if let Some(value) = declared {
             *destination = crate::secrets::read_encrypted(&value, decrypt).with_context(|| format!("env.{key}"))?;
@@ -789,8 +785,7 @@ fn load_with(root: &Path, decrypt: bool) -> Result<Config> {
             "env.NOTIFY_WEBHOOK_URL must be an http or https URL"
         );
     }
-    let image_check = raw.image_check.unwrap_or_else(|| "0 * * * *".into());
-    sched::parse(&image_check).context("image_check")?;
+    let image_check = RawSchedule::resolve(raw.image_check, DEFAULT_IMAGE_CHECK, "image_check")?;
     let cleanup = RawSchedule::resolve(raw.cleanup, DEFAULT_CLEANUP, "cleanup")?;
     let mut test_restore = None;
     let backup = raw
@@ -1207,6 +1202,7 @@ fn hint(error: &str) -> Option<&'static str> {
     [
         ("unknown field `schema_version`", "remove it"),
         ("unknown field `encrypted_env`", "put encrypted values under env"),
+        ("unknown field `GITHUB_WEBHOOK_SECRET`", "webhooks are gone; remove it"),
         ("unknown field `public_paths`", "it is called public now"),
         ("unknown field `timeout_seconds`", "it is called timeout now, like 5m"),
         (
@@ -1520,9 +1516,13 @@ mod tests {
         let (_d, c) = infra(&[]);
         assert_eq!(c.dashboard.auth, Auth::Access, "fails closed by default");
         assert!(c.self_update);
+        assert_eq!(c.image_check.as_deref(), Some("* * * * *"));
         assert_eq!(c.cleanup.as_deref(), Some("0 4 * * 0"));
-        let (_d, c) = infra(&[("automata.yml", "cleanup: false\nbackup: {bucket: bkp, prefix: /hosts/apollo}\n")]);
-        assert_eq!(c.cleanup, None);
+        let (_d, c) = infra(&[(
+            "automata.yml",
+            "cleanup: false\nimage_check: false\nbackup: {bucket: bkp, prefix: /hosts/apollo}\n",
+        )]);
+        assert!(c.cleanup.is_none() && c.image_check.is_none());
         assert_eq!(c.backup.unwrap().prefix, "hosts/apollo/");
         assert_eq!(c.test_restore.as_deref(), Some("0 5 * * 0"));
         let (_d, c) = infra(&[("automata.yml", "backup: {bucket: bkp, test_restore: false}\n")]);

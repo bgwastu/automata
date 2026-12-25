@@ -157,8 +157,10 @@ pub struct Ctx {
     pub repairs: Mutex<HashMap<String, Retry>>,
     /// Held while looking for new images, so checks do not pile up.
     pub image_check: tokio::sync::Mutex<()>,
-    /// Someone asked for an image check while one was running.
-    pub image_check_again: std::sync::atomic::AtomicBool,
+    /// What the registry checks have already dealt with.
+    pub registry: Mutex<crate::images::Watch>,
+    /// The last commit seen on each branch, by `owner/repo#branch`.
+    pub heads: Mutex<HashMap<String, String>>,
     /// S3 credentials for R2, derived from the Cloudflare token it was made from.
     pub r2: tokio::sync::Mutex<Option<(String, crate::tunnel::R2)>>,
     pub self_status: Mutex<SelfStatus>,
@@ -218,7 +220,8 @@ impl Ctx {
             routes_checked: Mutex::default(),
             repairs: Mutex::default(),
             image_check: tokio::sync::Mutex::new(()),
-            image_check_again: Default::default(),
+            registry: Mutex::default(),
+            heads: Mutex::default(),
             r2: tokio::sync::Mutex::default(),
             self_status: Mutex::new(SelfStatus { version: env!("CARGO_PKG_VERSION"), ..Default::default() }),
             access: Default::default(),

@@ -17,6 +17,7 @@ mod jobs_api;
 mod monitor;
 mod operations;
 mod reconcile;
+mod registry;
 mod sched;
 mod secrets;
 mod selfupdate;
@@ -141,6 +142,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(monitor::run(ctx.clone()));
     tokio::spawn(alerts::run(ctx.clone()));
     tokio::spawn(reconcile::watch_docker(ctx.clone()));
+    tokio::spawn(reconcile::watch_commits(ctx.clone()));
     let check = ctx.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(90)).await;

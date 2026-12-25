@@ -309,7 +309,7 @@ impl Operations {
     pub fn mark_sync_operations_running(&self, reference: u64) -> Result<()> {
         self.0.lock().unwrap().execute(
             "UPDATE operator_operations SET status='running' WHERE kind='sync' AND status='queued' AND reference<=?",
-            [reference],
+            [reference as i64],
         )?;
         Ok(())
     }
@@ -319,7 +319,7 @@ impl Operations {
         let conn = self.0.lock().unwrap();
         conn.execute(
             "UPDATE operator_operations SET status=?, finished_at=?, logs=? WHERE kind='sync' AND status IN ('queued','running') AND reference<=?",
-            params![status, now_ms(), logs, reference],
+            params![status, now_ms(), logs, reference as i64],
         )?;
         Self::trim_operations(&conn)
     }
@@ -533,6 +533,8 @@ impl Operations {
                 let (kind, label) = match r.get::<_, String>(0)?.as_str() {
                     "restore" => ("restore", "Restore"),
                     "restore_test" => ("restore_test", "Test restore"),
+                    "restart" => ("restart", "Restarted"),
+                    "retry" => ("retry", "Retried"),
                     "repair" => ("repair", "Recreated missing containers"),
                     "access_apply" => ("access_apply", "Applied Access policy"),
                     "access_adopt" => ("access_adopt", "Recorded Access ownership"),
@@ -546,7 +548,11 @@ impl Operations {
                     status: if r.get(2)? { "succeeded" } else { "failed" }.into(),
                     label: label.into(),
                     detail: r.get(3)?,
-                    target: if kind.starts_with("access_") || kind == "repair" { "overview" } else { "backups" },
+                    target: if kind.starts_with("access_") || matches!(kind, "repair" | "restart" | "retry") {
+                        "overview"
+                    } else {
+                        "backups"
+                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

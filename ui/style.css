@@ -80,6 +80,10 @@ footer { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; pad
 
 .heading { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
 .heading > :last-child { margin-left: auto; }
+#app-status { margin-left: auto; }
+.heading > .actions { display: flex; gap: 8px; margin-left: 8px; }
+.actions :is(button, .button) { min-height: 34px; padding: 4px 11px; font-size: .88rem; }
+.actions .sure { border-color: var(--bad); color: var(--bad); }
 .section { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; margin: 22px 0 8px; }
 .identity { min-width: 0; }
 .search { width: min(240px, 60vw); }
@@ -288,6 +292,8 @@ tbody th .name { vertical-align: middle; }
   #app-avatar { grid-row: span 2; align-self: start; }
   .identity { display: contents; }
   .hosts { grid-area: 2 / 2 / auto / 4; }
+  .heading > .actions { grid-area: 3 / 1 / auto / 4; margin: 8px 0 0; }
+  .actions > * { flex: 1; }
   .facts { grid-template-columns: 72px minmax(0, 1fr); gap: 7px 10px; }
   .masthead nav a { padding: 0 9px; }
   .masthead .icon { display: none; }

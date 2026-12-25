@@ -30,12 +30,12 @@ env:
 | `backup` | off | Bucket name, or `{bucket, prefix, schedule, keep, test_restore}`. See [Backups](backups.md). |
 | `access_policies` | | Names for reusable Cloudflare Access policies. See [Cloudflare](cloudflare.md). |
 | `encryption_key` | | Lets anyone encrypt a value without the password. |
-| `image_check` | `0 * * * *` | When to look for new `:latest` images. |
+| `image_check` | `* * * * *` | When to look for new versions of [followed images](#images). `false` turns it off. |
 | `cleanup` | `0 4 * * 0` | When to delete dangling images, build cache older than three days, and images of releases that are no longer kept. `false` turns it off. |
 | `self_update` | `true` | Install new releases of Automata. |
 | `tunnel` | `automata` | Name of the Cloudflare Tunnel. |
 | `cloudflare_account` | | Needed when the token can see several accounts. |
-| `env` | | `CLOUDFLARE_API_TOKEN`, `DASHBOARD_PASSWORD`, `NOTIFY_WEBHOOK_URL`, `GITHUB_WEBHOOK_SECRET`. All encrypted. |
+| `env` | | `CLOUDFLARE_API_TOKEN`, `DASHBOARD_PASSWORD`, `NOTIFY_WEBHOOK_URL`. All encrypted. |
 
 Schedules are five-field cron expressions in the server's time zone.
 
@@ -60,7 +60,15 @@ routes:
 
 `source` also takes `{github, branch, commit, path}`, to pin a commit or use a folder of the repo.
 
-`:latest` images are followed. Any other tag, and a digest, stays as written.
+### Images
+
+Automata follows an image whose tag is a name, such as `latest`, `main` or `stable`. It asks the registry every minute, without downloading anything, and updates the app when the image is new. If the new one does not stay up, the previous one comes back and stays until a newer version appears or you deploy again.
+
+A tag with a number, such as `postgres:16-alpine` or `1.4.2`, is a version you chose and stays as it is. So does a digest. Give databases a tag with a number: a new major version often cannot read the old data.
+
+Automata uses the logins that `docker login` saved for root in `/root/.docker/config.json`.
+
+### Deploys
 
 A deploy downloads and builds everything before it touches running containers. If that fails, the app keeps running and Automata tries again after 2, 10 and 30 minutes. If the new containers do not stay up, the previous release comes back, and Automata waits for a new commit or `sudo automata sync`.
 
@@ -141,16 +149,3 @@ jobs:
 It resolves each app's Compose project as a deploy would, with placeholders for encrypted values. Two inputs check more: `password: ${{ secrets.AUTOMATA_PASSWORD }}` verifies that secrets decrypt, and `token` reads private `source` repos.
 
 The same runs in a terminal: `automata check .`, and `automata diff owner/infra .` for what your local changes would do.
-
-## Deploy the moment you push
-
-Set `GITHUB_WEBHOOK_SECRET` in the root `env` to a long random value, encrypted. Then add a webhook on GitHub, to the infra repo, to each `source` repo, or once for your organization:
-
-- Payload URL: `https://automata.example.com/hooks/github`
-- Content type: `application/json`
-- Secret: the same value
-- Events: pushes. Add packages or workflow runs to pick up a new `:latest` image as soon as it is published.
-
-If Cloudflare Access protects the dashboard, GitHub cannot sign in. Add a second Access application for the path `automata.example.com/hooks/github` with a Bypass policy for everyone. Automata refuses requests without a valid signature.
-
-A webhook only makes things faster. Without one, commits are found within 30 seconds and images on the `image_check` schedule.

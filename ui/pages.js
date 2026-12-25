@@ -1,7 +1,7 @@
 // What each screen shows: Apps, App and Server.
 import {
-  $, age, appApi, appLink, appState, avatar, command, commit, containerStatus, dayTime, deployed, deployHtml,
-  deployIcon, deployTitle, dot, escape, external, icon, imageVersion, schedule, shortImage, statusText, updateHtml,
+  $, age, appApi, appLink, appState, avatar, canAct, command, commit, containerStatus, dayTime, deployed, deployHtml,
+  deployIcon, deployTitle, dot, editUrl, escape, external, icon, imageVersion, schedule, shortImage, statusText, updateHtml,
 } from "/api/dashboard/view.js";
 import { bytes, percent } from "/api/dashboard/monitor.js";
 
@@ -107,6 +107,12 @@ export function renderApp(app, view) {
     ? `<a href="${appLink(app.name, { view: "deployments" })}">${text}</a>` : text);
   updateHtml($("hosts"), app.urls.map((host) => hostItem(host, app.route_access?.[host])).join("") +
     (app.no_backup ? `<li><span class="tag">${icon("archive")}No backup</span></li>` : ""));
+  const edit = editUrl(app, view);
+  $("edit").hidden = !edit;
+  if (edit) $("edit").href = edit;
+  $("restart").hidden = !canAct(view) || !app.revision;
+  $("restart").disabled = !!app.busy;
+  $("restart").dataset.app = app.name;
   $("hold").hidden = !app.rollback_hold;
   updateHtml($("hold"), `Deploys paused ${command(`sudo automata resume ${app.name}`)}`);
 
@@ -123,7 +129,8 @@ export function renderApp(app, view) {
     ${title}<span class="age">${at ? age(at) : ""}</span>${more ? `<span class="more">${more}</span>` : ""}</li>`;
   updateHtml($("release"), app.revision || failed || problems ? `<ul class="box rows" role="list">${problems}${
     failed ? release("Failed", "warn", `<a class="name change" href="${appLink(app.name, { view: "deployments", deploy: failed.id })}">${deployHtml(failed)}</a>`,
-      failed.at, escape(summary(failed.error))) : ""}${
+      failed.at, escape(summary(failed.error)) + (app.can_retry && canAct(view)
+        ? ` <button type="button" class="plain" data-act="retry" data-app="${escape(app.name)}">Retry</button>` : "")) : ""}${
     app.revision ? release("Live", "good", `<span class="change">${deployHtml(live, app.image)}${sha}</span>`, app.deployed_at) : ""}</ul>`
     : '<p class="muted">Not deployed</p>');
 

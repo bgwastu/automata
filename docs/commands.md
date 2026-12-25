@@ -33,6 +33,12 @@ Automata installs signed releases on its own unless `self_update: false` is set.
 
 `/var/lib/automata` holds `state.json`, `operations.sqlite` with deployment, job and activity history, and `monitoring.sqlite`. To copy a database, use SQLite's backup command or stop Automata first.
 
+## Upgrade from 0.20
+
+- Remove `GITHUB_WEBHOOK_SECRET` from the root `env` **before** you upgrade, or the sync stops until you do. Then delete the webhooks on GitHub and any Access bypass for `/hooks/github`. New commits are found within 10 seconds without them.
+- Images with a named tag other than `latest`, such as `main` or `stable`, are now followed. Use a tag with a number or a digest to hold one.
+- `image_check` runs every minute by default. It no longer downloads anything to look.
+
 ## Upgrade from 0.19
 
 Run the new version's `automata check` on your infra repo before the server gets it. The GitHub action does that once the release is out. Running apps are not redeployed by the upgrade, and an app whose file no longer loads keeps running as it is.

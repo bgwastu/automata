@@ -41,7 +41,7 @@ ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@server
 
 Push the folder to a GitHub repo, set `INFRA_REPO=owner/repo` in `/etc/automata/env`, and restart Automata. Add `#branch` to watch a branch other than `main`. For private repos, set `GITHUB_TOKEN` to a fine-grained token that can read their contents.
 
-Automata looks for new commits every 30 seconds. To start a deploy the moment you push, [add a webhook](configuration.md#deploy-the-moment-you-push).
+Automata looks for new commits every 10 seconds, so a push deploys on its own.
 
 ## Next
 

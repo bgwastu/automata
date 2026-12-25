@@ -64,6 +64,7 @@ function appState(sample, now) {
     name: sample.name,
     urls: Object.keys(sample.routes), route_access: sample.routes,
     revision: sample.commit?.slice(0, 7) || infraCommit.slice(0, 7), image: sample.image || null, containers, deployed_at: deployed,
+    can_retry: !!sample.failure, config: `apps/${sample.name}/automata.yml`,
     failed: sample.failure ? nextCommit : null, busy: sample.deploying ? "deploy" : null,
     deployment_phase: sample.deploying ? "running" : null,
     deployment_activity_at: sample.deploying ? now - 2 * minute : sample.failure ? now - 28 * minute : deployed,

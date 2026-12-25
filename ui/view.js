@@ -140,7 +140,17 @@ export function deployHtml(entry, fallback) {
 }
 export const deployIcon = (entry, fallback) => icon(deployed(entry, fallback).kind === "commit" ? "commit" : "box");
 
-/// A command to run on the server, with a button that copies it. The dashboard itself changes nothing.
+/// Restarting and retrying need sign-in, so an open dashboard and the demo have neither.
+export const canAct = (view) => ["access", "password"].includes(view.auth.mode);
+
+/// The app's config in GitHub's editor, where changes belong.
+export function editUrl(app, { infra }) {
+  const [repo, branch = "main"] = infra.repo.split("#");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+  return `https://github.com/${repo}/${app.config.endsWith(".yml") ? "edit" : "tree"}/${branch.split("/").map(encodeURIComponent).join("/")}/${app.config}`;
+}
+
+/// A command to run on the server, with a button that copies it.
 export const command = (text) => `<span class="command"><code>${escape(text)}</code><button type="button" class="copy" data-copy="${
   escape(text)}" aria-label="Copy ${escape(text)}" title="Copy">${icon("copy")}</button></span>`;
 
@@ -172,6 +182,7 @@ export function appStatus(app, runtimeError) {
 /// its latest change or a task failed. Blue: something is happening right now, which outranks both.
 export function appState(app, view) {
   const status = appStatus(app, view.runtime_error);
+  if (app.busy?.startsWith("restart")) return { tone: "busy", label: "Restarting" };
   if (app.deployment_phase) return { tone: "busy", label: app.deployment_phase === "queued" ? "Deploy queued" : "Deploying" };
   if (status.tone === "bad") return status;
   const issues = view.issues.filter((issue) => issue.app === app.name);

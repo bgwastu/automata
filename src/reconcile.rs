@@ -16,8 +16,10 @@ use crate::tunnel::{self, Route};
 use crate::{git, history, selfupdate};
 
 pub const NETWORK: &str = "automata";
-/// How often to check the infra repo and app branches.
+/// How often to compare the host with the infra repo in full.
 const INTERVAL: Duration = Duration::from_secs(30);
+/// How often to ask GitHub for new commits in between, which is one small request per branch.
+const WATCH: Duration = Duration::from_secs(10);
 
 /// Where one pass over the infra repo left the host.
 #[derive(Debug, PartialEq)]
@@ -70,6 +72,38 @@ pub async fn run(ctx: Arc<Ctx>) {
         tokio::select! {
             _ = ctx.wake.notified() => {}
             _ = tokio::time::sleep(INTERVAL) => {}
+        }
+    }
+}
+
+/// Start a pass as soon as a watched branch moves.
+pub async fn watch_commits(ctx: Arc<Ctx>) {
+    loop {
+        tokio::time::sleep(WATCH).await;
+        let mut branches = BTreeSet::new();
+        if !local(&ctx.env.infra) {
+            let (repo, branch) = ctx.env.infra.split_once('#').unwrap_or((&ctx.env.infra, "main"));
+            branches.insert((repo.to_string(), branch.to_string()));
+        }
+        for app in ctx.config().iter().flat_map(|c| &c.apps) {
+            if let Some(source) = app.source.as_ref().filter(|s| s.commit.is_none()) {
+                branches.insert((source.github.clone(), source.branch.clone()));
+            }
+        }
+        let asked = branches.iter().map(|(repo, branch)| git::head(&ctx, repo, branch));
+        let heads = futures::future::join_all(asked).await;
+        let mut moved = false;
+        {
+            let mut known = ctx.heads.lock().unwrap();
+            for ((repo, branch), head) in branches.iter().zip(heads) {
+                // The next full pass reports a branch that cannot be read.
+                let Ok(head) = head else { continue };
+                let before = known.insert(format!("{repo}#{branch}"), head.clone());
+                moved |= before.is_some_and(|before| before != head);
+            }
+        }
+        if moved {
+            ctx.reconcile();
         }
     }
 }
@@ -227,9 +261,11 @@ async fn once(ctx: &Arc<Ctx>) -> Pass {
     }
     let containers = docker::containers().await.ok();
     let mut pending = false;
-    for app in &config.apps {
+    // All at once, so one slow answer does not hold up the others.
+    let targets = futures::future::join_all(config.apps.iter().map(|app| target(ctx, app, commit.clone()))).await;
+    for (app, target) in config.apps.iter().zip(targets) {
         let held = held.iter().find(|(name, _)| *name == app.name).map(|(_, why)| why);
-        let target = match target(ctx, app, commit.clone()).await {
+        let target = match target {
             Ok(t) => {
                 let mut problems = ctx.problems.lock().unwrap();
                 match held {
@@ -444,10 +480,15 @@ async fn prune_infra(ctx: &Ctx, current: Option<&str>, last: Option<&str>) {
     }
 }
 
+/// Whether the infra repo is a folder on this host.
+fn local(spec: &str) -> bool {
+    spec.starts_with(['/', '.'])
+}
+
 /// Fetch the infra repo, or use it in place when it is a local folder.
 async fn sync_infra(ctx: &Ctx) -> Result<(PathBuf, Option<String>)> {
     let spec = &ctx.env.infra;
-    if spec.starts_with('/') || spec.starts_with('.') {
+    if local(spec) {
         return Ok((PathBuf::from(spec), None));
     }
     let (repo, branch) = spec.split_once('#').unwrap_or((spec, "main"));
@@ -516,8 +557,10 @@ fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
 }
 
 fn jobs(ctx: &Ctx, config: &Config) -> Vec<(Job, String, bool)> {
-    let mut jobs =
-        vec![(Job::Images, config.image_check.clone(), false), (Job::SelfUpdate, "17 */6 * * *".into(), false)];
+    let mut jobs = vec![(Job::SelfUpdate, "17 */6 * * *".into(), false)];
+    if let Some(c) = &config.image_check {
+        jobs.push((Job::Images, c.clone(), false));
+    }
     if let Some(c) = &config.cleanup {
         jobs.push((Job::Cleanup, c.clone(), false));
     }
@@ -584,44 +627,42 @@ pub async fn job(ctx: &Ctx, job: Job) {
     }
 }
 
-/// Look for new `:latest` images. Checks do not overlap; one asked for meanwhile runs after.
+/// Look for new versions of followed images. A check that is still running is enough.
 pub async fn check_images(ctx: &Ctx) {
-    use std::sync::atomic::Ordering;
-    let Ok(_only) = ctx.image_check.try_lock() else {
-        ctx.image_check_again.store(true, Ordering::Relaxed);
-        return;
-    };
-    loop {
-        ctx.image_check_again.store(false, Ordering::Relaxed);
-        let Some(config) = ctx.config() else { return };
-        for app in &config.apps {
-            if ctx.app(&app.name, |s| s.current.is_none()) || ctx.busy(&app.name).is_some() {
-                continue;
-            }
-            // Looking is quiet. Only an app with something new shows up as busy.
-            let result = match crate::images::outdated(ctx, &app.name).await {
-                Ok(true) => ctx.queue(&app.name, "image update", crate::images::update(ctx, &app.name)).await,
-                Ok(false) => Ok(()),
-                Err(error) => Err(error),
-            };
-            let outcome = crate::ctx::Outcome {
-                at: now_ms(),
-                ok: result.is_ok(),
-                message: result.err().map(|error| format!("{error:#}")),
-            };
-            // A failed update has already said more than this check can.
-            let news = ctx.app(&app.name, |s| match &s.images {
-                Some(last) if outcome.ok => !last.ok && s.bad_images.is_empty(),
-                Some(last) => last.message != outcome.message,
-                None => true,
-            });
-            if news {
-                ctx.app(&app.name, |s| s.images = Some(outcome));
-                ctx.save().await;
-            }
-        }
-        if !ctx.image_check_again.load(Ordering::Relaxed) {
-            return;
+    use futures::StreamExt;
+    let Ok(_only) = ctx.image_check.try_lock() else { return };
+    let Some(config) = ctx.config() else { return };
+    let names = config.apps.iter().map(|app| app.name.clone());
+    let ready: Vec<String> = names.filter(|n| ctx.app(n, |s| s.current.is_some()) && ctx.busy(n).is_none()).collect();
+    // Looking is quiet, and several at a time. Only an app with something new shows up as busy.
+    let looked = futures::stream::iter(ready)
+        .map(|name| async move {
+            let looked = crate::images::outdated(ctx, &name).await;
+            (name, looked)
+        })
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await;
+    for (name, looked) in &looked {
+        let result = match looked {
+            Ok(true) => ctx.queue(name, "image update", crate::images::update(ctx, name)).await,
+            Ok(false) => Ok(()),
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        };
+        let outcome = crate::ctx::Outcome {
+            at: now_ms(),
+            ok: result.is_ok(),
+            message: result.err().map(|error| format!("{error:#}")),
+        };
+        // A failed update has already said more than this check can.
+        let news = ctx.app(name, |s| match &s.images {
+            Some(last) if outcome.ok => !last.ok && s.bad_images.is_empty(),
+            Some(last) => last.message != outcome.message,
+            None => true,
+        });
+        if news {
+            ctx.app(name, |s| s.images = Some(outcome));
+            ctx.save().await;
         }
     }
 }
@@ -700,6 +741,118 @@ mod tests {
         assert!(ctx.app("web", |app| app.current.is_some()));
         drop(ctx);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a registry and deploys real containers"]
+    async fn a_broken_image_is_replaced_and_does_not_block_later_deploys() {
+        let id = std::process::id();
+        let name = format!("automata-image-{id}");
+        let root = std::env::temp_dir().join(&name);
+        let app = root.join("apps").join(&name);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        let store = format!("{name}-registry");
+        let sh = async |args: &[&str]| docker::output(docker(args)).await.unwrap().trim().to_string();
+        sh(&["run", "-d", "--name", &store, "-p", "127.0.0.1::5000", "registry:2"]).await;
+        let address = sh(&["port", &store, "5000"]).await;
+        let image = format!("{}/app:main", address.lines().next().unwrap());
+        let publish = async |command: &str| {
+            std::fs::write(
+                root.join("build/Dockerfile"),
+                format!("FROM alpine:3\nSTOPSIGNAL SIGKILL\nCMD {command}\n"),
+            )
+            .unwrap();
+            let folder = root.join("build").display().to_string();
+            sh(&["build", "-q", "-t", &image, &folder]).await;
+            let mut tries = 0;
+            while docker::output(docker(["push", "-q", &image])).await.is_err() {
+                tries += 1;
+                assert!(tries < 20, "the registry starts");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            // Only the registry has it, as on a server that did not build it.
+            sh(&["rmi", &image]).await;
+        };
+        std::fs::write(root.join("automata.yml"), "dashboard: {auth: open}\n").unwrap();
+        let configure = |value: &str| {
+            std::fs::write(app.join("automata.yml"), format!("image: {image}\nenv: {{A: '{value}'}}\n")).unwrap();
+        };
+        let had_network = docker::output(docker(["network", "inspect", NETWORK])).await.is_ok();
+        let ctx = Ctx::new(config::Env {
+            data: root.join("state"),
+            infra: root.display().to_string(),
+            github_token: None,
+            port: 8080,
+            release_repo: String::new(),
+        })
+        .unwrap();
+        let runs = async |command: &str| {
+            let filter = format!("label=com.docker.compose.project={name}");
+            sh(&["ps", "--no-trunc", "--filter", &filter, "--format", "{{.Command}}"]).await.contains(command)
+        };
+        let kinds = || history::list(&ctx, &name).iter().map(|d| (d.kind, d.error.is_some())).collect::<Vec<_>>();
+        let bad = || ctx.app(&name, |s| s.bad_images.len());
+
+        let result = std::panic::AssertUnwindSafe(async {
+            publish(r#"["sleep", "1001"]"#).await;
+            configure("one");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            check_images(&ctx).await;
+            assert_eq!(kinds().len(), 1, "nothing new");
+
+            // A moving tag is followed, whatever it is called.
+            publish(r#"["sleep", "1002"]"#).await;
+            check_images(&ctx).await;
+            assert!(runs("1002").await && matches!(kinds()[0], (history::Kind::ImageUpdate, false)));
+
+            publish(r#"["false"]"#).await;
+            check_images(&ctx).await;
+            assert!(runs("1002").await && matches!(kinds()[0], (history::Kind::ImageUpdate, true)));
+            assert_eq!(bad(), 1);
+            check_images(&ctx).await;
+            assert_eq!(kinds().len(), 3, "the broken image is not tried every minute");
+
+            // An unrelated change deploys with the image that works. Only then is the other tried again.
+            configure("two");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            assert!(runs("1002").await && matches!(kinds()[0], (history::Kind::Deploy, false)));
+
+            // A deploy takes a newer image along, in one restart.
+            publish(r#"["sleep", "1003"]"#).await;
+            configure("three");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            assert!(runs("1003").await && matches!(kinds()[0], (history::Kind::Deploy, false)));
+
+            // The newer image can also be why a deploy fails, which must not block the next one.
+            publish(r#"["false"]"#).await;
+            configure("four");
+            assert_eq!(settle(&ctx).await, Pass::Done(false));
+            assert!(runs("1003").await && bad() == 1);
+            configure("five");
+            assert_eq!(settle(&ctx).await, Pass::Done(true), "{:?}", ctx.app(&name, |s| s.error.clone()));
+            assert!(runs("1003").await);
+        });
+        let result = futures::FutureExt::catch_unwind(result).await;
+
+        let filter = format!("label=com.docker.compose.project={name}");
+        let mut remove = vec!["rm".to_string(), "-f".into(), "-v".into(), store.clone()];
+        remove.extend(sh(&["ps", "-aq", "--filter", &filter]).await.split_whitespace().map(String::from));
+        let kept: BTreeSet<_> = history::list(&ctx, &name).into_iter().flat_map(|d| d.images.into_values()).collect();
+        let keys: Vec<_> = kept.iter().map(|image| history::image_key(image).unwrap()).collect();
+        remove.extend(keys.iter().map(|key| format!("automata-retained-{key}")));
+        let _ = docker::output(docker(remove)).await;
+        for image in keys.iter().map(|key| format!("automata-retained:{key}")).chain([image.clone()]) {
+            let _ = docker::output(docker(["rmi", "-f", &image])).await;
+        }
+        let _ = docker::output(docker(["network", "rm", &format!("{name}_default")])).await;
+        if !had_network {
+            let _ = docker::output(docker(["network", "rm", NETWORK])).await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// Run passes until nothing is left in flight, as the service loop does.

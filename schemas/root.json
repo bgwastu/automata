@@ -69,12 +69,15 @@
       "$ref": "#/$defs/RawRootEnv"
     },
     "image_check": {
-      "description": "Cron schedule for new `:latest` images. Defaults to hourly.",
-      "type": [
-        "string",
-        "null"
-      ],
-      "default": null
+      "description": "Cron schedule for new versions of images with a moving tag, such as `latest` or `main`, or\n`false`. Defaults to every minute.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSchedule"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "self_update": {
       "description": "Install new releases automatically. Defaults to `true`.",
@@ -253,13 +256,6 @@
         },
         "DASHBOARD_PASSWORD": {
           "description": "Password for `dashboard.auth: password`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "GITHUB_WEBHOOK_SECRET": {
-          "description": "Secret of the GitHub webhook that reports pushes to `/hooks/github`.",
           "type": [
             "string",
             "null"

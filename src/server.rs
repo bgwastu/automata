@@ -46,11 +46,12 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/monitoring", get(monitoring))
         .route("/api/events", get(events))
         .merge(app_reads())
+        // The only two things the dashboard can do. Neither changes what should run.
+        .route("/api/apps/{name}/restart", post(restart))
+        .route("/api/apps/{name}/retry", post(retry))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
-        // GitHub signs what it sends, and cannot sign in.
-        .route("/hooks/github", post(github_hook))
         .route(
             "/favicon.png",
             get(|| async { asset("image/png", include_bytes!("../ui/automata-icon.png").as_slice()) }),
@@ -101,6 +102,10 @@ fn asset(kind: &'static str, body: impl IntoResponse) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
+/// Who is signed in, from the Cloudflare Access token. `None` with a password.
+#[derive(Clone)]
+struct User(Option<String>);
+
 /// `dashboard.auth` picks exactly one lock, and a lock that cannot be checked keeps the door shut:
 ///
 /// - `access`: every request needs a token from the Cloudflare Access application covering the
@@ -108,8 +113,9 @@ fn asset(kind: &'static str, body: impl IntoResponse) -> Response {
 /// - `password`: everything but the login page needs a session from DASHBOARD_PASSWORD.
 /// - `open`: anyone who can reach the dashboard. Only on purpose.
 ///
-/// Signing out needs a header a cross-site form cannot send.
-async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
+/// Every change needs a header that another website cannot make a browser send, and a dashboard
+/// that is open to anyone accepts none.
+async fn auth(State(ctx): Ctxt, mut req: Request, next: Next) -> Response {
     // Until the infra repo is read there is no way to know what is required.
     let Some(config) = ctx.config() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "starting, the infra repo is not loaded yet").into_response();
@@ -119,8 +125,8 @@ async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
     let api = path.starts_with("/api/") || req.method() != Method::GET;
-    match config.dashboard.auth {
-        Auth::Open => {}
+    let user = match config.dashboard.auth {
+        Auth::Open => None,
         Auth::Password => {
             let password = config.secrets.password.as_deref().unwrap_or_default();
             if path != "/login" && !session::signed_in(req.headers(), password) {
@@ -129,6 +135,7 @@ async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
                 }
                 return Redirect::to("/login").into_response();
             }
+            None
         }
         Auth::Access => match ctx.access.mode() {
             access::Mode::On { team, aud } => {
@@ -138,14 +145,20 @@ async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
                         "This request did not come through Cloudflare Access. Open the dashboard at its domain to sign in.",
                     );
                 };
-                if let Err(e) = access::verify(&ctx, &team, &aud, token).await {
-                    tracing::warn!("cloudflare access token from {} rejected: {e:#}", session::client(req.headers()));
-                    return denied(
-                        api,
-                        &format!(
-                            "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
-                        ),
-                    );
+                match access::verify(&ctx, &team, &aud, token).await {
+                    Ok(user) => Some(user),
+                    Err(e) => {
+                        tracing::warn!(
+                            "cloudflare access token from {} rejected: {e:#}",
+                            session::client(req.headers())
+                        );
+                        return denied(
+                            api,
+                            &format!(
+                                "Cloudflare Access did not sign you in for this dashboard ({e}). Open the dashboard again to sign in."
+                            ),
+                        );
+                    }
                 }
             }
             mode => {
@@ -164,10 +177,16 @@ async fn auth(State(ctx): Ctxt, req: Request, next: Next) -> Response {
                 return page(StatusCode::SERVICE_UNAVAILABLE, api, "Not available", &why);
             }
         },
+    };
+    if req.method() != Method::GET && req.method() != Method::HEAD && path != "/login" {
+        if !req.headers().contains_key("x-automata") {
+            return (StatusCode::FORBIDDEN, "this request did not come from the dashboard").into_response();
+        }
+        if config.dashboard.auth == Auth::Open && path != "/logout" {
+            return (StatusCode::FORBIDDEN, "turn on dashboard sign-in to use this").into_response();
+        }
     }
-    if path == "/logout" && req.method() == Method::POST && !req.headers().contains_key("x-automata") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    req.extensions_mut().insert(User(user));
     next.run(req).await
 }
 
@@ -265,6 +284,9 @@ struct AppView {
     jobs: usize,
     history_head: Option<String>,
     rollback_hold: bool,
+    can_retry: bool,
+    /// The app's `automata.yml` in the infra repo, or its folder when it has none.
+    config: String,
 }
 
 #[derive(Serialize)]
@@ -383,6 +405,11 @@ async fn state(State(ctx): Ctxt) -> Json<Value> {
             jobs: app.jobs.len(),
             history_head: history.first().map(|d| d.id.clone()),
             rollback_hold: s.rollback_hold,
+            can_retry: can_retry(s),
+            config: match app.dir.join("automata.yml").is_file() {
+                true => format!("apps/{}/automata.yml", app.name),
+                false => format!("apps/{}", app.name),
+            },
             }
         }));
     }
@@ -465,40 +492,6 @@ async fn notify_test(State(ctx): Ctxt) -> Response {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     }
-}
-
-/// What GitHub reports: a push syncs now, and a new package or finished workflow looks for new
-/// images. Only the timing comes from the request, so nothing in it needs to be trusted.
-async fn github_hook(State(ctx): Ctxt, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let Some(secret) = ctx.config().and_then(|c| c.secrets.webhook.clone()) else {
-        return (StatusCode::NOT_FOUND, "set env.GITHUB_WEBHOOK_SECRET in the root automata.yml").into_response();
-    };
-    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or_default();
-    if !signed(&secret, &body, text("x-hub-signature-256")) {
-        return (StatusCode::UNAUTHORIZED, "the signature does not match GITHUB_WEBHOOK_SECRET").into_response();
-    }
-    match text("x-github-event") {
-        "push" => ctx.reconcile(),
-        "registry_package" | "package" => look_for_images(&ctx),
-        "workflow_run" if serde_json::from_slice::<Value>(&body).is_ok_and(|b| b["action"] == "completed") => {
-            look_for_images(&ctx);
-        }
-        _ => {}
-    }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-fn look_for_images(ctx: &Arc<Ctx>) {
-    let ctx = ctx.clone();
-    tokio::spawn(async move { crate::reconcile::check_images(&ctx).await });
-}
-
-fn signed(secret: &str, body: &[u8], signature: &str) -> bool {
-    use hmac::Mac;
-    let Some(signature) = signature.strip_prefix("sha256=").and_then(|hex| hex::decode(hex).ok()) else { return false };
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
-    mac.update(body);
-    mac.verify_slice(&signature).is_ok()
 }
 
 /// A "change" event whenever anything the dashboard shows may have changed, at most four a second.
@@ -685,6 +678,52 @@ struct ActionQuery {
     deployment: Option<String>,
 }
 
+/// Note who did something, in the service log and the app's activity.
+fn record_use(ctx: &Ctx, name: &str, kind: &'static str, user: Option<String>) {
+    let user = user.unwrap_or_else(|| "someone with the password".into());
+    tracing::info!("{name}: {kind} from the dashboard by {user}");
+    let outcome = Outcome { at: crate::ctx::now_ms(), ok: true, message: Some(format!("by {user}")) };
+    backup::record_activity(ctx, name, kind, &outcome);
+}
+
+async fn restart(State(ctx): Ctxt, Path(name): Path<String>, user: axum::Extension<User>) -> Response {
+    let query = ActionQuery { snapshot: None, deployment: None };
+    let response = action(State(ctx.clone()), Path((name.clone(), "restart".into())), Query(query)).await;
+    if response.status().is_success() {
+        record_use(&ctx, &name, "restart", user.0.0);
+    }
+    response
+}
+
+/// Try a failed deploy or image update again.
+async fn retry(State(ctx): Ctxt, Path(name): Path<String>, user: axum::Extension<User>) -> Response {
+    let known = ctx.config().is_some_and(|c| c.apps.iter().any(|a| a.name == name));
+    if !known {
+        return (StatusCode::NOT_FOUND, "no such app").into_response();
+    }
+    if !ctx.app(&name, |s| can_retry(s)) {
+        return (StatusCode::CONFLICT, "nothing to retry").into_response();
+    }
+    ctx.app(&name, |s| {
+        s.failed = None;
+        s.retry = None;
+        s.error = None;
+        s.bad_images.clear();
+        s.images = None;
+    });
+    ctx.registry.lock().unwrap().forget(&name);
+    ctx.save().await;
+    record_use(&ctx, &name, "retry", user.0.0);
+    ctx.reconcile();
+    let images = ctx.clone();
+    tokio::spawn(async move { crate::reconcile::check_images(&images).await });
+    StatusCode::ACCEPTED.into_response()
+}
+
+fn can_retry(state: &crate::ctx::AppState) -> bool {
+    !state.rollback_hold && (state.failed.is_some() || !state.bad_images.is_empty())
+}
+
 /// Start a task in the background. Its output shows up on the task stream.
 async fn action(
     State(ctx): Ctxt,
@@ -827,7 +866,6 @@ mod tests {
             (Method::GET, "/api/sync/preview"),
             (Method::POST, "/api/sync"),
             (Method::POST, "/api/notify/test"),
-            (Method::POST, "/api/apps/sample/restart"),
             (Method::POST, "/api/apps/sample/backup"),
             (Method::POST, "/api/apps/sample/restore?snapshot=example"),
             (Method::POST, "/api/apps/sample/test-restore?snapshot=example"),
@@ -841,9 +879,43 @@ mod tests {
         ] {
             let response =
                 web.request(method, format!("{origin}{path}")).header("x-automata", "1").send().await.unwrap();
-            assert!(matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{path}");
+            let refused = [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED, StatusCode::FORBIDDEN];
+            assert!(refused.contains(&response.status()), "{path}");
         }
         assert_eq!(ctx.infra.lock().unwrap().requested, 0);
+
+        // The two actions need sign-in, and a header no other website can send.
+        let act = async |path: &str, header: bool| {
+            let mut request = web.post(format!("{origin}/api/apps/{path}"));
+            if header {
+                request = request.header("x-automata", "1");
+            }
+            request.send().await.unwrap()
+        };
+        assert!(act("sample/retry", true).await.text().await.unwrap().contains("sign-in"));
+        let mut signed_in = (*ctx.config().unwrap()).clone();
+        signed_in.dashboard.auth = Auth::Password;
+        signed_in.secrets.password = Some("pw".into());
+        let open = ctx.config().unwrap();
+        *ctx.config.write().unwrap() = Some(Arc::new(signed_in));
+        assert_eq!(act("sample/retry", true).await.status(), StatusCode::UNAUTHORIZED);
+        session::init(ctx.data()).unwrap();
+        let web_in = |path: &str| {
+            let cookie = format!("{}={}", session::PLAIN_NAME, session::issue("pw"));
+            web.post(format!("{origin}/api/apps/{path}")).header("cookie", cookie)
+        };
+        for path in ["sample/backup", "sample/restore?snapshot=x", "sample/rollback?deployment=x", "sample/resume"] {
+            let status = web_in(path).header("x-automata", "1").send().await.unwrap().status();
+            assert!(matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED), "{path}: {status}");
+        }
+        assert_eq!(web_in("sample/retry").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let retry = async || web_in("sample/retry").header("x-automata", "1").send().await.unwrap().status();
+        assert_eq!(retry().await, StatusCode::CONFLICT, "nothing failed");
+        ctx.app("sample", |s| s.failed = Some("rev".into()));
+        assert_eq!(retry().await, StatusCode::ACCEPTED);
+        assert!(ctx.app("sample", |s| s.failed.is_none()));
+        assert_eq!(ctx.operations.activity("sample").unwrap().len(), 1);
+        *ctx.config.write().unwrap() = Some(open);
 
         let socket = ctx.data().join("operator.sock");
         drop(operator_listener(&socket).await.unwrap());
@@ -881,47 +953,6 @@ mod tests {
 
         operator_task.abort();
         web_task.abort();
-    }
-
-    #[tokio::test]
-    async fn github_hooks_need_a_signature_and_sync() {
-        // The example in GitHub's documentation.
-        let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
-        assert!(signed("It's a Secret to Everybody", b"Hello, World!", signature));
-        assert!(!signed("It's a Secret to Everybody", b"Hello, World.", signature));
-        assert!(!signed("another", b"Hello, World!", signature) && !signed("another", b"", ""));
-
-        let dir = TestDir(std::env::temp_dir().join(format!("automata-hook-{}", std::process::id())));
-        fs::create_dir(&dir.0).unwrap();
-        // The dashboard itself is locked: no Access application covers it.
-        fs::write(dir.0.join("automata.yml"), "dashboard: a.example.com\n").unwrap();
-        let ctx = Ctx::new(Env {
-            data: dir.0.join("data"),
-            infra: dir.0.display().to_string(),
-            port: 0,
-            github_token: None,
-            release_repo: String::new(),
-        })
-        .unwrap();
-        let mut config = config::load(&dir.0).unwrap();
-        *ctx.config.write().unwrap() = Some(Arc::new(config.clone()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let app = router(ctx.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let send = |signature: &'static str| {
-            let request = client.post(format!("{origin}/hooks/github")).header("x-github-event", "push");
-            request.header("x-hub-signature-256", signature).body("Hello, World!").send()
-        };
-        assert_eq!(send(signature).await.unwrap().status(), StatusCode::NOT_FOUND, "off without a secret");
-        config.secrets.webhook = Some("It's a Secret to Everybody".into());
-        *ctx.config.write().unwrap() = Some(Arc::new(config));
-        assert_eq!(send("sha256=00").await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(send(signature).await.unwrap().status(), StatusCode::NO_CONTENT);
-        tokio::time::timeout(Duration::from_secs(1), ctx.wake.notified()).await.expect("the push wakes the sync");
-        assert_eq!(client.get(format!("{origin}/api/state")).send().await.unwrap().status(), 503);
-        server.abort();
     }
 
     /// Every key path in a response. Maps keyed by service or host names count as one key.

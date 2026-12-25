@@ -77,6 +77,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     let current = ctx.app(name, |s| s.current.clone());
     let prior = history::active(ctx, name).filter(|d| d.release.is_some());
     let mut touched = false;
+    let mut attempted = None;
     let result = async {
         ctx.log(name, format!("deploying {}", target.rev));
         let release = prepare(ctx, app, target, &dir, false).await?;
@@ -86,6 +87,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
         pending.release = Some(release.clone());
         history::begin(ctx, name, &pending).await?;
         touched = true;
+        attempted = Some(release.clone());
         start(ctx, name, compose(name, &release, SWITCH)?).await?;
         settled(ctx, name).await?;
         Ok::<_, anyhow::Error>(release)
@@ -102,6 +104,7 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
                 s.error = None;
                 s.bad_images.clear();
             });
+            ctx.registry.lock().unwrap().forget(name);
             ctx.log(name, "deployed");
             history::finish(ctx, name, entry, Some(release), true).await;
         }
@@ -111,7 +114,12 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
             if let Some(cur) = current.filter(|_| touched) {
                 ctx.log(name, format!("restoring {}", cur.rev));
                 let restored = match prior {
-                    Some(prior) => history::start(ctx, name, &prior).await,
+                    Some(prior) => {
+                        if let Some(release) = &attempted {
+                            crate::images::suspect(ctx, name, release, &prior).await;
+                        }
+                        history::start(ctx, name, &prior).await
+                    }
                     None => match compose(name, &cur, UP) {
                         Ok(cmd) => start(ctx, name, cmd).await,
                         Err(error) => Err(error),
@@ -142,13 +150,14 @@ pub async fn deploy(ctx: &Ctx, app: &App, target: &Target) {
     }
 }
 
-/// Build the release's images and pull the ones `up` would: those that are absent, and those
-/// whose `pull_policy` is `always`. Other `:latest` images wait for the scheduled image check.
+/// Build the release's images and pull the ones it needs: those that are absent, those whose
+/// `pull_policy` is `always`, and those with a moving tag that has moved.
 async fn fetch(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
     docker::must(compose(name, release, &["build"])?, |l| ctx.log(name, l)).await?;
     let resolved: Value =
         serde_json::from_str(&docker::output(compose(name, release, &["config", "--format", "json"])?).await?)?;
     let mut pull = Vec::new();
+    let mut here = Vec::new();
     for (service, definition) in resolved["services"].as_object().into_iter().flatten() {
         let Some(image) = definition["image"].as_str() else { continue };
         let policy = definition["pull_policy"].as_str().unwrap_or_default();
@@ -157,8 +166,13 @@ async fn fetch(ctx: &Ctx, name: &str, release: &Release) -> Result<()> {
         }
         if policy == "always" || docker::output(docker(["image", "inspect", "-f", "{{.Id}}", image])).await.is_err() {
             pull.push(service.as_str());
+        } else {
+            here.push((service.as_str(), image));
         }
     }
+    // Taking the newest version now saves a second restart when the image check finds it.
+    let stale = crate::images::stale(ctx, name, &here).await;
+    pull.extend(stale.iter().map(String::as_str));
     if pull.is_empty() {
         return Ok(());
     }

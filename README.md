@@ -43,13 +43,13 @@ backup: true
 
 ## Features
 
-- Deploys on push, follows `:latest` images, and puts the previous release back when a new one does not stay up.
+- Deploys on push, follows image tags such as `:latest` and `:main`, and puts the previous release back when a new one does not stay up.
 - Recreates containers, DNS records and tunnel routes that someone removed by hand.
 - Publishes hostnames through a Cloudflare Tunnel, with no open ports, and puts Cloudflare Access in front of them.
 - Backs up volumes to Cloudflare R2, encrypted, and test-restores the newest backup every week.
 - Checks each pull request, and lists what merging it would redeploy, remove or publish.
 
-The dashboard is read-only. Changes go through Git or the [`automata` command](docs/commands.md). A webhook tells you when something fails.
+The dashboard shows what runs. It can restart an app or retry a failed deploy, and links to GitHub to edit the config. Everything else goes through Git or the [`automata` command](docs/commands.md). A message to Slack or Discord tells you when something fails.
 
 ## Before you use it
 
