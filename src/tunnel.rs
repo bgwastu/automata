@@ -348,17 +348,17 @@ fn remember(ctx: &Ctx, zone: &str, id: &str, name: &str) {
 
 static ZONES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-async fn zone_of_opt(api: &Api<'_>, hostname: &str) -> Result<Option<String>> {
+async fn zone_of_opt(api: &Api<'_>, hostname: &str) -> Result<Option<(String, String)>> {
     let parts: Vec<&str> = hostname.trim_start_matches("*.").split('.').collect();
     for i in 0..parts.len().saturating_sub(1) {
         let candidate = parts[i..].join(".");
         if let Some(z) = ZONES.lock().unwrap().get_or_insert_default().get(&candidate) {
-            return Ok(Some(z.clone()));
+            return Ok(Some((z.clone(), candidate)));
         }
         let found: Vec<Id> = api.get(&format!("/zones?name={candidate}")).await?;
         if let Some(z) = found.into_iter().next() {
-            ZONES.lock().unwrap().get_or_insert_default().insert(candidate, z.id.clone());
-            return Ok(Some(z.id));
+            ZONES.lock().unwrap().get_or_insert_default().insert(candidate.clone(), z.id.clone());
+            return Ok(Some((z.id, candidate)));
         }
     }
     Ok(None)
@@ -367,10 +367,11 @@ async fn zone_of_opt(api: &Api<'_>, hostname: &str) -> Result<Option<String>> {
 async fn zone_of(api: &Api<'_>, hostname: &str) -> Result<String> {
     zone_of_opt(api, hostname)
         .await?
+        .map(|(id, _)| id)
         .with_context(|| format!("{hostname}: no Cloudflare zone for this domain in the account"))
 }
 
-/// Confirm that both the tunnel route and DNS record for `host` are gone.
+/// Confirm that both the tunnel route and DNS record (exact or wildcard) for `host` are gone.
 pub(crate) async fn route_and_dns_gone(ctx: &Ctx, api: &Api<'_>, account: &str, host: &str) -> Result<bool> {
     let (route_present, dns_present, tunnel) = ctx.state(|s| {
         let route_present = s
@@ -393,10 +394,27 @@ pub(crate) async fn route_and_dns_gone(ctx: &Ctx, api: &Api<'_>, account: &str, 
             return Ok(false);
         }
     }
-    if let Some(zone) = zone_of_opt(api, host).await? {
-        let found: Vec<Record> = api.get(&format!("/zones/{zone}/dns_records?name={host}")).await?;
-        if !found.is_empty() {
-            return Ok(false);
+    if let Some((zone, zone_name)) = zone_of_opt(api, host).await? {
+        let mut names = vec![host.to_string()];
+        let parts: Vec<&str> = host.trim_start_matches("*.").split('.').collect();
+        for i in 1..parts.len() {
+            let parent = parts[i..].join(".");
+            if parent.len() < zone_name.len() {
+                break;
+            }
+            let wildcard = format!("*.{parent}");
+            if wildcard != host {
+                names.push(wildcard);
+            }
+            if parent == zone_name {
+                break;
+            }
+        }
+        for name in names {
+            let found: Vec<Record> = api.get(&format!("/zones/{zone}/dns_records?name={name}")).await?;
+            if !found.is_empty() {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

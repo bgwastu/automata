@@ -512,8 +512,6 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
         } else if config.invalid.contains_key(&record.owner) {
             // The app keeps its running routes, and their protection, until its config is fixed.
             evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
-        } else if !config.invalid.is_empty() {
-            // An incomplete config read must never delete Access applications.
         } else if routes.iter().any(|route| overlaps(&route.hostname, host)) {
             evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
             plan.conflict(
@@ -525,6 +523,8 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
                 host,
                 "The Cloudflare account has changed. Restore the original account before retiring this route.",
             );
+        } else if !config.invalid.is_empty() {
+            // An incomplete config read must never delete Access applications.
         } else {
             let created_by_automata = record.imported_id.is_none()
                 && record.id.is_some()
@@ -762,36 +762,44 @@ async fn apply_step(
                 "refusing to delete an Access application Automata did not create"
             );
             let id = owned.id.as_deref().context("missing application ID")?;
-            ensure!(
-                crate::tunnel::route_and_dns_gone(ctx, api, &owned.account, host).await?,
-                "route or DNS record for {host} is still present"
-            );
-            let endpoint = format!("{path}/{id}");
-            match api.get::<Application>(&endpoint).await {
-                Ok(current) => {
-                    ensure!(current.id.as_deref() == Some(id), "application ID mismatch");
-                    ensure!(
-                        live_matches(host, &owned, &current),
-                        "Access application no longer matches ownership record"
-                    );
-                    if let Some(expected) = expected {
+            if !crate::tunnel::route_and_dns_gone(ctx, api, &owned.account, host).await? {
+                tracing::warn!(
+                    "keeping Cloudflare Access application for {host}: a route or DNS record is still present"
+                );
+                owned.retired = true;
+                persist(ctx, host, Some(owned.clone())).await?;
+                "access_retire"
+            } else {
+                let endpoint = format!("{path}/{id}");
+                match api.get::<Application>(&endpoint).await {
+                    Ok(current) => {
+                        ensure!(current.id.as_deref() == Some(id), "application ID mismatch");
                         ensure!(
-                            serde_json::to_value(expected)? == serde_json::to_value(&current)?,
-                            "Access changed after planning"
+                            live_matches(host, &owned, &current),
+                            "Access application no longer matches ownership record"
                         );
+                        if let Some(expected) = expected {
+                            ensure!(
+                                serde_json::to_value(expected)? == serde_json::to_value(&current)?,
+                                "Access changed after planning"
+                            );
+                        }
+                        match api.call::<Value>(Method::DELETE, &endpoint, None).await {
+                            Ok(_) => {}
+                            Err(error)
+                                if error
+                                    .downcast_ref::<ApiError>()
+                                    .is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
+                            Err(error) => return Err(error),
+                        }
                     }
-                    match api.call::<Value>(Method::DELETE, &endpoint, None).await {
-                        Ok(_) => {}
-                        Err(error)
-                            if error.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
-                        Err(error) => return Err(error),
-                    }
+                    Err(error)
+                        if error.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
-                Err(error) => return Err(error),
+                persist(ctx, host, None).await?;
+                "access_delete"
             }
-            persist(ctx, host, None).await?;
-            "access_delete"
         }
     };
     let outcome = Outcome { at: now_ms(), ok: true, message: Some(host.clone()) };
@@ -842,6 +850,7 @@ mod tests {
         deny_updates: bool,
         deny_dns_delete: bool,
         deny_app_delete: bool,
+        deny_tunnel_read: bool,
         tunnel: Option<Value>,
         dns: Vec<Value>,
     }
@@ -849,6 +858,7 @@ mod tests {
     async fn request(cloud: Arc<Mutex<Mock>>, request: Request) -> axum::response::Response {
         let method = request.method().clone();
         let path = request.uri().path().to_string();
+        let query = request.uri().query().map(str::to_string);
         let data = to_bytes(request.into_body(), 100_000).await.unwrap();
         let mut cloud = cloud.lock().unwrap();
         let ok = |result: Value| Json(json!({"success":true,"result":result})).into_response();
@@ -884,10 +894,24 @@ mod tests {
                 ok(json!({}))
             }
             (Method::GET, p) if p.ends_with("/configurations") => {
-                cloud.tunnel.clone().map(ok).unwrap_or_else(|| failed(StatusCode::NOT_FOUND))
+                if cloud.deny_tunnel_read {
+                    failed(StatusCode::INTERNAL_SERVER_ERROR)
+                } else {
+                    cloud.tunnel.clone().map(ok).unwrap_or_else(|| failed(StatusCode::NOT_FOUND))
+                }
             }
-            (Method::GET, "/zones") => ok(json!([{ "id": "zone" }])),
-            (Method::GET, "/zones/zone/dns_records") => ok(json!(cloud.dns)),
+            (Method::GET, "/zones") => {
+                let name = query.as_deref().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("name=")));
+                if name.is_none_or(|n| n == "example.com") { ok(json!([{ "id": "zone" }])) } else { ok(json!([])) }
+            }
+            (Method::GET, "/zones/zone/dns_records") => {
+                let name = query.as_deref().and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("name=")));
+                let records: Vec<_> = match name {
+                    Some(name) => cloud.dns.iter().filter(|r| r["name"].as_str() == Some(name)).cloned().collect(),
+                    None => cloud.dns.clone(),
+                };
+                ok(json!(records))
+            }
             (Method::POST | Method::PUT, p) if p.contains("/dns_records") => {
                 cloud.writes.push(method);
                 let mut record: Value = serde_json::from_slice(&data).unwrap();
@@ -1086,7 +1110,8 @@ mod tests {
         create.apply(&ctx, &created_cfg, Phase::BeforeRoutes).await.unwrap();
         assert_eq!(cloud.lock().unwrap().apps.len(), 1);
 
-        // 2. An incomplete config read (any invalid app) must delete nothing.
+        // 2. An incomplete config read (any invalid app) must delete nothing,
+        //    but must not suppress route-lost or account-changed conflicts.
         let mut invalid = created_cfg.clone();
         invalid.apps.clear();
         invalid.invalid.insert("other".into(), "bad yaml".into());
@@ -1095,7 +1120,20 @@ mod tests {
         blocked_by_invalid.apply(&ctx, &invalid, Phase::AfterRoutes).await.unwrap();
         assert_eq!(cloud.lock().unwrap().apps.len(), 1);
 
-        // 3. A still-live route or DNS record in Cloudflare blocks deletion.
+        let lost_access_with_invalid = plan(&ctx, &invalid, &routes).await;
+        assert!(lost_access_with_invalid.blocked(), "unrelated invalid app must not silence lost-access conflict");
+
+        let mut wrong_account_with_invalid = invalid.clone();
+        wrong_account_with_invalid.cloudflare_account = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        let account_conflict_with_invalid = plan(&ctx, &wrong_account_with_invalid, &[]).await;
+        assert!(
+            account_conflict_with_invalid.blocked(),
+            "unrelated invalid app must not silence account-changed conflict"
+        );
+
+        // 3. A failed API read returns an error (and keeps the record active to retry),
+        //    while a confirmed remaining route, DNS record (exact or wildcard), or differing
+        //    tunnel account retires the record and keeps the app without failing.
         let mut clean_remove = created_cfg.clone();
         clean_remove.apps.clear();
         ctx.state(|s| {
@@ -1107,19 +1145,87 @@ mod tests {
             });
             s.route_specs = Some(vec![]);
         });
+        cloud.lock().unwrap().deny_tunnel_read = true;
+        let mut api_err = plan(&ctx, &clean_remove, &[]).await;
+        assert!(api_err.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+        assert!(ctx.state(|s| s.managed_access[HOST].active()));
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+        cloud.lock().unwrap().deny_tunnel_read = false;
+
         cloud.lock().unwrap().tunnel = Some(
             json!({"config":{"ingress":[{"hostname":HOST,"service":"http://web:80"},{"service":"http_status:404"}]}}),
         );
         let mut still_routed = plan(&ctx, &clean_remove, &[]).await;
-        assert!(still_routed.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+        still_routed.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[HOST].active()));
         assert_eq!(cloud.lock().unwrap().apps.len(), 1);
 
+        // Re-activate ownership for wildcard DNS and tunnel-account checks.
+        ctx.state(|s| s.managed_access.get_mut(HOST).unwrap().retired = false);
         cloud.lock().unwrap().tunnel = Some(json!({"config":{"ingress":[{"service":"http_status:404"}]}}));
         cloud.lock().unwrap().dns =
-            vec![json!({"id":"dns","type":"CNAME","name":HOST,"content":"fixture.cfargotunnel.com"})];
-        let mut still_dns = plan(&ctx, &clean_remove, &[]).await;
-        assert!(still_dns.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+            vec![json!({"id":"dns","type":"CNAME","name":"*.example.com","content":"other.example.net"})];
+        let mut wildcard_dns = plan(&ctx, &clean_remove, &[]).await;
+        wildcard_dns.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[HOST].active()));
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "wildcard DNS keeps the Access app");
+
+        // Deeper wildcard DNS (*.b.example.com) for a.b.example.com also keeps the app.
+        let deep_host = "a.b.example.com";
+        ctx.state(|s| {
+            let mut deep = s.managed_access[HOST].clone();
+            deep.retired = false;
+            deep.name = format!("Automata {deep_host} 00112233445566778899aabb");
+            deep.policy.protect = vec!["/".into()];
+            deep.policy.public_paths.clear();
+            s.managed_access.insert(deep_host.into(), deep);
+        });
+        {
+            let mut cloud = cloud.lock().unwrap();
+            cloud.apps = vec![json!({
+                "id": ID,
+                "type": "self_hosted",
+                "name": format!("Automata {deep_host} 00112233445566778899aabb"),
+                "domain": deep_host,
+                "destinations": [{"type":"public","uri":deep_host,"overrides":[]}],
+                "app_launcher_visible": false,
+                "allowed_idps": [],
+                "allow_authenticate_via_warp": false,
+                "auto_redirect_to_identity": false,
+                "options_preflight_bypass": false,
+                "session_duration": "24h",
+                "policies": [cloud.policies[SHARED]]
+            })];
+            cloud.dns = vec![json!({"id":"dns","type":"CNAME","name":"*.b.example.com","content":"other.example.net"})];
+        }
+        let mut deep_wildcard = plan(&ctx, &clean_remove, &[]).await;
+        deep_wildcard.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[deep_host].active()));
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "deeper wildcard DNS keeps the Access app");
+
+        // Differing tunnel account also retires and keeps the app.
+        cloud.lock().unwrap().dns.clear();
+        ctx.state(|s| {
+            s.managed_access.get_mut(deep_host).unwrap().retired = false;
+            s.tunnel.as_mut().unwrap().account = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+        });
+        let mut diff_tunnel_acct = plan(&ctx, &clean_remove, &[]).await;
+        diff_tunnel_acct.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access[deep_host].active()));
         assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+        ctx.state(|s| {
+            s.managed_access.remove(deep_host);
+            s.tunnel.as_mut().unwrap().account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        });
+
+        // Restore HOST app in mock for steps 4 and 5.
+        {
+            let mut cloud = cloud.lock().unwrap();
+            cloud.apps.clear();
+        }
+        ctx.state(|s| s.managed_access.remove(HOST));
+        let mut recreate = plan(&ctx, &created_cfg, &routes).await;
+        recreate.apply(&ctx, &created_cfg, Phase::BeforeRoutes).await.unwrap();
 
         // 4. Changing the app in Cloudflare between plan and apply aborts deletion.
         cloud.lock().unwrap().dns.clear();
