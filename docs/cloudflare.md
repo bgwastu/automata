@@ -50,4 +50,4 @@ To take over an Access application that already exists, set its UUID as `applica
 
 Write `access: false`. Automata lets go of the Access application, which stays in Cloudflare and keeps protecting the hostname. Delete it there to make the hostname public.
 
-Deleting the `access` lines alone is an error that holds the app, so a slip in Git cannot expose it. Removing the whole route also leaves the Access application in Cloudflare.
+Deleting the `access` lines alone is an error that holds the app, so a slip in Git cannot expose it. Removing the whole route or app deletes the Access application Automata created once its route and DNS record are gone; applications adopted via `application_id` or modified in Cloudflare are kept.

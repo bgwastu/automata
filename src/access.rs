@@ -164,7 +164,7 @@ fn location_parts(location: &str) -> (&str, &str) {
     uri.split_once('/').unwrap_or((uri, ""))
 }
 
-fn overlaps(pattern: &str, host: &str) -> bool {
+pub(crate) fn overlaps(pattern: &str, host: &str) -> bool {
     let mut pattern = pattern.split('.');
     let mut host = host.split('.');
     loop {

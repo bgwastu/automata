@@ -348,20 +348,58 @@ fn remember(ctx: &Ctx, zone: &str, id: &str, name: &str) {
 
 static ZONES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-async fn zone_of(api: &Api<'_>, hostname: &str) -> Result<String> {
+async fn zone_of_opt(api: &Api<'_>, hostname: &str) -> Result<Option<String>> {
     let parts: Vec<&str> = hostname.trim_start_matches("*.").split('.').collect();
     for i in 0..parts.len().saturating_sub(1) {
         let candidate = parts[i..].join(".");
         if let Some(z) = ZONES.lock().unwrap().get_or_insert_default().get(&candidate) {
-            return Ok(z.clone());
+            return Ok(Some(z.clone()));
         }
         let found: Vec<Id> = api.get(&format!("/zones?name={candidate}")).await?;
         if let Some(z) = found.into_iter().next() {
             ZONES.lock().unwrap().get_or_insert_default().insert(candidate, z.id.clone());
-            return Ok(z.id);
+            return Ok(Some(z.id));
         }
     }
-    bail!("{hostname}: no Cloudflare zone for this domain in the account")
+    Ok(None)
+}
+
+async fn zone_of(api: &Api<'_>, hostname: &str) -> Result<String> {
+    zone_of_opt(api, hostname)
+        .await?
+        .with_context(|| format!("{hostname}: no Cloudflare zone for this domain in the account"))
+}
+
+/// Confirm that both the tunnel route and DNS record for `host` are gone.
+pub(crate) async fn route_and_dns_gone(ctx: &Ctx, api: &Api<'_>, account: &str, host: &str) -> Result<bool> {
+    let (route_present, dns_present, tunnel) = ctx.state(|s| {
+        let route_present = s
+            .route_specs
+            .as_ref()
+            .is_some_and(|specs| specs.iter().any(|r| crate::access::overlaps(&r.hostname, host)));
+        let dns_present = s.dns.iter().any(|d| crate::access::overlaps(&d.name, host));
+        (route_present, dns_present, s.tunnel.clone())
+    });
+    if route_present || dns_present {
+        return Ok(false);
+    }
+    if let Some(tunnel) = tunnel {
+        if tunnel.account != account {
+            return Ok(false);
+        }
+        let live: Value = api.get(&format!("/accounts/{account}/cfd_tunnel/{}/configurations", tunnel.id)).await?;
+        let ingress = live["config"]["ingress"].as_array().context("missing tunnel ingress")?;
+        if ingress.iter().any(|rule| rule["hostname"].as_str().is_some_and(|h| crate::access::overlaps(h, host))) {
+            return Ok(false);
+        }
+    }
+    if let Some(zone) = zone_of_opt(api, host).await? {
+        let found: Vec<Record> = api.get(&format!("/zones/{zone}/dns_records?name={host}")).await?;
+        if !found.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The backup bucket, signed with S3 credentials derived from the Cloudflare token.

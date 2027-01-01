@@ -95,6 +95,7 @@ enum Operation {
     Update,
     Recover,
     Retire,
+    Delete,
 }
 
 pub enum Phase {
@@ -511,6 +512,8 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
         } else if config.invalid.contains_key(&record.owner) {
             // The app keeps its running routes, and their protection, until its config is fixed.
             evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
+        } else if !config.invalid.is_empty() {
+            // An incomplete config read must never delete Access applications.
         } else if routes.iter().any(|route| overlaps(&route.hostname, host)) {
             evaluate(&mut plan, host, &record.owner, &record.policy, Some(record), &apps);
             plan.conflict(
@@ -523,7 +526,25 @@ pub async fn plan(ctx: &Ctx, config: &Config, routes: &[Route]) -> Plan {
                 "The Cloudflare account has changed. Restore the original account before retiring this route.",
             );
         } else {
-            plan.step(host, record.clone(), Operation::Retire, false);
+            let created_by_automata = record.imported_id.is_none()
+                && record.id.is_some()
+                && record.name.starts_with(&format!("Automata {host} "));
+            let live_app = record.id.as_ref().and_then(|id| apps.iter().find(|app| app.id.as_ref() == Some(id)));
+            match (created_by_automata, live_app) {
+                (true, Some(app)) if live_matches(host, record, app) => {
+                    plan.observed_apps.insert(host.into(), app.clone());
+                    plan.step(host, record.clone(), Operation::Delete, false);
+                }
+                (true, Some(_)) => {
+                    tracing::warn!(
+                        "keeping Cloudflare Access application for {host}: it no longer matches the ownership record"
+                    );
+                    plan.step(host, record.clone(), Operation::Retire, false);
+                }
+                _ => {
+                    plan.step(host, record.clone(), Operation::Retire, false);
+                }
+            }
         }
     }
     if config.dashboard.auth == Auth::Open && config.dashboard.domain.is_some() {
@@ -555,8 +576,10 @@ impl Plan {
         for step in &steps {
             let wanted = match phase {
                 Phase::RepairsOnly => step.repair,
-                Phase::BeforeRoutes => step.repair || (step.op != Operation::Retire && !self.held(&step.host)),
-                Phase::AfterRoutes => step.op == Operation::Retire,
+                Phase::BeforeRoutes => {
+                    step.repair || (!matches!(step.op, Operation::Retire | Operation::Delete) && !self.held(&step.host))
+                }
+                Phase::AfterRoutes => matches!(step.op, Operation::Retire | Operation::Delete),
             };
             if !wanted {
                 continue;
@@ -642,7 +665,7 @@ async fn apply_step(
     let mut owned = step.owned.clone();
     ensure!(safe_account(&owned.account), "invalid Cloudflare account ID");
     let path = format!("/accounts/{}/access/apps", owned.account);
-    if step.op != Operation::Retire {
+    if !matches!(step.op, Operation::Retire | Operation::Delete) {
         let apps = inventory_in_account(api, &owned.account).await?;
         let covers_host = |app: &Application| app.locations().any(|loc| overlaps(location_parts(loc).0, host));
         let covering: Vec<_> = apps.iter().filter(|app| covers_host(app)).collect();
@@ -733,6 +756,43 @@ async fn apply_step(
             persist(ctx, host, Some(owned.clone())).await?;
             "access_retire"
         }
+        Operation::Delete => {
+            ensure!(
+                owned.imported_id.is_none() && owned.name.starts_with(&format!("Automata {host} ")),
+                "refusing to delete an Access application Automata did not create"
+            );
+            let id = owned.id.as_deref().context("missing application ID")?;
+            ensure!(
+                crate::tunnel::route_and_dns_gone(ctx, api, &owned.account, host).await?,
+                "route or DNS record for {host} is still present"
+            );
+            let endpoint = format!("{path}/{id}");
+            match api.get::<Application>(&endpoint).await {
+                Ok(current) => {
+                    ensure!(current.id.as_deref() == Some(id), "application ID mismatch");
+                    ensure!(
+                        live_matches(host, &owned, &current),
+                        "Access application no longer matches ownership record"
+                    );
+                    if let Some(expected) = expected {
+                        ensure!(
+                            serde_json::to_value(expected)? == serde_json::to_value(&current)?,
+                            "Access changed after planning"
+                        );
+                    }
+                    match api.call::<Value>(Method::DELETE, &endpoint, None).await {
+                        Ok(_) => {}
+                        Err(error)
+                            if error.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) if error.downcast_ref::<ApiError>().is_some_and(|e| e.status == StatusCode::NOT_FOUND) => {}
+                Err(error) => return Err(error),
+            }
+            persist(ctx, host, None).await?;
+            "access_delete"
+        }
     };
     let outcome = Outcome { at: now_ms(), ok: true, message: Some(host.clone()) };
     if let Err(error) = ctx.operations.record_activity(&owned.owner, activity, &outcome) {
@@ -781,6 +841,7 @@ mod tests {
         lost_create_response: bool,
         deny_updates: bool,
         deny_dns_delete: bool,
+        deny_app_delete: bool,
         tunnel: Option<Value>,
         dns: Vec<Value>,
     }
@@ -834,10 +895,22 @@ mod tests {
                 cloud.dns = vec![record.clone()];
                 ok(record)
             }
+            (Method::DELETE, p) if p.contains("/access/apps/") => {
+                cloud.writes.push(Method::DELETE);
+                if cloud.deny_app_delete {
+                    return failed(StatusCode::FORBIDDEN);
+                }
+                let id = p.rsplit('/').next().unwrap();
+                let before = cloud.apps.len();
+                cloud.apps.retain(|app| app["id"].as_str() != Some(id));
+                if cloud.apps.len() == before { failed(StatusCode::NOT_FOUND) } else { ok(json!({ "id": id })) }
+            }
             (Method::DELETE, p) if p.contains("/dns_records/") => {
                 if cloud.deny_dns_delete {
                     failed(StatusCode::FORBIDDEN)
                 } else {
+                    let id = p.rsplit('/').next().unwrap();
+                    cloud.dns.retain(|r| r["id"].as_str() != Some(id));
                     ok(json!({}))
                 }
             }
@@ -965,8 +1038,101 @@ mod tests {
             json!([{"service":"http_status:404"}])
         );
         retire.apply(&ctx, &remove, Phase::AfterRoutes).await.unwrap();
+        assert!(!ctx.state(|s| s.managed_access.contains_key(HOST)));
+        assert!(cloud.lock().unwrap().apps.is_empty(), "removing the app deletes its Automata-created Access app");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn delete_guards_keep_adopted_modified_invalid_and_live_apps() {
+        let (dir, ctx, cloud, task) = fixture().await;
+        allow(&cloud, SHARED);
+
+        // 1. Adopted application_id is never deleted when the app is removed.
+        {
+            let mut cloud = cloud.lock().unwrap();
+            cloud.apps = vec![json!({
+                "id": ID,
+                "type": "self_hosted",
+                "name": "Existing App",
+                "domain": HOST,
+                "destinations": [{"type":"public","uri":HOST,"overrides":[{"behavior":"public","path_pattern":"/api"},{"behavior":"public","path_pattern":"/api/*"}]}],
+                "app_launcher_visible": true,
+                "allowed_idps": [],
+                "allow_authenticate_via_warp": false,
+                "auto_redirect_to_identity": false,
+                "options_preflight_bypass": false,
+                "policies": [cloud.policies[SHARED]]
+            })];
+        }
+        let mut adopted = config(&dir.0, "staff");
+        adopted.apps[0].access.get_mut(HOST).unwrap().application_id = Some(ID.into());
+        let routes = [Route { hostname: HOST.into(), service: "http://web:80".into(), dns: false }];
+        let mut adopt = plan(&ctx, &adopted, &routes).await;
+        adopt.apply(&ctx, &adopted, Phase::BeforeRoutes).await.unwrap();
+
+        let mut remove = adopted.clone();
+        remove.apps.clear();
+        let mut retire = plan(&ctx, &remove, &[]).await;
+        retire.apply(&ctx, &remove, Phase::AfterRoutes).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "adopted app must stay in Cloudflare");
         assert!(!ctx.state(|s| s.managed_access[HOST].active()));
-        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "retirement keeps the Cloudflare protection");
+
+        // Reset state for Automata-created app guard tests.
+        ctx.state(|s| s.managed_access.clear());
+        cloud.lock().unwrap().apps.clear();
+        let created_cfg = config(&dir.0, "staff");
+        let mut create = plan(&ctx, &created_cfg, &routes).await;
+        create.apply(&ctx, &created_cfg, Phase::BeforeRoutes).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+
+        // 2. An incomplete config read (any invalid app) must delete nothing.
+        let mut invalid = created_cfg.clone();
+        invalid.apps.clear();
+        invalid.invalid.insert("other".into(), "bad yaml".into());
+        let mut blocked_by_invalid = plan(&ctx, &invalid, &[]).await;
+        assert!(blocked_by_invalid.steps.is_empty());
+        blocked_by_invalid.apply(&ctx, &invalid, Phase::AfterRoutes).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+
+        // 3. A still-live route or DNS record in Cloudflare blocks deletion.
+        let mut clean_remove = created_cfg.clone();
+        clean_remove.apps.clear();
+        ctx.state(|s| {
+            s.tunnel = Some(crate::ctx::Tunnel {
+                id: "fixture".into(),
+                account: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: "fixture".into(),
+                token: String::new(),
+            });
+            s.route_specs = Some(vec![]);
+        });
+        cloud.lock().unwrap().tunnel = Some(
+            json!({"config":{"ingress":[{"hostname":HOST,"service":"http://web:80"},{"service":"http_status:404"}]}}),
+        );
+        let mut still_routed = plan(&ctx, &clean_remove, &[]).await;
+        assert!(still_routed.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+
+        cloud.lock().unwrap().tunnel = Some(json!({"config":{"ingress":[{"service":"http_status:404"}]}}));
+        cloud.lock().unwrap().dns =
+            vec![json!({"id":"dns","type":"CNAME","name":HOST,"content":"fixture.cfargotunnel.com"})];
+        let mut still_dns = plan(&ctx, &clean_remove, &[]).await;
+        assert!(still_dns.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+
+        // 4. Changing the app in Cloudflare between plan and apply aborts deletion.
+        cloud.lock().unwrap().dns.clear();
+        let mut planned = plan(&ctx, &clean_remove, &[]).await;
+        cloud.lock().unwrap().apps[0]["name"] = json!("Changed in Cloudflare");
+        assert!(planned.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.is_err());
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1);
+
+        // 5. Re-planning when the app no longer matches ownership retires without deleting.
+        let mut modified = plan(&ctx, &clean_remove, &[]).await;
+        modified.apply(&ctx, &clean_remove, Phase::AfterRoutes).await.unwrap();
+        assert_eq!(cloud.lock().unwrap().apps.len(), 1, "modified app is kept in Cloudflare");
+        assert!(!ctx.state(|s| s.managed_access[HOST].active()));
         task.abort();
     }
 

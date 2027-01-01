@@ -540,6 +540,7 @@ impl Operations {
                     "access_adopt" => ("access_adopt", "Recorded Access ownership"),
                     "access_repair" => ("access_repair", "Repaired Access policy"),
                     "access_retire" => ("access_retire", "Retired Access management"),
+                    "access_delete" => ("access_delete", "Deleted Access application"),
                     _ => ("backup", "Backup"),
                 };
                 Ok(Activity {
