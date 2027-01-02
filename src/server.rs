@@ -46,9 +46,12 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/monitoring", get(monitoring))
         .route("/api/events", get(events))
         .merge(app_reads())
-        // The only two things the dashboard can do. Neither changes what should run.
+        .route("/api/sync", post(sync))
+        .route("/api/self-update", post(self_update))
         .route("/api/apps/{name}/restart", post(restart))
         .route("/api/apps/{name}/retry", post(retry))
+        .route("/api/apps/{name}/rollback", post(rollback))
+        .merge(crate::jobs_api::dashboard_write_routes())
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
@@ -438,6 +441,7 @@ async fn state(State(ctx): Ctxt) -> Json<Value> {
         "version": me.version,
         "commit_catalog": ctx.commits.revision(),
         "latest": me.latest,
+        "release_repo": ctx.env.release_repo,
         "infra": {
             "desired_commit": infra.commit,
             "applied_commit": applied.as_ref().and_then(|a| a.commit.as_ref()),
@@ -511,7 +515,11 @@ async fn events(State(ctx): Ctxt) -> Sse<impl Stream<Item = Result<Event, Infall
 }
 
 /// Pull now, and retry deploys that failed.
-async fn sync(State(ctx): Ctxt) -> Response {
+async fn sync(State(ctx): Ctxt, user: Option<axum::Extension<User>>) -> Response {
+    if let Some(axum::Extension(user)) = user {
+        let who = user.0.unwrap_or_else(|| "someone with the password".into());
+        tracing::info!("automata: sync from the dashboard by {who}");
+    }
     let (request, id) = {
         let mut infra = ctx.infra.lock().unwrap();
         let request = infra.requested + 1;
@@ -686,6 +694,37 @@ fn record_use(ctx: &Ctx, name: &str, kind: &'static str, user: Option<String>) {
     tracing::info!("{name}: {kind} from the dashboard by {user}");
     let outcome = Outcome { at: crate::ctx::now_ms(), ok: true, message: Some(format!("by {user}")) };
     backup::record_activity(ctx, name, kind, &outcome);
+}
+
+/// Check for and install a new Automata release immediately.
+async fn self_update(State(ctx): Ctxt, user: axum::Extension<User>) -> Response {
+    if ctx.config().is_some_and(|c| !c.self_update) {
+        return (StatusCode::CONFLICT, "automatic updates are disabled in automata.yml").into_response();
+    }
+    if let Some(busy) = ctx.busy("automata") {
+        return (StatusCode::CONFLICT, busy).into_response();
+    }
+    if ctx.self_update_check.try_lock().is_err() {
+        return (StatusCode::CONFLICT, "update check already in progress").into_response();
+    }
+    let who = user.0.0.unwrap_or_else(|| "someone with the password".into());
+    tracing::info!("automata: update check from the dashboard by {who}");
+    let bg = ctx.clone();
+    tokio::spawn(async move { crate::selfupdate::run(&bg).await });
+    StatusCode::ACCEPTED.into_response()
+}
+
+async fn rollback(
+    State(ctx): Ctxt,
+    Path(name): Path<String>,
+    Query(q): Query<ActionQuery>,
+    user: axum::Extension<User>,
+) -> Response {
+    let response = action(State(ctx.clone()), Path((name.clone(), "rollback".into())), Query(q)).await;
+    if response.status().is_success() {
+        record_use(&ctx, &name, "rollback", user.0.0);
+    }
+    response
 }
 
 async fn restart(State(ctx): Ctxt, Path(name): Path<String>, user: axum::Extension<User>) -> Response {
@@ -919,6 +958,19 @@ mod tests {
         ctx.app("sample", |s| s.failed = Some("rev".into()));
         assert_eq!(retry().await, StatusCode::ACCEPTED);
         assert!(ctx.app("sample", |s| s.failed.is_none()));
+
+        let cookie = format!("{}={}", session::PLAIN_NAME, session::issue("pw"));
+        let post_signed =
+            |path: &str| web.post(format!("{origin}{path}")).header("cookie", &cookie).header("x-automata", "1").send();
+        assert_eq!(post_signed("/api/self-update").await.unwrap().status(), StatusCode::ACCEPTED);
+        let mut disabled = (*ctx.config().unwrap()).clone();
+        disabled.self_update = false;
+        *ctx.config.write().unwrap() = Some(Arc::new(disabled));
+        assert_eq!(post_signed("/api/self-update").await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            web.get(format!("{origin}/api/activity")).header("cookie", &cookie).send().await.unwrap().status(),
+            StatusCode::OK
+        );
         assert_eq!(ctx.operations.activity("sample").unwrap().len(), 1);
         *ctx.config.write().unwrap() = Some(open);
 
@@ -950,6 +1002,7 @@ mod tests {
         let logs = host.get(format!("{url}/logs")).send().await.unwrap().text().await.unwrap();
         assert_eq!(logs, "synced");
         assert_eq!(web.get(format!("{origin}{location}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(post_signed("/api/sync").await.unwrap().status(), StatusCode::FORBIDDEN);
 
         let spec = json!({ "name": "sample job", "service": "web", "schedule": "0 * * * *", "command": ["true"] });
         let create = host.post(format!("http://localhost{jobs}")).json(&spec).send().await.unwrap();

@@ -82,6 +82,7 @@ struct Asset {
     browser_download_url: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct Update {
     pub version: semver::Version,
     binary: String,
@@ -89,19 +90,66 @@ pub struct Update {
     signature: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseCache {
+    repo: String,
+    etag: Option<String>,
+    update: Option<Update>,
+}
+
 /// The newest release, if it is newer than this binary and has a build for this machine.
 pub async fn check(http: &reqwest::Client, repo: &str, token: Option<&str>) -> Result<Option<Update>> {
-    let mut req =
-        http.get(format!("https://api.github.com/repos/{repo}/releases/latest")).timeout(Duration::from_secs(20));
+    let mut cache = ReleaseCache::default();
+    check_cached(http, repo, token, &mut cache).await
+}
+
+/// Same as `check`, reusing an `ETag` so `304 Not Modified` responses do not burn rate limit.
+pub async fn check_cached(
+    http: &reqwest::Client,
+    repo: &str,
+    token: Option<&str>,
+    cache: &mut ReleaseCache,
+) -> Result<Option<Update>> {
+    if cache.repo != repo {
+        *cache = ReleaseCache { repo: repo.to_string(), etag: None, update: None };
+    }
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    check_url(http, &url, token, cache).await
+}
+
+async fn check_url(
+    http: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    cache: &mut ReleaseCache,
+) -> Result<Option<Update>> {
+    let mut req = http.get(url).timeout(Duration::from_secs(20));
     // Signed-in requests get a much higher rate limit.
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
+    if let Some(etag) = &cache.etag {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
     let res = req.send().await?;
-    if res.status() == 404 {
+    if res.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(cache.update.clone());
+    }
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        cache.etag = None;
+        cache.update = None;
         return Ok(None);
     }
-    let release: Release = res.error_for_status()?.json().await?;
+    let res = res.error_for_status()?;
+    let etag = res.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let release: Release = res.json().await?;
+    let update = parse_release(release)?;
+    cache.etag = etag;
+    cache.update = update.clone();
+    Ok(update)
+}
+
+fn parse_release(release: Release) -> Result<Option<Update>> {
     let version =
         semver::Version::parse(release.tag_name.trim_start_matches('v')).context("release tag is not a version")?;
     if version <= semver::Version::parse(VERSION)? {
@@ -156,12 +204,15 @@ pub async fn install(http: &reqwest::Client, update: &Update, data: &Path) -> Re
 
 /// The scheduled check. Installs the update between tasks and restarts in place.
 pub async fn run(ctx: &Ctx) {
-    let found = check(&ctx.http, &ctx.env.release_repo, ctx.env.github_token.as_deref()).await;
+    let Ok(_only) = ctx.self_update_check.try_lock() else { return };
+    let mut cache = ctx.self_status.lock().unwrap().release_cache.clone();
+    let found = check_cached(&ctx.http, &ctx.env.release_repo, ctx.env.github_token.as_deref(), &mut cache).await;
     let rejected = std::fs::read_to_string(ctx.data().join(REJECTED)).unwrap_or_default();
     let update = {
         let mut s = ctx.self_status.lock().unwrap();
         match found {
             Ok(u) => {
+                s.release_cache = cache;
                 s.latest = u.as_ref().map(|u| u.version.to_string());
                 s.install_failed = u.as_ref().is_some_and(|u| u.version.to_string() == rejected.trim());
                 s.error = u
@@ -255,5 +306,77 @@ mod tests {
         let der = [hex::decode("302a300506032b6570032100").unwrap(), raw].concat();
         let pem = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der);
         assert!(include_str!("../install.sh").contains(&pem), "install.sh needs {pem}");
+    }
+
+    #[tokio::test]
+    async fn etag_304_reuses_cached_release() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asset_prefix = format!("automata-{}-linux", std::env::consts::ARCH);
+        let app = Router::new().route(
+            "/releases/latest",
+            get({
+                let calls = calls.clone();
+                let asset_prefix = asset_prefix.clone();
+                move |headers: HeaderMap| {
+                    let calls = calls.clone();
+                    let asset_prefix = asset_prefix.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        let inm = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+                        if n == 0 {
+                            assert_eq!(inm, None);
+                            let body = serde_json::json!({
+                                "tag_name": "v99.0.0",
+                                "assets": [
+                                    { "name": asset_prefix, "browser_download_url": "https://example.invalid/bin" },
+                                    { "name": format!("{asset_prefix}.sha256"), "browser_download_url": "https://example.invalid/sha" },
+                                    { "name": format!("{asset_prefix}.sig"), "browser_download_url": "https://example.invalid/sig" },
+                                ]
+                            });
+                            ([(header::ETAG, "\"v99\"")], axum::Json(body)).into_response()
+                        } else if n == 1 {
+                            assert_eq!(inm, Some("\"v99\""));
+                            StatusCode::NOT_MODIFIED.into_response()
+                        } else {
+                            assert_eq!(inm, Some("\"v99\""));
+                            let body = serde_json::json!({
+                                "tag_name": format!("v{}", super::VERSION),
+                                "assets": []
+                            });
+                            ([(header::ETAG, "\"current\"")], axum::Json(body)).into_response()
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/releases/latest");
+        let mut cache = super::ReleaseCache::default();
+
+        let first = super::check_url(&http, &url, None, &mut cache).await.unwrap().unwrap();
+        assert_eq!(first.version, semver::Version::new(99, 0, 0));
+        assert_eq!(cache.etag.as_deref(), Some("\"v99\""));
+
+        let second = super::check_url(&http, &url, None, &mut cache).await.unwrap().unwrap();
+        assert_eq!(second.version, semver::Version::new(99, 0, 0));
+
+        let third = super::check_url(&http, &url, None, &mut cache).await.unwrap();
+        assert!(third.is_none());
+        assert_eq!(cache.etag.as_deref(), Some("\"current\""));
     }
 }

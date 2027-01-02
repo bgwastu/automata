@@ -120,6 +120,8 @@ pub struct SelfStatus {
     /// `error` is about installing a release, not only about looking for one.
     #[serde(skip)]
     pub install_failed: bool,
+    #[serde(skip)]
+    pub release_cache: crate::selfupdate::ReleaseCache,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +166,7 @@ pub struct Ctx {
     /// S3 credentials for R2, derived from the Cloudflare token it was made from.
     pub r2: tokio::sync::Mutex<Option<(String, crate::tunnel::R2)>>,
     pub self_status: Mutex<SelfStatus>,
+    pub self_update_check: tokio::sync::Mutex<()>,
     pub access: crate::access::Access,
     /// Problems that are not a failed deploy, like an unreachable source repo.
     pub problems: Mutex<HashMap<String, String>>,
@@ -224,6 +227,7 @@ impl Ctx {
             heads: Mutex::default(),
             r2: tokio::sync::Mutex::default(),
             self_status: Mutex::new(SelfStatus { version: env!("CARGO_PKG_VERSION"), ..Default::default() }),
+            self_update_check: tokio::sync::Mutex::new(()),
             access: Default::default(),
             problems: Mutex::default(),
             busy: Mutex::default(),

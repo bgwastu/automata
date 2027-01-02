@@ -101,6 +101,17 @@ export function commit(git, sha, label = sha?.slice(0, 7)) {
 /// `ghcr.io/owner/name:tag` as `name:tag`.
 export const shortImage = (image) => image.split("/").at(-1).replace(/@sha256:([a-f0-9]{12})[a-f0-9]*/, "@$1");
 
+/// Whether the image's tag moves (e.g. `:latest`, `:main`, `:stable`) rather than a pinned version or digest.
+export function followsImage(image) {
+  if (!image || image.includes("@")) return false;
+  const last = image.split("/").at(-1);
+  const colon = last.indexOf(":");
+  return colon === -1 || !/\d/.test(last.slice(colon + 1));
+}
+
+export const releaseNotesUrl = (repo, version) =>
+  /^[\w.-]+\/[\w.-]+$/.test(repo || "") ? `https://github.com/${repo}/releases/tag/v${encodeURIComponent(version)}` : null;
+
 /// A version people can compare: what the image calls itself, or the start of its digest.
 export function imageVersion(entry, service) {
   const info = entry?.image_info?.[service];

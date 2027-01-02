@@ -85,7 +85,7 @@ function appState(sample, now) {
 
 function status(now) {
   return {
-    demo: true, version, latest: null,
+    demo: true, version, latest: null, release_repo: "bgwastu/automata",
     auth: { mode: "demo", access: "off", password: false },
     infra: {
       repo: "example/studio-infra", desired_commit: infraCommit, applied_commit: infraCommit, requested: 0, completed: 0, syncing: false,
@@ -277,6 +277,10 @@ export default {
     const now = scenarioAt;
     if (url.pathname === "/api/monitoring") return monitoring(url.searchParams, sampledAt);
     if (url.pathname === "/api/state") return json(status(now));
+    if (url.pathname === "/api/activity") {
+      const all = samples.flatMap(sample => activity(sample, now).map(entry => ({ app: sample.name, ...entry })));
+      return json(all.sort((a, b) => b.at - a.at).slice(0, 10));
+    }
     if (url.pathname === "/api/events") return new Response(null, { status: 204 });
     const route = /^\/api\/apps\/([a-z0-9-]+)\/(.+)$/.exec(url.pathname);
     const sample = route && samples.find(item => item.name === route[1]);

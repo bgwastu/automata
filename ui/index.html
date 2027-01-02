@@ -77,7 +77,10 @@ SOFTWARE.
     <header class="masthead">
       <div class="shell">
         <a class="brand" href="#"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span>Automata</a>
-        <span id="sync" role="status"></span>
+        <span class="sync-box">
+          <span id="sync" role="status"></span>
+          <button id="sync-now" type="button" class="plain" hidden>Sync now</button>
+        </span>
         <nav aria-label="Dashboard">
           <a id="nav-apps" href="#"><svg class="icon" aria-hidden="true"><use href="#i-box"/></svg>Apps</a>
           <a id="nav-server" href="#server"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Server</a>
@@ -96,6 +99,10 @@ SOFTWARE.
         </header>
         <ul id="apps" class="cards" role="list" aria-label="Apps"></ul>
         <p id="empty" class="muted" role="status" hidden></p>
+        <section id="recent-activity-section" aria-labelledby="recent-activity-title" hidden>
+          <header class="section"><h2 id="recent-activity-title">Recent activity</h2></header>
+          <ul id="recent-activity" class="box rows" role="list"></ul>
+        </section>
       </section>
 
       <section id="app-page" aria-labelledby="app-title" hidden>
@@ -158,7 +165,7 @@ SOFTWARE.
         <p id="confirm-text" class="muted">It will be down for a few seconds.</p>
         <div class="choices">
           <button value="cancel" autofocus>Cancel</button>
-          <button value="restart" class="danger">Restart</button>
+          <button id="confirm-ok" value="ok" class="danger">Restart</button>
         </div>
       </form>
     </dialog>

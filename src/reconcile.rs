@@ -557,7 +557,7 @@ fn routes(ctx: &Ctx, config: &Config, previous: Option<&Config>) -> Vec<Route> {
 }
 
 fn jobs(ctx: &Ctx, config: &Config) -> Vec<(Job, String, bool)> {
-    let mut jobs = vec![(Job::SelfUpdate, "17 */6 * * *".into(), false)];
+    let mut jobs = vec![(Job::SelfUpdate, "*/2 * * * *".into(), false)];
     if let Some(c) = &config.image_check {
         jobs.push((Job::Images, c.clone(), false));
     }

@@ -18,9 +18,14 @@ type Ctxt = State<Arc<Ctx>>;
 
 pub fn read_routes() -> Router<Arc<Ctx>> {
     Router::new()
+        .route("/api/activity", get(global_activity))
         .route("/api/apps/{app}/activity", get(activity))
         .route("/api/apps/{app}/jobs", get(list))
         .route("/api/apps/{app}/job-runs/{id}/logs", get(logs))
+}
+
+pub fn dashboard_write_routes() -> Router<Arc<Ctx>> {
+    Router::new().route("/api/apps/{app}/jobs/{id}/run", post(run))
 }
 
 pub fn write_routes() -> Router<Arc<Ctx>> {
@@ -99,15 +104,39 @@ async fn logs(State(ctx): Ctxt, Path((app, id)): Path<(String, i64)>) -> Reply {
     Ok(([(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response())
 }
 
+#[derive(serde::Serialize)]
+struct GlobalActivity {
+    app: String,
+    #[serde(flatten)]
+    entry: Activity,
+}
+
+async fn global_activity(State(ctx): Ctxt) -> Reply {
+    let apps: Vec<String> = ctx.config().map(|c| c.apps.iter().map(|a| a.name.clone()).collect()).unwrap_or_default();
+    let mut all = Vec::new();
+    for app in apps {
+        for entry in app_activity(&ctx, &app)? {
+            all.push(GlobalActivity { app: app.clone(), entry });
+        }
+    }
+    all.sort_by_key(|item| std::cmp::Reverse(item.entry.at));
+    all.truncate(10);
+    Ok(Json(all).into_response())
+}
+
 async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
     check_app(&ctx, &app)?;
-    let mut entries = ctx.operations.activity(&app)?;
+    Ok(Json(app_activity(&ctx, &app)?).into_response())
+}
+
+fn app_activity(ctx: &Ctx, app: &str) -> Result<Vec<Activity>, ApiError> {
+    let mut entries = ctx.operations.activity(app)?;
     let source = ctx
         .config()
         .and_then(|c| c.apps.iter().find(|item| item.name == app).and_then(crate::commits::Repository::app));
     let infra = crate::commits::Repository::infra(&ctx.env.infra);
-    let deployments = history::list(&ctx, &app);
-    ctx.app(&app, |state| {
+    let deployments = history::list(ctx, app);
+    ctx.app(app, |state| {
         if !entries.iter().any(|e| e.kind == "backup")
             && let Some(last) = &state.backup
         {
@@ -133,7 +162,7 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
                 label: ctx
                     .commits
                     .describe(d.source.as_ref().or(source.as_ref()), d.commit.as_deref())
-                    .or_else(|| ctx.commits.describe_app(infra.as_ref(), d.infra.as_deref(), &app))
+                    .or_else(|| ctx.commits.describe_app(infra.as_ref(), d.infra.as_deref(), app))
                     .and_then(|c| c.subject)
                     .filter(|subject| !subject.is_empty())
                     .unwrap_or_else(|| label.into()),
@@ -143,7 +172,7 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
             }
         }));
     });
-    entries.extend(ctx.operations.runs(&app)?.into_iter().map(|r| Activity {
+    entries.extend(ctx.operations.runs(app)?.into_iter().map(|r| Activity {
         at: r.finished_at.or(r.started_at).unwrap_or(r.queued_at),
         kind: "job",
         status: r.status,
@@ -153,5 +182,5 @@ async fn activity(State(ctx): Ctxt, Path(app): Path<String>) -> Reply {
     }));
     entries.sort_by_key(|e| std::cmp::Reverse(e.at));
     entries.truncate(50);
-    Ok(Json(entries).into_response())
+    Ok(entries)
 }

@@ -2,7 +2,7 @@
 import { $, appApi, appLink, cached, getJson, prefetch, serverLink, updateHtml } from "/api/dashboard/view.js";
 import {
   backupsHtml, deploymentsHtml, jobsHtml, renderAbout, renderAlerts, renderApp, renderApps, renderFrame,
-  logSources, openLogs, renderLogContainers, renderServerApps, tabProblem,
+  renderRecentActivity, logSources, openLogs, renderLogContainers, renderServerApps, tabProblem,
 } from "/api/dashboard/pages.js";
 import { drawUsage, fresh, ranges, usagePath } from "/api/dashboard/monitor.js";
 import { followOutput } from "/api/dashboard/logs.js";
@@ -145,6 +145,9 @@ function render() {
         serverReport = report;
         drawServerApps();
       }));
+  panel("activity", page === "apps" ? [view.commit_catalog, view.infra?.completed,
+    view.apps.map((item) => `${item.name}:${item.deployment_activity_at}:${item.backup?.last?.at}`).join(",")] : null, () =>
+    live($("recent-activity"), ["/api/activity"], ([entries]) => renderRecentActivity(entries)));
   panel("usage", tab === "overview" ? [app.name, at.range] : null, () =>
     openUsage($("app-usage"), { app: app.name, range: at.range }, ["cpu", "memory", "network"]));
   panel("list", lists[tab] ? [app.name, tab, app.history_head, app.revision, app.backup?.last, view.commit_catalog, at.deploy,
@@ -220,34 +223,94 @@ document.addEventListener("click", async (event) => {
   setTimeout(() => button.classList.remove("copied"), 1500);
 });
 
-async function act(button, what, app) {
-  button.disabled = true;
+async function postAction(button, url, fallbackError) {
+  if (button) button.disabled = true;
   try {
-    const response = await fetch(`${appApi(app)}/${what}`, { method: "POST", headers: { "x-automata": "1" } });
-    $("notice").textContent = response.ok ? "" : await response.text() || `Could not ${what}`;
+    const response = await fetch(url, { method: "POST", headers: { "x-automata": "1" } });
+    $("notice").textContent = response.ok ? "" : await response.text() || fallbackError;
   } catch {
-    $("notice").textContent = `Could not ${what}`;
+    $("notice").textContent = fallbackError;
   }
   refresh();
 }
 
-// Restarting interrupts the app, so it is confirmed first.
+const act = (button, what, app) => postAction(button, `${appApi(app)}/${what}`, `Could not ${what}`);
+
 const dialog = $("confirm");
-$("restart").addEventListener("click", ({ currentTarget }) => {
-  dialog.dataset.app = currentTarget.dataset.app;
-  $("confirm-title").textContent = `Restart ${dialog.dataset.app}?`;
+let pendingConfirm = null;
+
+function askConfirm({ app = "", title, text, confirmLabel, danger = false, run }) {
+  dialog.dataset.app = app;
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = confirmLabel;
+  $("confirm-ok").className = danger ? "danger" : "";
+  pendingConfirm = run;
   dialog.returnValue = "";
   dialog.showModal();
+}
+
+$("restart").addEventListener("click", ({ currentTarget }) => {
+  const app = currentTarget.dataset.app;
+  askConfirm({
+    app,
+    title: `Restart ${app}?`,
+    text: "It will be down for a few seconds.",
+    confirmLabel: "Restart",
+    danger: true,
+    run: () => act($("restart"), "restart", app),
+  });
 });
+
+$("sync-now").addEventListener("click", ({ currentTarget }) => {
+  askConfirm({
+    title: "Sync infra now?",
+    text: "Pull the latest config and retry any pending deploys.",
+    confirmLabel: "Sync now",
+    run: () => postAction(currentTarget, "/api/sync", "Could not sync"),
+  });
+});
+
 dialog.addEventListener("close", () => {
-  if (dialog.returnValue === "restart") act($("restart"), "restart", dialog.dataset.app);
+  const run = pendingConfirm;
+  pendingConfirm = null;
+  if (dialog.returnValue === "ok" && run) run();
 });
 // The dialog fills its own box, so a click on the element itself is on the backdrop.
 dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
 
 document.addEventListener("click", (event) => {
-  const button = event.target.closest('[data-act="retry"]');
-  if (button) act(button, "retry", button.dataset.app);
+  const retry = event.target.closest('[data-act="retry"]');
+  if (retry) return act(retry, "retry", retry.dataset.app);
+  const button = event.target.closest("[data-confirm]");
+  if (!button) return;
+  const { confirm: kind, app, deployment, job, label } = button.dataset;
+  if (kind === "rollback") {
+    askConfirm({
+      app,
+      title: `Roll back ${app}?`,
+      text: `Restore ${label} and pause automatic deploys until resumed.`,
+      confirmLabel: "Rollback",
+      danger: true,
+      run: () => postAction(button, `${appApi(app)}/rollback?deployment=${encodeURIComponent(deployment)}`, "Could not roll back"),
+    });
+  } else if (kind === "run-job") {
+    askConfirm({
+      app,
+      title: `Run ${label}?`,
+      text: `Run this job now for ${app}.`,
+      confirmLabel: "Run job",
+      run: () => postAction(button, `${appApi(app)}/jobs/${encodeURIComponent(job)}/run`, "Could not run job"),
+    });
+  } else if (kind === "self-update") {
+    askConfirm({
+      title: label ? `Update Automata to ${label}?` : "Check for Automata updates?",
+      text: label ? "The new release will be installed and Automata will restart."
+        : "Check GitHub for a new release and install it if available.",
+      confirmLabel: label ? "Update now" : "Check / Update now",
+      run: () => postAction(button, "/api/self-update", "Could not check for updates"),
+    });
+  }
 });
 
 $("server-apps").addEventListener("click", (event) => {

@@ -171,6 +171,7 @@
   "state.issues[].key",
   "state.issues[].title",
   "state.latest",
+  "state.release_repo",
   "state.runtime_error",
   "state.settings",
   "state.settings.automatic_updates",

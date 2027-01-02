@@ -1,7 +1,8 @@
 // What each screen shows: Apps, App and Server.
 import {
   $, age, appApi, appLink, appState, avatar, canAct, command, commit, containerStatus, dayTime, deployed, deployHtml,
-  deployIcon, deployTitle, dot, editUrl, escape, external, icon, imageVersion, schedule, shortImage, statusText, updateHtml,
+  deployIcon, deployTitle, dot, editUrl, escape, external, followsImage, icon, imageVersion, releaseNotesUrl, schedule,
+  shortImage, statusText, updateHtml,
 } from "/api/dashboard/view.js";
 import { bytes, percent } from "/api/dashboard/monitor.js";
 
@@ -141,7 +142,7 @@ export function renderApp(app, view) {
     const image = live?.image_names?.[container.service] || container.image;
     return `<li class="row container">${dot(state)}
       <a class="name" href="${appLink(app.name, { view: "logs", container: container.id })}" title="Logs">${escape(container.service)}</a>
-      <span class="change muted" title="${escape(image)}">${escape(shortImage(image))}</span>
+      <span class="change muted" title="${escape(image)}">${escape(shortImage(image))} <span class="tag">${followsImage(image) ? "Auto" : "Pinned"}</span></span>
       <span class="age">${["bad", "busy", "warn"].includes(state.tone) ? `<span class="${state.tone}">${escape(state.label)}</span> ` : ""}${escape(uptime)}</span>
       ${icon("right")}</li>`;
   }).join("")}</ul>` : `<p class="muted">${view.runtime_error ? "Docker unavailable" : "None"}</p>`);
@@ -179,7 +180,7 @@ const opens = (key, title, state, time, body) => `<li><details data-key="${escap
   <div class="body">${body}</div></details></li>`;
 const rows = (items) => `<ul class="box rows" role="list">${items.join("")}</ul>`;
 
-export function deploymentsHtml(app, entries) {
+export function deploymentsHtml(app, entries, view) {
   return entries.length ? rows(entries.map((entry, index) => {
     const state = entry.active ? '<span class="good">Live</span>' : entry.error ? '<span class="warn">Failed</span>'
       : entry.kind === "rollback" ? '<span class="muted">Rollback</span>' : "";
@@ -193,10 +194,14 @@ export function deploymentsHtml(app, entries) {
       const [now, old] = [imageVersion(entry, service), imageVersion(before, service)];
       const changed = id && before?.images?.[service] && before.images[service] !== id && old !== now;
       const version = changed ? `<code>${escape(old)}</code> → <code>${escape(now)}</code>` : `<code>${escape(now)}</code>`;
-      return [service, `${name ? escape(shortImage(name).replace(/[:@].*$/, "")) : "Built here"} ${version}${
+      const mode = name ? ` <span class="tag">${followsImage(name) ? "Auto" : "Pinned"}</span>` : "";
+      return [service, `${name ? escape(shortImage(name).replace(/[:@].*$/, "")) : "Built here"} ${version}${mode}${
         exact ? ` <button type="button" class="copy" data-copy="${escape(exact)}" aria-label="Copy the digest of ${escape(service)}" title="Copy ${escape(exact)}">${icon("copy")}</button>` : ""}`];
     });
     const known = [entry.commit, entry.infra_commit].some((sha) => sha?.startsWith(entry.rev));
+    const rollbackHtml = entry.can_rollback && (canAct(view)
+      ? `<button type="button" class="danger" data-confirm="rollback" data-app="${escape(app.name)}" data-deployment="${escape(entry.id)}" data-label="${escape(deployTitle(entry))}">Rollback</button>`
+      : command(`sudo automata rollback ${app.name} ${entry.id}`));
     return opens(entry.id, `${deployIcon(entry)}${deployHtml(entry)}`, state, age(entry.at), `
       ${entry.error ? `<pre>${escape(entry.error)}</pre>` : ""}
       ${facts([
@@ -205,7 +210,7 @@ export function deploymentsHtml(app, entries) {
         ["Infra", entry.infra_git && `${commit(entry.infra_git, entry.infra_git.sha)} in ${escape(entry.infra_git.repo)}`],
         ["Revision", !known && `<code>${escape(entry.rev)}</code>`],
         ...images,
-        ["Roll back", entry.can_rollback && command(`sudo automata rollback ${app.name} ${entry.id}`)],
+        ["Roll back", rollbackHtml],
       ])}
       ${entry.has_logs ? savedLog(`${appApi(app.name)}/deployments/${encodeURIComponent(entry.id)}/logs`) : ""}`);
   })) : none("No deploys");
@@ -221,14 +226,18 @@ const runState = ({ status }) => {
   return `<span class="${tone}">${escape(label)}</span>`;
 };
 
-export function jobsHtml(app, { jobs, runs, timezone }) {
+export function jobsHtml(app, { jobs, runs, timezone }, view) {
   return jobs.length ? rows(jobs.map((job) => {
     const own = runs.filter((run) => run.job_id === job.id);
+    const jobArg = /^[\w.-]+$/.test(job.name) ? job.name : `'${job.name.replaceAll("'", "'\\''")}'`;
+    const runHtml = canAct(view)
+      ? `<button type="button" data-confirm="run-job" data-app="${escape(app.name)}" data-job="${job.id}" data-label="${escape(job.name)}">Run job</button>`
+      : command(`sudo automata run ${app.name} ${jobArg}`);
     return opens(`job-${job.id}`, escape(job.name), own.length ? runState(own[0]) : "",
       job.paused ? "Paused" : job.next_at ? `Next ${dayTime(job.next_at)}` : "", `
       ${facts([["Schedule", `<code>${escape(job.schedule)}</code> ${escape(timezone)}`], ["Service", escape(job.service)],
         ["Command", `<code>${escape(job.command[0] === "sh" && job.command[1] === "-c" ? job.command[2] : job.command.join(" "))}</code>`],
-        ["Run", command(`sudo automata run ${app.name} ${/^[\w.-]+$/.test(job.name) ? job.name : `'${job.name.replaceAll("'", "'\\''")}'`}`)]])}
+        ["Run", runHtml]])}
       ${own.length ? `<ul class="lines" role="list">${own.slice(0, 10).map((run) => `<li>
         <span>${dayTime(run.finished_at ?? run.started_at ?? run.queued_at, true)}</span>
         ${runState(run)}
@@ -269,27 +278,54 @@ export function renderServerApps(view, report, fresh, by) {
       ${cell(stats, "cpu", percent)}${cell(stats, "memory", bytes)}</tr>`).join("")}</tbody></table>` : "");
 }
 
-export function renderAbout({ auth, infra, settings, latest }) {
+export function renderAbout(view) {
+  const { auth, infra, settings, latest, release_repo: releaseRepo } = view;
   const repo = infra.repo.split("#")[0];
   const applied = infra.applied_commit;
   const waiting = infra.desired_commit && infra.desired_commit !== applied;
   const backup = settings?.backup;
+  const canUpdate = canAct(view) && settings?.automatic_updates !== false;
+  const notes = latest && releaseNotesUrl(releaseRepo || "bgwastu/automata", latest);
+  const updateRow = latest
+    ? [["New version", `${notes ? external(notes, escape(latest)) : escape(latest)}${
+      canUpdate ? ` <button type="button" data-confirm="self-update" data-label="${escape(latest)}">Check / Update now</button>` : ""}`]]
+    : settings && !settings.automatic_updates ? [["Updates", "Off"]]
+      : canUpdate ? [["Updates", '<button type="button" data-confirm="self-update">Check / Update now</button>']] : [];
   const items = [
     ["Infra", `${commit({ repo }, null, repo)} ${applied ? commit({ repo }, applied) : ""}${
       waiting ? `, waiting for ${commit({ repo }, infra.desired_commit)}` : ""}`],
     ["Sign-in", { access: "Cloudflare Access", password: "Password", open: "Off", demo: "Demo" }[auth.mode] || "Unknown"],
     ...(settings?.tunnel_name ? [["Tunnel", escape(settings.tunnel_name)]] : []),
     ["Backups", backup ? `${escape(backup.bucket + (backup.prefix ? `/${backup.prefix}` : ""))}, ${schedule(backup.schedule)}` : "Off"],
-    ...(settings && !settings.automatic_updates ? [["Updates", "Off"]] : []),
-    ...(latest ? [["New version", escape(latest)]] : []),
+    ...updateRow,
   ];
   updateHtml($("about"), items.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join(""));
 }
 
-export function renderFrame({ infra, auth, version, demo }) {
+export function renderRecentActivity(entries) {
+  const section = $("recent-activity-section");
+  const list = $("recent-activity");
+  if (!entries?.length) {
+    section.hidden = true;
+    updateHtml(list, "");
+    return;
+  }
+  section.hidden = false;
+  updateHtml(list, entries.map((entry) => `<li class="row activity">
+    <a class="name" href="${appLink(entry.app, { view: entry.target })}">${escape(entry.app)}</a>
+    <span class="change">${escape(entry.label)}${entry.detail ? ` <span class="muted">— ${escape(entry.detail)}</span>` : ""}</span>
+    <span>${runState(entry)}</span>
+    <span class="age">${age(entry.at)}</span>
+  </li>`).join(""));
+}
+
+export function renderFrame(view) {
+  const { infra, auth, version, demo } = view;
   const [tone, text] = infra.syncing ? ["busy", "Syncing"] : infra.requested > infra.completed ? ["busy", "Sync queued"]
     : infra.access_blocked || infra.result === false ? ["warn", "Sync failed"] : infra.result ? ["good", "Synced"] : ["off", "Not synced"];
   updateHtml($("sync"), statusText({ tone, label: text }));
+  $("sync-now").hidden = !canAct(view);
+  $("sync-now").disabled = infra.syncing || infra.requested > infra.completed;
   $("version").textContent = `${version}${demo ? " demo" : ""}`;
   $("logout").hidden = !auth.password;
 }

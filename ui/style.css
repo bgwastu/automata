@@ -70,7 +70,9 @@ main { flex: 1; padding: 26px 0 36px; }
 .masthead a { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; }
 .brand { font-size: 1.05rem; font-weight: 740; letter-spacing: -.02em; }
 .brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--brand); color: #fff; }
-#sync { display: flex; align-items: center; gap: 7px; min-width: 0; margin-right: auto; padding-left: 12px; border-left: 1px solid var(--line); color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.sync-box { display: flex; align-items: center; gap: 10px; min-width: 0; margin-right: auto; }
+#sync { display: flex; align-items: center; gap: 7px; min-width: 0; padding-left: 12px; border-left: 1px solid var(--line); color: var(--muted); font-size: .85rem; white-space: nowrap; }
+#sync-now { font-size: .82rem; }
 #sync .dot { width: 8px; height: 8px; }
 .masthead nav { display: flex; gap: 4px; }
 .masthead nav a { min-height: 38px; padding: 0 12px; border-radius: 8px; color: var(--muted); font-size: .93rem; font-weight: 620; }
@@ -215,6 +217,7 @@ dialog p { margin-top: 6px; font-size: .94rem; }
 .rows > li + li { border-top: 1px solid var(--line); }
 .row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(64px, auto); align-items: center; gap: 2px 14px; min-height: 44px; padding: 8px 14px; }
 .row.container { grid-template-columns: 14px minmax(80px, 1fr) minmax(0, 1.6fr) minmax(140px, auto) auto; gap: 12px; }
+.row.activity { grid-template-columns: minmax(90px, auto) minmax(0, 1fr) auto minmax(56px, auto); gap: 12px; }
 .row.container > .icon { color: var(--muted); }
 .row.container .name::after { content: ""; position: absolute; inset: 0; }
 .row.container:hover, .rows summary:hover { background: var(--subtle); }
@@ -231,6 +234,7 @@ dialog p { margin-top: 6px; font-size: .94rem; }
 .facts { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 5px 14px; }
 .facts dt { color: var(--muted); font-size: .87rem; overflow-wrap: anywhere; }
 .facts dd { min-width: 0; overflow-wrap: anywhere; }
+.facts dd button { min-height: 30px; padding: 3px 10px; font-size: .85rem; }
 #about { margin-top: 20px; padding: 0 2px; font-size: .9rem; }
 .lines li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; padding: 6px 0; border-top: 1px solid var(--line); }
 .next { margin-bottom: 10px; font-size: .92rem; }
