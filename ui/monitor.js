@@ -68,25 +68,25 @@ function chart(report, key, server) {
   const peak = Math.max(0, ...values);
   const top = (server && (whole || latest[limit])) || ceiling(peak, measure);
   const x = (at) => Math.max(0, Math.min(300, 300 * (at - from) / (to - from)));
-  const y = (value) => 99 - 96 * Math.min(value / top, 1);
+  const y = (value) => 97 - 94 * Math.min(value / top, 1);
   const label = (at) => (to - from > DAY ? day : clock).format(at);
   const line = fields.map((field) => path(points, field, x, y, step));
   // Close each unbroken run of the first line down to the axis.
   const area = line[0].split(" M").filter(Boolean).map((run) => {
     const xs = [...run.matchAll(/([\d.]+),[\d.]+(?= L|$|l)/g)].map((match) => match[1]);
-    return xs.length > 1 ? `M${run.replace("l.05,0", "")} L${xs.at(-1)},99 L${xs[0]},99Z` : "";
+    return xs.length > 1 ? `M${run.replace("l.05,0", "")} L${xs.at(-1)},97 L${xs[0]},97Z` : "";
   }).join(" ");
   return `<figure class="box usage" data-measure="${key}">
     <figcaption><span class="label">${name}</span><span class="when" data-idle="${values.length ? `Peak ${format(peak)}` : ""}"></span>
       <span class="reading">${reading(key, latest)}</span></figcaption>
     ${values.length ? `<div class="plot"><svg viewBox="0 0 300 100" preserveAspectRatio="none" role="img"
         aria-label="${name}: now ${format(latest[fields[0]])}, peak ${format(peak)}">
-      <path class="grid" d="M0 3H300 M0 51H300 M0 99H300" />
+      <path class="grid" d="M0 3H300 M0 50H300 M0 97H300" />
       <path class="area" d="${area}" />
       ${line.map((d, index) => `<path class="trace${index ? " second" : ""}" d="${d}" />`).join("")}
-      ${events.map((event) => `<line class="marker${event.failed ? " failed" : ""}" x1="${x(event.at)}" x2="${x(event.at)}" y1="88" y2="99" />`).join("")}
-      <line class="cursor" y1="3" y2="99" hidden />
-    </svg><span class="top">${format(top)}</span></div>
+      ${events.map((event) => `<line class="marker${event.failed ? " failed" : ""}" x1="${x(event.at)}" x2="${x(event.at)}" y1="86" y2="97" />`).join("")}
+      <line class="cursor" y1="3" y2="97" hidden />
+    </svg><span class="top">${format(top)}</span><span class="mid">${format(top / 2)}</span></div>
     <div class="times"><span>${label(from)}</span><span>${label((from + to) / 2)}</span><span>${to - from > DAY ? "Today" : "Now"}</span></div>`
     : '<p class="muted">No data</p>'}
   </figure>`;

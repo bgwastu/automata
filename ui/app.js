@@ -14,7 +14,7 @@ const lists = {
 };
 const tabs = [...document.querySelectorAll("[data-tab]")];
 let view;
-let serverReport, sortBy = "memory";
+let serverReport, sortBy = "memory", appFilter = "all";
 let redrawList;
 let refreshing = false, refreshAgain = false, stale = false;
 
@@ -131,7 +131,7 @@ function render() {
   document.title = at.page === "apps" ? "Automata" : `${at.page === "app" ? at.name : "Server"} | Automata`;
   renderFrame(view);
   renderAlerts(view, app);
-  if (page === "apps") renderApps(view);
+  if (page === "apps") renderApps(view, appFilter);
   if (page === "server") {
     renderAbout(view);
     drawRanges($("server-ranges"), at.range, serverLink);
@@ -188,10 +188,16 @@ function renderAppPage(app, tab, { container, range }) {
   if (tab === "logs") renderLogContainers(app, container);
 }
 
-$("search").addEventListener("input", () => { if (view) renderApps(view); });
+$("search").addEventListener("input", () => { if (view) renderApps(view, appFilter); });
 $("search").addEventListener("keydown", (event) => {
   const first = $("apps").querySelector("a.name");
   if (event.key === "Enter" && first) navigate(first.hash);
+});
+$("apps-filters").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-filter]");
+  if (!button || !view) return;
+  appFilter = button.dataset.filter;
+  renderApps(view, appFilter);
 });
 
 // Saved logs open inside the row that asked for them.
@@ -223,18 +229,37 @@ document.addEventListener("click", async (event) => {
   setTimeout(() => button.classList.remove("copied"), 1500);
 });
 
-async function postAction(button, url, fallbackError) {
+let toastTimer;
+function showToast(message, tone = "good") {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.className = `toast ${tone}`;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
+
+async function postAction(button, url, fallbackError, successMessage) {
   if (button) button.disabled = true;
   try {
     const response = await fetch(url, { method: "POST", headers: { "x-automata": "1" } });
-    $("notice").textContent = response.ok ? "" : await response.text() || fallbackError;
+    if (response.ok) {
+      $("notice").textContent = "";
+      if (successMessage) showToast(successMessage, "good");
+    } else {
+      const error = await response.text() || fallbackError;
+      $("notice").textContent = error;
+      showToast(error, "bad");
+    }
   } catch {
     $("notice").textContent = fallbackError;
+    showToast(fallbackError, "bad");
   }
   refresh();
 }
 
-const act = (button, what, app) => postAction(button, `${appApi(app)}/${what}`, `Could not ${what}`);
+const act = (button, what, app, successMessage) =>
+  postAction(button, `${appApi(app)}/${what}`, `Could not ${what}`, successMessage);
 
 const dialog = $("confirm");
 let pendingConfirm = null;
@@ -244,7 +269,7 @@ function askConfirm({ app = "", title, text, confirmLabel, danger = false, run }
   $("confirm-title").textContent = title;
   $("confirm-text").textContent = text;
   $("confirm-ok").textContent = confirmLabel;
-  $("confirm-ok").className = danger ? "danger" : "";
+  $("confirm-ok").className = danger ? "danger" : "primary";
   pendingConfirm = run;
   dialog.returnValue = "";
   dialog.showModal();
@@ -258,17 +283,13 @@ $("restart").addEventListener("click", ({ currentTarget }) => {
     text: "It will be down for a few seconds.",
     confirmLabel: "Restart",
     danger: true,
-    run: () => act($("restart"), "restart", app),
+    run: () => act($("restart"), "restart", app, `Restarting ${app}`),
   });
 });
 
 $("sync-now").addEventListener("click", ({ currentTarget }) => {
-  askConfirm({
-    title: "Sync infra now?",
-    text: "Pull the latest config and retry any pending deploys.",
-    confirmLabel: "Sync now",
-    run: () => postAction(currentTarget, "/api/sync", "Could not sync"),
-  });
+  updateHtml(currentTarget, '<i class="spinner" aria-hidden="true"></i>Syncing…');
+  postAction(currentTarget, "/api/sync", "Could not sync", "Sync started");
 });
 
 dialog.addEventListener("close", () => {
@@ -281,7 +302,7 @@ dialog.addEventListener("click", (event) => { if (event.target === dialog) dialo
 
 document.addEventListener("click", (event) => {
   const retry = event.target.closest('[data-act="retry"]');
-  if (retry) return act(retry, "retry", retry.dataset.app);
+  if (retry) return act(retry, "retry", retry.dataset.app, `Retrying ${retry.dataset.app}`);
   const button = event.target.closest("[data-confirm]");
   if (!button) return;
   const { confirm: kind, app, deployment, job, label } = button.dataset;
@@ -292,7 +313,7 @@ document.addEventListener("click", (event) => {
       text: `Restore ${label} and pause automatic deploys until resumed.`,
       confirmLabel: "Rollback",
       danger: true,
-      run: () => postAction(button, `${appApi(app)}/rollback?deployment=${encodeURIComponent(deployment)}`, "Could not roll back"),
+      run: () => postAction(button, `${appApi(app)}/rollback?deployment=${encodeURIComponent(deployment)}`, "Could not roll back", `Rolling back ${app}`),
     });
   } else if (kind === "run-job") {
     askConfirm({
@@ -300,7 +321,7 @@ document.addEventListener("click", (event) => {
       title: `Run ${label}?`,
       text: `Run this job now for ${app}.`,
       confirmLabel: "Run job",
-      run: () => postAction(button, `${appApi(app)}/jobs/${encodeURIComponent(job)}/run`, "Could not run job"),
+      run: () => postAction(button, `${appApi(app)}/jobs/${encodeURIComponent(job)}/run`, "Could not run job", `Queued ${label}`),
     });
   } else if (kind === "self-update") {
     askConfirm({
@@ -308,7 +329,7 @@ document.addEventListener("click", (event) => {
       text: label ? "The new release will be installed and Automata will restart."
         : "Check GitHub for a new release and install it if available.",
       confirmLabel: label ? "Update now" : "Check / Update now",
-      run: () => postAction(button, "/api/self-update", "Could not check for updates"),
+      run: () => postAction(button, "/api/self-update", "Could not check for updates", "Checking for updates"),
     });
   }
 });
